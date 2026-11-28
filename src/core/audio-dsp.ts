@@ -237,15 +237,20 @@ export class TimestampedAudioRing {
   public push(samples: Int16Array, startSec: number | null, endSec: number | null): void {
     if (samples.length === 0) return;
 
-    // Detect seek/discontinuity so re-watched segments never concatenate with earlier passes
+    // Detect large seek/discontinuity so re-watched segments never concatenate with earlier passes.
+    // Explicit seeks call startNewSegment() directly; keep a generous 0.6s backward tolerance here
+    // so normal pause/resume overlap (~0.12s) and VIDEO_TIME_SYNC jitter never split a sentence.
+    let startedNew = false;
     if (startSec !== null && endSec !== null && this.lastEndSec !== null) {
-      if (startSec < this.lastEndSec - 0.15 || startSec > this.lastEndSec + 1.5) {
+      if (startSec < this.lastEndSec - 0.6 || startSec > this.lastEndSec + 1.5) {
         this.currentSegmentId++;
+        startedNew = true;
       }
     }
 
     if (endSec !== null) {
-      this.lastEndSec = endSec;
+      this.lastEndSec =
+        startedNew || this.lastEndSec === null ? endSec : Math.max(this.lastEndSec, endSec);
     }
 
     this.frames.push({
@@ -343,16 +348,18 @@ export class TimestampedAudioRing {
 
     const slices: Int16Array[] = [];
     let outLen = 0;
+    let cursorSec = winStart;
 
     for (const f of this.frames) {
       if (f.segmentId !== targetSegmentId) continue;
       if (f.startSec === null || f.endSec === null) continue;
-      if (f.endSec <= winStart || f.startSec >= winEnd) continue;
+      if (f.endSec <= cursorSec || f.startSec >= winEnd) continue;
 
       const frameDur = f.endSec - f.startSec;
       if (frameDur <= 0) continue;
 
-      const relStart = Math.max(0, (winStart - f.startSec) / frameDur);
+      const sliceStartSec = Math.max(winStart, cursorSec);
+      const relStart = Math.max(0, (sliceStartSec - f.startSec) / frameDur);
       const relEnd = Math.min(1, (winEnd - f.startSec) / frameDur);
       const numFrames = Math.floor(f.samples.length / this.numChannels);
       const f0 = Math.max(0, Math.min(numFrames, Math.floor(relStart * numFrames)));
@@ -363,10 +370,12 @@ export class TimestampedAudioRing {
         const sub = f.samples.subarray(s0, s1);
         slices.push(sub);
         outLen += sub.length;
+        cursorSec = Math.max(cursorSec, Math.min(winEnd, f.endSec));
       }
     }
 
-    if (outLen < this.sampleRate * this.numChannels * 0.25) return null;
+    const minRawSamples = this.sampleRate * this.numChannels * 0.1;
+    if (outLen < minRawSamples) return null;
 
     const merged = new Int16Array(outLen);
     let offset = 0;
@@ -375,8 +384,11 @@ export class TimestampedAudioRing {
       offset += sub.length;
     }
 
-    // Only trim pure digital silence at the outer edges so we never cut off the first syllable
-    return trimSilencePcm(merged, 80, this.sampleRate, this.numChannels);
+    // Only trim pure digital silence at the outer edges so we never cut off the first syllable;
+    // keep the untrimmed window if silence trimming would drop a quiet/short cue below 0.15s.
+    const trimmed = trimSilencePcm(merged, 80, this.sampleRate, this.numChannels);
+    const minTrimmedSamples = this.sampleRate * this.numChannels * 0.15;
+    return trimmed.length >= minTrimmedSamples ? trimmed : merged;
   }
 
   /**

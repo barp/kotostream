@@ -91,6 +91,8 @@ interface PrescanSession {
 
 let activeCaptureTabId: number | null = null;
 let captureState: CaptureState = { status: 'idle' };
+let captureStateRestored = false;
+let restoreCaptureStatePromise: Promise<void> | null = null;
 let prescanSession: PrescanSession | null = null;
 const notificationTabMap = new Map<string, number>();
 let previousTranscript = '';
@@ -172,6 +174,44 @@ async function ensureOffscreenDocument(): Promise<void> {
   });
 }
 
+/**
+ * MV3 service workers terminate after ~30s of inactivity while an active USER_MEDIA offscreen
+ * document stays alive. Restore `activeCaptureTabId` and `captureState` from the offscreen
+ * document on wakeup so VIDEO_TIME_SYNC / SET_CLIP_CAPTURE_MODE are never silently dropped.
+ */
+async function ensureCaptureStateRestored(): Promise<void> {
+  if (activeCaptureTabId !== null || captureStateRestored) return;
+  if (restoreCaptureStatePromise) return restoreCaptureStatePromise;
+  restoreCaptureStatePromise = (async () => {
+    try {
+      const existingContexts = await chrome.runtime.getContexts({
+        contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+      });
+      if (existingContexts.length === 0) return;
+
+      const state = (await chrome.runtime.sendMessage({
+        type: 'OFFSCREEN_GET_STATE',
+      } satisfies ExtensionMessage)) as
+        | { isCapturing?: boolean; tabId?: number | null; mode?: 'live_stt' | 'buffer_only' | 'prescan' }
+        | undefined;
+
+      if (state?.isCapturing && typeof state.tabId === 'number' && activeCaptureTabId === null) {
+        activeCaptureTabId = state.tabId;
+        captureState =
+          state.mode === 'live_stt'
+            ? { status: 'listening', tabId: state.tabId }
+            : { status: 'buffering', tabId: state.tabId };
+      }
+    } catch {
+      // Offscreen document unavailable or not capturing
+    } finally {
+      captureStateRestored = true;
+      restoreCaptureStatePromise = null;
+    }
+  })();
+  return restoreCaptureStatePromise;
+}
+
 async function startTabCapture(
   tabId: number,
   mode: 'live_stt' | 'buffer_only' | 'prescan' = 'live_stt',
@@ -190,6 +230,9 @@ async function startTabCapture(
     return errState;
   }
 
+  // Restore any in-progress capture from a still-live offscreen document before deciding
+  await ensureCaptureStateRestored();
+
   // If already capturing on this tab in the requested mode (or higher), keep it running
   if (
     activeCaptureTabId === tabId &&
@@ -207,6 +250,7 @@ async function startTabCapture(
     await stopTabCapture();
   }
 
+  captureStateRestored = true;
   activeCaptureTabId = tabId;
   previousTranscript = '';
   chunkSeq = 0;
@@ -708,11 +752,37 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       }
 
       case 'STOP_CAPTURE': {
+        await ensureCaptureStateRestored();
         return stopTabCapture();
       }
 
       case 'GET_CAPTURE_STATE': {
+        await ensureCaptureStateRestored();
+        const senderTabId = sender.tab?.id;
+        if (
+          senderTabId !== undefined &&
+          activeCaptureTabId !== null &&
+          senderTabId !== activeCaptureTabId
+        ) {
+          return { state: { status: 'idle' } satisfies CaptureState, activeTabId: activeCaptureTabId };
+        }
         return { state: captureState, activeTabId: activeCaptureTabId };
+      }
+
+      case 'OFFSCREEN_CAPTURE_ENDED': {
+        if (activeCaptureTabId === message.tabId) {
+          const prevTabId = activeCaptureTabId;
+          activeCaptureTabId = null;
+          captureState = { status: 'idle' };
+          const msg: ExtensionMessage = {
+            type: 'CAPTURE_STATE_CHANGED',
+            state: captureState,
+            tabId: prevTabId,
+          };
+          chrome.runtime.sendMessage(msg).catch(() => {});
+          chrome.tabs.sendMessage(prevTabId, msg).catch(() => {});
+        }
+        return { ok: true };
       }
 
       case 'PRESCAN_VIDEO_STATUS': {
@@ -797,10 +867,11 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       }
 
       case 'VIDEO_TIME_SYNC': {
+        await ensureCaptureStateRestored();
         const tabId = sender.tab?.id;
         if (tabId !== undefined && activeCaptureTabId === tabId) {
-          void chrome.runtime
-            .sendMessage({
+          try {
+            await chrome.runtime.sendMessage({
               type: 'OFFSCREEN_VIDEO_SYNC',
               tabId,
               currentTimeSec: message.currentTimeSec,
@@ -808,13 +879,16 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
               playbackRate: message.playbackRate,
               sentAtMs: message.sentAtMs,
               seeked: message.seeked,
-            } satisfies ExtensionMessage)
-            .catch(() => {});
+            } satisfies ExtensionMessage);
+          } catch {
+            // ignore
+          }
         }
         return { ok: true };
       }
 
       case 'SET_CLIP_CAPTURE_MODE': {
+        await ensureCaptureStateRestored();
         const tabId = sender.tab?.id;
         if (tabId !== undefined && activeCaptureTabId === tabId) {
           try {
@@ -834,6 +908,15 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       }
 
       case 'REQUEST_RECENT_AUDIO': {
+        await ensureCaptureStateRestored();
+        const senderTabId = sender.tab?.id;
+        if (
+          senderTabId !== undefined &&
+          activeCaptureTabId !== null &&
+          senderTabId !== activeCaptureTabId
+        ) {
+          return { audioBase64: undefined };
+        }
         try {
           const res = await chrome.runtime.sendMessage({
             type: 'OFFSCREEN_GET_RECENT_AUDIO',

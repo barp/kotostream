@@ -346,6 +346,8 @@ export type ExtensionMessage =
       flushNow?: boolean;
     }
   | { type: 'OFFSCREEN_STOP_AUDIO' }
+  | { type: 'OFFSCREEN_GET_STATE' }
+  | { type: 'OFFSCREEN_CAPTURE_ENDED'; tabId: number }
   | { type: 'OFFSCREEN_UPDATE_SETTINGS'; settings: SttSettings }
   | { type: 'OFFSCREEN_AUDIO_CHUNK'; tabId: number; audioBase64: string; mimeType: string; durationMs: number; rms: number; silenceGapMs: number }
   | {

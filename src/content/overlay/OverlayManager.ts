@@ -521,6 +521,7 @@ export class OverlayManager {
     video.removeEventListener('play', this.handleVideoStateSync);
     video.removeEventListener('playing', this.handleVideoStateSync);
     video.removeEventListener('pause', this.handleVideoStateSync);
+    video.removeEventListener('waiting', this.handleVideoStateSync);
     video.removeEventListener('seeked', this.handleVideoSeeked);
     video.removeEventListener('ratechange', this.handleVideoStateSync);
 
@@ -528,9 +529,10 @@ export class OverlayManager {
     video.addEventListener('play', this.handleVideoStateSync);
     video.addEventListener('playing', this.handleVideoStateSync);
     video.addEventListener('pause', this.handleVideoStateSync);
+    video.addEventListener('waiting', this.handleVideoStateSync);
     video.addEventListener('seeked', this.handleVideoSeeked);
     video.addEventListener('ratechange', this.handleVideoStateSync);
-    this.emitVideoTimeSync(true);
+    void this.emitVideoTimeSync(true);
 
     if (this.lastAutoLoadedUrl !== window.location.href) {
       this.lastAutoLoadedUrl = window.location.href;
@@ -563,6 +565,7 @@ export class OverlayManager {
       this.video.removeEventListener('play', this.handleVideoStateSync);
       this.video.removeEventListener('playing', this.handleVideoStateSync);
       this.video.removeEventListener('pause', this.handleVideoStateSync);
+      this.video.removeEventListener('waiting', this.handleVideoStateSync);
       this.video.removeEventListener('seeked', this.handleVideoSeeked);
       this.video.removeEventListener('ratechange', this.handleVideoStateSync);
     }
@@ -634,7 +637,7 @@ export class OverlayManager {
     return `${sign}${sec.toFixed(1)}s`;
   }
 
-  private emitVideoTimeSync(force = false, seeked = false) {
+  private async emitVideoTimeSync(force = false, seeked = false): Promise<void> {
     if (!this.video) return;
     const isBuffering =
       this.captureState.status === 'buffering' ||
@@ -647,7 +650,7 @@ export class OverlayManager {
     if (!force && now - this.lastVideoSyncSentAt < minIntervalMs) return;
     this.lastVideoSyncSentAt = now;
 
-    void safeSendMessage({
+    await safeSendMessage({
       type: 'VIDEO_TIME_SYNC',
       currentTimeSec: this.video.currentTime,
       playing: !this.video.paused && !this.video.ended && this.video.readyState >= 2,
@@ -658,16 +661,16 @@ export class OverlayManager {
   }
 
   private handleVideoStateSync = () => {
-    this.emitVideoTimeSync(true, false);
+    void this.emitVideoTimeSync(true, false);
   };
 
   private handleVideoSeeked = () => {
-    this.emitVideoTimeSync(true, !this.clipCapture.isCapturingClip);
+    void this.emitVideoTimeSync(true, !this.clipCapture.isCapturingClip);
   };
 
   private handleVideoTimeUpdate = () => {
     this.syncFileSubtitleToVideo();
-    this.emitVideoTimeSync(false, false);
+    void this.emitVideoTimeSync(false, false);
   };
 
   private syncFileSubtitleToVideo() {
@@ -716,7 +719,9 @@ export class OverlayManager {
       this.currentSubtitle = null;
       this.committedSubtitle = null;
       this.activeCuesForCurrentSub = [];
-      this.activeRowRange = null;
+      if (!this.popoverEl.classList.contains('ks-open')) {
+        this.activeRowRange = null;
+      }
       this.subtitleBoxEl.classList.add('ks-empty');
       this.subtitleBoxEl.innerHTML = '';
     }
@@ -920,6 +925,7 @@ export class OverlayManager {
 
     const furiganaMode = this.settings.overlay.furiganaMode;
     const isTwoSpeakers = lines.length >= 2;
+    const displayedCues = this.activeCuesForCurrentSub.slice(-lines.length);
     const allTokens: Token[] = [];
 
     lines.forEach((lineText, rowIdx) => {
@@ -960,7 +966,7 @@ export class OverlayManager {
           this.activeToken &&
           token.isWord &&
           token.surface === this.activeToken.surface &&
-          this.activeCuesForCurrentSub[rowIdx]?.id === this.activePopoverCueId
+          displayedCues[rowIdx]?.id === this.activePopoverCueId
         ) {
           span.classList.add('ks-selected');
         }
@@ -976,7 +982,7 @@ export class OverlayManager {
         if (token.isWord) {
           const captureRowContext = () => {
             this.activeRowSentence = lineText;
-            const rowCue = this.activeCuesForCurrentSub[rowIdx];
+            const rowCue = displayedCues[rowIdx];
             this.activePopoverCueId = rowCue?.id ?? null;
             if (rowCue && rowCue.videoTimeSec !== undefined) {
               this.activeRowRange = {

@@ -114,7 +114,8 @@ function sliceRecentAudioWav(
   }
 
   const samplesPerSec = audioRing.sampleRate * audioRing.numChannels;
-  if (!sliced || sliced.length < samplesPerSec * 0.25) {
+  const minDurationSec = hasRange ? 0.1 : 0.25;
+  if (!sliced || sliced.length < samplesPerSec * minDurationSec) {
     return { coverage };
   }
 
@@ -261,6 +262,17 @@ async function startCapture(
 
   mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
 
+  // If Chrome externally terminates the tab capture stream, reset cleanly and notify background
+  for (const track of mediaStream.getAudioTracks()) {
+    track.addEventListener('ended', () => {
+      if (!isCapturing || currentTabId !== tabId) return;
+      stopCapture();
+      chrome.runtime
+        .sendMessage({ type: 'OFFSCREEN_CAPTURE_ENDED', tabId } satisfies ExtensionMessage)
+        .catch(() => {});
+    });
+  }
+
   audioContext = new AudioContext();
   if (audioContext.state === 'suspended') {
     await audioContext.resume();
@@ -333,20 +345,32 @@ async function startCapture(
       consecutiveSilentFrames = 0;
     }
 
+    const latencyMediaSec = AUDIO_PIPELINE_LATENCY_SEC * videoSyncPlaybackRate;
+    const pausedElapsedSec =
+      videoSyncReceived && !videoSyncPlaying
+        ? Math.max(0, (nowMs - videoSyncWallMs) / 1000) * videoSyncPlaybackRate
+        : 0;
     const pausedTailFinished =
       videoSyncReceived &&
       !videoSyncPlaying &&
-      (nowMs - videoPausedAtWallMs > 350 || consecutiveSilentFrames >= 3);
+      (nowMs - videoPausedAtWallMs > 220 ||
+        pausedElapsedSec > latencyMediaSec + 0.05 ||
+        consecutiveSilentFrames >= 3);
+    const stalledSilence =
+      videoSyncReceived &&
+      videoSyncPlaying &&
+      nowMs - videoSyncWallMs > 2000 &&
+      consecutiveSilentFrames >= 5;
     const untimestampedLongSilence = !videoSyncReceived && consecutiveSilentFrames > 15;
 
-    if (!pausedTailFinished && !untimestampedLongSilence) {
+    if (!pausedTailFinished && !stalledSilence && !untimestampedLongSilence) {
       // Store native sample-rate (e.g. 48 kHz) 16-bit Stereo PCM directly — zero downsampling, studio quality!
       const stereoFrame = interleaveStereoToInt16(left, right ?? left);
       if (videoSyncReceived) {
         const elapsedSec = videoSyncPlaying
           ? Math.max(0, (nowMs - videoSyncWallMs) / 1000) * videoSyncPlaybackRate
-          : Math.min(0.32, Math.max(0, (nowMs - videoSyncWallMs) / 1000)) * videoSyncPlaybackRate;
-        const frameEndSec = Math.max(0, videoSyncTimeSec + elapsedSec - AUDIO_PIPELINE_LATENCY_SEC);
+          : Math.min(latencyMediaSec, pausedElapsedSec);
+        const frameEndSec = Math.max(0, videoSyncTimeSec + elapsedSec - latencyMediaSec);
         const frameDurationSec = (left.length / audioContext.sampleRate) * videoSyncPlaybackRate;
         const frameStartSec = Math.max(0, frameEndSec - frameDurationSec);
         audioRing.push(stereoFrame, frameStartSec, frameEndSec);
@@ -514,6 +538,15 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
     return false;
   }
 
+  if (message.type === 'OFFSCREEN_GET_STATE') {
+    sendResponse({
+      isCapturing,
+      tabId: currentTabId,
+      mode: captureMode,
+    });
+    return false;
+  }
+
   if (message.type === 'OFFSCREEN_UPDATE_SETTINGS') {
     currentSettings = message.settings;
     sendResponse({ ok: true });
@@ -522,6 +555,9 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
 
   if (message.type === 'OFFSCREEN_VIDEO_SYNC') {
     if (currentTabId === null || message.tabId === currentTabId) {
+      if (audioContext && audioContext.state === 'suspended') {
+        void audioContext.resume().catch(() => {});
+      }
       const wasPlaying = videoSyncPlaying;
       videoSyncReceived = true;
       videoSyncTimeSec = Math.max(0, message.currentTimeSec);
@@ -541,6 +577,9 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
 
   if (message.type === 'OFFSCREEN_SET_CLIP_CAPTURE_MODE') {
     if (currentTabId === null || message.tabId === currentTabId) {
+      if (audioContext && audioContext.state === 'suspended') {
+        void audioContext.resume().catch(() => {});
+      }
       clipCaptureActive = message.active;
       if (message.startNewSegment) {
         audioRing.startNewSegment();

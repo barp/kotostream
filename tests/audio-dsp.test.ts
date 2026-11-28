@@ -249,4 +249,37 @@ describe('TimestampedAudioRing exact sentence extraction', () => {
     expect(recoveredCoverage.hasStart).toBe(true);
     expect(recoveredCoverage.hasEnd).toBe(true);
   });
+
+  it('keeps a single segment and avoids duplicate samples across mid-sentence pause/resume timestamp overlap', () => {
+    const ring = new TimestampedAudioRing(60);
+    // User watches 10.0-11.2, pauses (auto-pause on hover), then resumes from 11.2
+    // Pipeline latency (~0.08s) + frame duration (~0.05s) + jitter causes first resumed frame
+    // to start ~0.2s behind the previous frame's endSec.
+    pushTaggedAudio(ring, 10.0, 11.2, 4000);
+    pushTaggedAudio(ring, 11.0, 13.4, 5000);
+
+    const cov = ring.getCoverage(10.0, 13.0, 0.2);
+    expect(cov.hasStart).toBe(true);
+    expect(cov.hasEnd).toBe(true);
+
+    const sliced = ring.sliceByTimeRange(10.0, 13.0, 0.2, 0.2);
+    expect(sliced).not.toBeNull();
+    // Must contain both pre-pause (4000) and post-resume (5000) audio without duplicating the 0.2s overlap
+    expect(sliced!.some((s) => s === 4000)).toBe(true);
+    expect(sliced!.some((s) => s === 5000)).toBe(true);
+    const durSec = sliced!.length / TARGET_SAMPLE_RATE;
+    expect(durSec).toBeGreaterThanOrEqual(3.0);
+    expect(durSec).toBeLessThanOrEqual(3.3);
+  });
+
+  it('preserves short or quiet sentence cues instead of rejecting them after silence trimming', () => {
+    const ring = new TimestampedAudioRing(60);
+    // Short 0.22s exclamation ("あ！") surrounded by very quiet audio (below trim threshold 80)
+    pushTaggedAudio(ring, 20.0, 20.22, 40);
+
+    const sliced = ring.sliceByTimeRange(20.0, 20.22, 0.0, 0.0);
+    expect(sliced).not.toBeNull();
+    const durSec = sliced!.length / TARGET_SAMPLE_RATE;
+    expect(durSec).toBeGreaterThanOrEqual(0.2);
+  });
 });
