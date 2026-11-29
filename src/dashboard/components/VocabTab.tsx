@@ -22,7 +22,7 @@ import { CheckIcon, DownloadIcon, PlayIcon, StopIcon, UploadIcon } from '../../c
 
 const CARDS_PER_PAGE = 25;
 const VOCAB_PER_PAGE = 50;
-const ALL_STATUSES: WordStatus[] = ['known', 'learning', 'ignored', 'unknown'];
+const ALL_STATUSES: WordStatus[] = ['unknown', 'learning', 'known', 'ignored'];
 
 interface VocabTabProps {
   settings: AppSettings;
@@ -446,6 +446,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           <div className="row mb-md">
             <input
               type="text"
+              aria-label="Search mined cards"
               className="input-base input-grow"
               placeholder="Search mined cards by word, sentence, or translation…"
               value={cardSearch}
@@ -626,6 +627,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         <div className="row mb-md">
           <input
             type="text"
+            aria-label="Search tracked vocabulary"
             className="input-base input-grow"
             placeholder="Search Japanese word, reading, or English…"
             value={vocabSearch}
@@ -750,12 +752,15 @@ export const VocabTab: React.FC<VocabTabProps> = ({
               type="file"
               multiple
               onChange={(e) => void handleMigakuFiles(e)}
-              style={{ display: 'none' }}
+              className="sr-only"
             />
           </label>
           <div className="row center mt-md">
-            <span className="muted-note">Word lists with no statuses import as</span>
+            <label htmlFor="ks-migaku-fallback" className="muted-note">
+              Word lists with no statuses import as
+            </label>
             <select
+              id="ks-migaku-fallback"
               className="input-base"
               value={migakuFallback}
               onChange={(e) => setMigakuFallback(e.target.value as ImportableStatus)}
@@ -767,8 +772,9 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           </div>
         </div>
         <div className="field mt-md">
-          <label>…or paste words / CSV / JSON directly</label>
+          <label htmlFor="ks-migaku-paste">…or paste words / CSV / JSON directly</label>
           <textarea
+            id="ks-migaku-paste"
             rows={5}
             placeholder={'食べる,たべる,ja,KNOWN\n今日,きょう,ja,IGNORED\n\n…or one word per line (they get the status chosen above)'}
             value={migakuPaste}

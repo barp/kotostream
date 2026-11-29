@@ -227,8 +227,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="grid-2">
           <div className="field">
-            <label>OpenRouter API Key</label>
+            <label htmlFor="ks-set-openrouter-key">OpenRouter API Key</label>
             <input
+              id="ks-set-openrouter-key"
               type="password"
               placeholder="sk-or-v1-..."
               value={draft.stt.apiKey}
@@ -237,8 +238,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
+            <label htmlFor="ks-set-jimaku-key">Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
             <input
+              id="ks-set-jimaku-key"
               type="password"
               placeholder="Free key from jimaku.cc/account"
               value={draft.subtitles.jimakuApiKey}
@@ -249,8 +251,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field field-span-2">
-            <label>OpenRouter Model</label>
+            <label htmlFor="ks-set-stt-model">OpenRouter Model</label>
             <input
+              id="ks-set-stt-model"
               type="text"
               value={draft.stt.model}
               onChange={(e) => setDraft((s) => ({ ...s, stt: { ...s.stt, model: e.target.value } }))}
@@ -270,8 +273,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field field-span-2">
-            <label>Context Prompt (optional show/character names)</label>
+            <label htmlFor="ks-set-context-prompt">Context Prompt (optional show/character names)</label>
             <input
+              id="ks-set-context-prompt"
               type="text"
               placeholder="e.g. 呪術廻戦、虎杖悠仁、五条悟"
               value={draft.stt.contextPrompt}
@@ -290,8 +294,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="grid-2">
           <div className="field">
-            <label>Furigana Mode</label>
+            <label htmlFor="ks-set-furigana-mode">Furigana Mode</label>
             <select
+              id="ks-set-furigana-mode"
               value={draft.overlay.furiganaMode}
               onChange={(e) =>
                 setDraft((s) => ({
@@ -310,12 +315,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>
+            <label htmlFor="ks-set-font-size">
               <span>Subtitle Font Size</span>
               <span className="range-val">{draft.overlay.fontSizePx}px</span>
             </label>
             <div className="range-row">
               <input
+                id="ks-set-font-size"
                 type="range"
                 className="range-slider"
                 min={16}
@@ -333,12 +339,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>
+            <label htmlFor="ks-set-bottom-offset">
               <span>Bottom Offset</span>
               <span className="range-val">{draft.overlay.bottomOffsetPx}px</span>
             </label>
             <div className="range-row">
               <input
+                id="ks-set-bottom-offset"
                 type="range"
                 className="range-slider"
                 min={16}
@@ -356,12 +363,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>
+            <label htmlFor="ks-set-bg-opacity">
               <span>Background Opacity</span>
               <span className="range-val">{Math.round(draft.overlay.backgroundOpacity * 100)}%</span>
             </label>
             <div className="range-row">
               <input
+                id="ks-set-bg-opacity"
                 type="range"
                 className="range-slider"
                 min={0}
@@ -456,8 +464,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="grid-2">
           <div className="field">
-            <label>Default Card Type</label>
+            <label htmlFor="ks-set-card-type">Default Card Type</label>
             <select
+              id="ks-set-card-type"
               value={draft.anki.cardType}
               onChange={(e) =>
                 setDraft((s) => ({ ...s, anki: { ...s.anki, cardType: e.target.value as CardType } }))
@@ -470,8 +479,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>Furigana Syntax in Anki</label>
+            <label htmlFor="ks-set-furigana-syntax">Furigana Syntax in Anki</label>
             <select
+              id="ks-set-furigana-syntax"
               value={draft.anki.furiganaFormat}
               onChange={(e) =>
                 setDraft((s) => ({
@@ -487,8 +497,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>Sentence Translation Engine</label>
+            <label htmlFor="ks-set-trans-provider">Sentence Translation Engine</label>
             <select
+              id="ks-set-trans-provider"
               value={draft.anki.translationProvider}
               onChange={(e) =>
                 setDraft((s) => ({
@@ -505,8 +516,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           {draft.anki.translationProvider === 'openrouter' && (
             <div className="field">
-              <label>OpenRouter Translation Model</label>
+              <label htmlFor="ks-set-trans-model">OpenRouter Translation Model</label>
               <select
+                id="ks-set-trans-model"
                 value={
                   !customTranslationModel && TRANSLATION_MODEL_PRESETS.includes(draft.anki.translationModel)
                     ? draft.anki.translationModel
@@ -533,21 +545,23 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <option value="deepseek/deepseek-chat-v3-0324">DeepSeek V3 (Budget CJK)</option>
                 <option value="__custom__">Custom OpenRouter Model ID…</option>
               </select>
-              <input
-                ref={customModelInputRef}
-                type="text"
-                className="mt-sm"
-                value={draft.anki.translationModel}
-                placeholder="google/gemini-2.5-flash"
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setCustomTranslationModel(!TRANSLATION_MODEL_PRESETS.includes(next));
-                  setDraft((s) => ({
-                    ...s,
-                    anki: { ...s.anki, translationModel: next },
-                  }));
-                }}
-              />
+              {(customTranslationModel || !TRANSLATION_MODEL_PRESETS.includes(draft.anki.translationModel)) && (
+                <input
+                  ref={customModelInputRef}
+                  type="text"
+                  aria-label="Custom OpenRouter Translation Model ID"
+                  className="mt-sm"
+                  value={draft.anki.translationModel}
+                  placeholder="e.g. google/gemini-2.5-flash"
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setDraft((s) => ({
+                      ...s,
+                      anki: { ...s.anki, translationModel: next },
+                    }));
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -627,8 +641,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <div className="advanced-body">
             <div className="grid-2">
               <div className="field">
-                <label>Translation Target Language</label>
+                <label htmlFor="ks-set-trans-lang">Translation Target Language</label>
                 <input
+                  id="ks-set-trans-lang"
                   type="text"
                   value={draft.anki.translationTargetLang}
                   placeholder="en"
@@ -642,8 +657,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
 
               <div className="field">
-                <label>Screenshot Format (Migaku-style clean video crop)</label>
+                <label htmlFor="ks-set-shot-format">Screenshot Format (Migaku-style clean video crop)</label>
                 <select
+                  id="ks-set-shot-format"
                   value={draft.anki.screenshotFormat}
                   onChange={(e) =>
                     setDraft((s) => ({
@@ -659,8 +675,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
 
               <div className="field">
-                <label>Screenshot Max Height (px)</label>
+                <label htmlFor="ks-set-shot-height">Screenshot Max Height (px)</label>
                 <select
+                  id="ks-set-shot-height"
                   value={draft.anki.screenshotMaxHeight}
                   onChange={(e) =>
                     setDraft((s) => ({
@@ -677,12 +694,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
 
               <div className="field">
-                <label>
+                <label htmlFor="ks-set-shot-quality">
                   <span>Screenshot Quality</span>
                   <span className="range-val">{Math.round(draft.anki.screenshotQuality * 100)}%</span>
                 </label>
                 <div className="range-row">
                   <input
+                    id="ks-set-shot-quality"
                     type="range"
                     className="range-slider"
                     min={0.3}
@@ -700,8 +718,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
 
               <div className="field">
-                <label>Card Tags (comma-separated)</label>
+                <label htmlFor="ks-set-card-tags">Card Tags (comma-separated)</label>
                 <input
+                  id="ks-set-card-tags"
                   type="text"
                   value={tagsInput}
                   placeholder="kotostream, prime-video"
@@ -776,10 +795,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           {ankiStatus && <span className="status-note">{ankiStatus}</span>}
         </div>
 
-        <div className="grid-2">
+        <div className="grid-3">
           <div className="field">
-            <label>AnkiConnect URL</label>
+            <label htmlFor="ks-set-anki-url">AnkiConnect URL</label>
             <input
+              id="ks-set-anki-url"
               type="text"
               value={draft.anki.url}
               onChange={(e) => setDraft((s) => ({ ...s, anki: { ...s.anki, url: e.target.value } }))}
@@ -787,9 +807,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>Target Deck</label>
+            <label htmlFor="ks-set-anki-deck">Target Deck</label>
             {ankiDecks.length > 0 ? (
               <select
+                id="ks-set-anki-deck"
                 value={draft.anki.deckName}
                 onChange={(e) =>
                   setDraft((s) => ({ ...s, anki: { ...s.anki, deckName: e.target.value } }))
@@ -801,6 +822,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </select>
             ) : (
               <input
+                id="ks-set-anki-deck"
                 type="text"
                 value={draft.anki.deckName}
                 onChange={(e) =>
@@ -811,9 +833,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
-            <label>Note Type (Model)</label>
+            <label htmlFor="ks-set-anki-model">Note Type (Model)</label>
             {ankiModels.length > 0 ? (
               <select
+                id="ks-set-anki-model"
                 value={draft.anki.modelName}
                 onChange={(e) => void handleModelChange(e.target.value)}
               >
@@ -823,6 +846,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </select>
             ) : (
               <input
+                id="ks-set-anki-model"
                 type="text"
                 value={draft.anki.modelName}
                 onChange={(e) =>
@@ -831,46 +855,55 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               />
             )}
           </div>
+        </div>
 
-          {MIGAKU_FIELD_LABELS.map(({ key, label, placeholder }) => (
-            <div className="field" key={key}>
-              <label>Anki Field for {label}</label>
-              {ankiFields.length > 0 ? (
-                <select
-                  value={draft.anki.fieldMapping[key]}
-                  onChange={(e) =>
-                    setDraft((s) => ({
-                      ...s,
-                      anki: {
-                        ...s.anki,
-                        fieldMapping: { ...s.anki.fieldMapping, [key]: e.target.value },
-                      },
-                    }))
-                  }
-                >
-                  <option value="">(Skip)</option>
-                  {ankiFields.map((f) => (
-                    <option key={f} value={f}>{f}</option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  placeholder={placeholder}
-                  value={draft.anki.fieldMapping[key]}
-                  onChange={(e) =>
-                    setDraft((s) => ({
-                      ...s,
-                      anki: {
-                        ...s.anki,
-                        fieldMapping: { ...s.anki.fieldMapping, [key]: e.target.value },
-                      },
-                    }))
-                  }
-                />
-              )}
-            </div>
-          ))}
+        <div className="subsection-heading">Field Mapping</div>
+
+        <div className="grid-3">
+          {MIGAKU_FIELD_LABELS.map(({ key, label, placeholder }) => {
+            const fieldId = `ks-set-anki-field-${key}`;
+            return (
+              <div className="field" key={key}>
+                <label htmlFor={fieldId}>{label}</label>
+                {ankiFields.length > 0 ? (
+                  <select
+                    id={fieldId}
+                    value={draft.anki.fieldMapping[key]}
+                    onChange={(e) =>
+                      setDraft((s) => ({
+                        ...s,
+                        anki: {
+                          ...s.anki,
+                          fieldMapping: { ...s.anki.fieldMapping, [key]: e.target.value },
+                        },
+                      }))
+                    }
+                  >
+                    <option value="">(Skip)</option>
+                    {ankiFields.map((f) => (
+                      <option key={f} value={f}>{f}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id={fieldId}
+                    type="text"
+                    placeholder={placeholder}
+                    value={draft.anki.fieldMapping[key]}
+                    onChange={(e) =>
+                      setDraft((s) => ({
+                        ...s,
+                        anki: {
+                          ...s.anki,
+                          fieldMapping: { ...s.anki.fieldMapping, [key]: e.target.value },
+                        },
+                      }))
+                    }
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <div className="mt-lg">

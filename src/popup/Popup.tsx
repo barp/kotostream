@@ -11,6 +11,8 @@ import { parseMediaTitle } from '../core/title-parser';
 import { parseSubtitleFile } from '../core/subtitle-parser';
 import {
   BookIcon,
+  BrandMark,
+  ChevronDownIcon,
   SlidersIcon,
   SparklesIcon,
   SubtitlesIcon,
@@ -57,6 +59,7 @@ export const Popup: React.FC = () => {
   const [episodeInput, setEpisodeInput] = useState('');
   const [detectedRawTitle, setDetectedRawTitle] = useState('');
   const [activeTrackName, setActiveTrackName] = useState<string | null>(null);
+  const [showJimakuPicker, setShowJimakuPicker] = useState(false);
   const [jimakuEntries, setJimakuEntries] = useState<JimakuEntry[]>([]);
   const [selectedEntry, setSelectedEntry] = useState<JimakuEntry | null>(null);
   const [jimakuFiles, setJimakuFiles] = useState<JimakuFile[]>([]);
@@ -297,6 +300,7 @@ export const Popup: React.FC = () => {
       }
 
       setActiveTrackName(savedTrack.fileName);
+      setShowJimakuPicker(false);
       setSubStatus(`Loaded “${savedTrack.fileName}” (${cues.length} lines) + audio buffer active!`);
     } finally {
       setLoadingFileUrl(null);
@@ -400,7 +404,7 @@ export const Popup: React.FC = () => {
     <div className="popup">
       <div className="header">
         <div className="brand">
-          <div className={`logo ${isEnabled ? '' : 'dim'}`}>言</div>
+          <div className={`logo ${isEnabled ? '' : 'dim'}`}><BrandMark size={19} /></div>
           <div>
             <div className="brand-title">KotoStream</div>
             <div className="brand-sub">{siteLabel}</div>
@@ -438,108 +442,125 @@ export const Popup: React.FC = () => {
           <div className="card">
             <div className="section-title">
               <span>Matching Subtitles (Jimaku)</span>
-              {activeTrackName && <span className="sync-badge">● Synced</span>}
+              {activeTrackName && (
+                <span className="sync-actions">
+                  <span className="sync-badge">● Synced</span>
+                  <button
+                    type="button"
+                    className="link-toggle"
+                    onClick={() => setShowJimakuPicker((v) => !v)}
+                    aria-expanded={showJimakuPicker}
+                  >
+                    {showJimakuPicker ? 'Hide' : 'Change'}
+                    <ChevronDownIcon size={11} className={showJimakuPicker ? 'rotated' : ''} />
+                  </button>
+                </span>
+              )}
             </div>
 
             {activeTrackName && (
-              <div className="ok-box">
+              <div className={`ok-box ${!showJimakuPicker ? 'no-margin' : ''}`}>
                 Active: <strong>{activeTrackName}</strong>
                 <div className="ok-sub">Use -0.5s / +0.5s on the video toolbar to fine-tune sync.</div>
               </div>
             )}
 
-            {settings && !settings.subtitles.jimakuApiKey.trim() ? (
-              <div>
-                <div className="key-hint">
-                  Paste your free API key from <strong>jimaku.cc/account</strong> to auto-find Japanese subtitles:
+            {(!activeTrackName || showJimakuPicker) &&
+              (settings && !settings.subtitles.jimakuApiKey.trim() ? (
+                <div>
+                  <div className="key-hint">
+                    Paste your free API key from <strong>jimaku.cc/account</strong> to auto-find Japanese subtitles:
+                  </div>
+                  <form className="mini-search no-margin" onSubmit={handleSaveJimakuKeyInline}>
+                    <input
+                      className="input-grow"
+                      type="password"
+                      aria-label="Jimaku API key"
+                      placeholder="Paste Jimaku API key…"
+                      value={jimakuKeyDraft}
+                      onChange={(e) => setJimakuKeyDraft(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Save
+                    </button>
+                  </form>
                 </div>
-                <form className="mini-search no-margin" onSubmit={handleSaveJimakuKeyInline}>
-                  <input
-                    className="input-grow"
-                    type="password"
-                    placeholder="Paste Jimaku API key…"
-                    value={jimakuKeyDraft}
-                    onChange={(e) => setJimakuKeyDraft(e.target.value)}
-                  />
-                  <button type="submit" className="btn btn-primary btn-xs">
-                    Save
-                  </button>
-                </form>
-              </div>
-            ) : (
-              <>
-                <form
-                  className="mini-search"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void runJimakuSearch(searchQuery, episodeInput);
-                  }}
-                >
-                  <input
-                    className="input-grow"
-                    type="text"
-                    placeholder="Show title…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                  />
-                  <input
-                    className="input-ep"
-                    type="number"
-                    min={1}
-                    placeholder="Ep"
-                    value={episodeInput}
-                    onChange={(e) => setEpisodeInput(e.target.value)}
-                  />
-                  <button type="submit" className="btn btn-primary btn-xs">
-                    Find
-                  </button>
-                </form>
+              ) : (
+                <>
+                  <form
+                    className="mini-search"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void runJimakuSearch(searchQuery, episodeInput);
+                    }}
+                  >
+                    <input
+                      className="input-grow"
+                      type="text"
+                      aria-label="Show title"
+                      placeholder="Show title…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                    <input
+                      className="input-ep"
+                      type="number"
+                      aria-label="Episode number"
+                      min={1}
+                      placeholder="Ep"
+                      value={episodeInput}
+                      onChange={(e) => setEpisodeInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Find
+                    </button>
+                  </form>
 
-                {detectedRawTitle && (
-                  <div className="detected-title" title={detectedRawTitle}>
-                    Detected: {detectedRawTitle}
-                  </div>
-                )}
+                  {detectedRawTitle && (
+                    <div className="detected-title" title={detectedRawTitle}>
+                      Detected: {detectedRawTitle}
+                    </div>
+                  )}
 
-                {jimakuEntries.length > 0 && (
-                  <div className="chip-row">
-                    {jimakuEntries.slice(0, 4).map((entry) => (
-                      <button
-                        key={entry.id}
-                        type="button"
-                        className={`chip ${selectedEntry?.id === entry.id ? 'active' : ''}`}
-                        title={entry.name}
-                        onClick={() => void loadFilesForEntry(entry, episodeInput)}
-                      >
-                        {entry.japanese_name || entry.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {subStatus && <div className="status-note">{subStatus}</div>}
-
-                {subError && <div className="error-box tight">{subError}</div>}
-
-                {jimakuFiles.length > 0 && (
-                  <div className="sub-list">
-                    {jimakuFiles.map((file) => (
-                      <div className="sub-item" key={file.url}>
-                        <span className="sub-name" title={file.name}>{file.name}</span>
+                  {jimakuEntries.length > 0 && (
+                    <div className="chip-row">
+                      {jimakuEntries.slice(0, 4).map((entry) => (
                         <button
+                          key={entry.id}
                           type="button"
-                          className="btn btn-subtle-accent btn-xs"
-                          disabled={loadingFileUrl === file.url}
-                          onClick={() => void handleApplyJimakuFile(file)}
+                          className={`chip ${selectedEntry?.id === entry.id ? 'active' : ''}`}
+                          title={entry.name}
+                          onClick={() => void loadFilesForEntry(entry, episodeInput)}
                         >
-                          {loadingFileUrl === file.url ? '…' : 'Load'}
+                          {entry.japanese_name || entry.name}
                         </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+                      ))}
+                    </div>
+                  )}
+
+                  {subStatus && <div className="status-note">{subStatus}</div>}
+
+                  {subError && <div className="error-box tight">{subError}</div>}
+
+                  {jimakuFiles.length > 0 && (
+                    <div className="sub-list">
+                      {jimakuFiles.map((file) => (
+                        <div className="sub-item" key={file.url}>
+                          <span className="sub-name" title={file.name}>{file.name}</span>
+                          <button
+                            type="button"
+                            className="btn btn-subtle-accent btn-xs"
+                            disabled={loadingFileUrl === file.url}
+                            onClick={() => void handleApplyJimakuFile(file)}
+                          >
+                            {loadingFileUrl === file.url ? '…' : 'Load'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ))}
           </div>
 
           <div className="card">

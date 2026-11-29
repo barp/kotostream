@@ -125,51 +125,51 @@ export class CardCreatorModal {
           <div class="ks-modal-editor">
             <div class="ks-field-row">
               <div class="ks-field">
-                <label>Target Word</label>
-                <input type="text" data-draft-field="word" value="${escapeHtml(draft.word)}" />
+                <label for="ks-draft-word">Target Word</label>
+                <input id="ks-draft-word" type="text" data-draft-field="word" value="${escapeHtml(draft.word)}" />
               </div>
               <div class="ks-field">
-                <label>Reading (Furigana)</label>
-                <input type="text" data-draft-field="reading" value="${escapeHtml(draft.reading)}" />
+                <label for="ks-draft-reading">Reading (Furigana)</label>
+                <input id="ks-draft-reading" type="text" data-draft-field="reading" value="${escapeHtml(draft.reading)}" />
               </div>
             </div>
 
             <div class="ks-field-row">
               <div class="ks-field">
-                <label>Card Type</label>
-                <select data-draft-field="cardType">
+                <label for="ks-draft-card-type">Card Type</label>
+                <select id="ks-draft-card-type" data-draft-field="cardType">
                   <option value="sentence" ${draft.cardType === 'sentence' ? 'selected' : ''}>Sentence Card</option>
                   <option value="word" ${draft.cardType === 'word' ? 'selected' : ''}>Word Card</option>
                   <option value="audio_sentence" ${draft.cardType === 'audio_sentence' ? 'selected' : ''}>Audio Sentence Card</option>
                 </select>
               </div>
               <div class="ks-field">
-                <label>Source</label>
-                <input type="text" data-draft-field="sourceTitle" value="${escapeHtml(draft.sourceTitle)}" />
+                <label for="ks-draft-source">Source</label>
+                <input id="ks-draft-source" type="text" data-draft-field="sourceTitle" value="${escapeHtml(draft.sourceTitle)}" />
               </div>
             </div>
 
             <div class="ks-field">
-              <label>Sentence</label>
-              <textarea rows="2" data-draft-field="sentence">${escapeHtml(draft.sentence)}</textarea>
+              <label for="ks-draft-sentence">Sentence</label>
+              <textarea id="ks-draft-sentence" rows="2" data-draft-field="sentence">${escapeHtml(draft.sentence)}</textarea>
             </div>
 
             <div class="ks-field">
-              <label>
+              <label for="ks-draft-translation">
                 <span>Sentence Translation <span data-trans-status class="ks-modal-trans-status">${draft.translating ? 'Translating…' : ''}</span></span>
                 <button type="button" class="ks-btn ks-btn-xs" data-modal-action="retranslate">Re-translate</button>
               </label>
-              <textarea rows="2" data-draft-field="translation" placeholder="English translation of the sentence…">${escapeHtml(draft.translation)}</textarea>
+              <textarea id="ks-draft-translation" rows="2" data-draft-field="translation" placeholder="English translation of the sentence…">${escapeHtml(draft.translation)}</textarea>
             </div>
 
             <div class="ks-field">
-              <label>Definitions</label>
-              <textarea rows="2" data-draft-field="meaning">${escapeHtml(draft.meaning)}</textarea>
+              <label for="ks-draft-meaning">Definitions</label>
+              <textarea id="ks-draft-meaning" rows="2" data-draft-field="meaning">${escapeHtml(draft.meaning)}</textarea>
             </div>
 
             <div class="ks-field">
-              <label>Notes (optional)</label>
-              <input type="text" data-draft-field="notes" value="${escapeHtml(draft.notes)}" placeholder="Grammar nuance, context, etc." />
+              <label for="ks-draft-notes">Notes (optional)</label>
+              <input id="ks-draft-notes" type="text" data-draft-field="notes" value="${escapeHtml(draft.notes)}" placeholder="Grammar nuance, context, etc." />
             </div>
 
             <div class="ks-shot-box" data-shot-box></div>
@@ -178,7 +178,7 @@ export class CardCreatorModal {
               draft.audioBase64
                 ? `<div class="ks-shot-box ks-audio-box">
                     <span class="ks-preview-audio-badge">${OVERLAY_ICONS.volume} Sentence Audio${draft.audioDurationSec ? ` (${draft.audioDurationSec}s WAV)` : ' (WAV)'}</span>
-                    <button type="button" class="ks-btn ks-btn-primary" data-modal-action="play-audio">${OVERLAY_ICONS.play} Play Audio</button>
+                    <button type="button" class="ks-btn ks-btn-subtle-accent" data-modal-action="play-audio">${OVERLAY_ICONS.play} Play Audio</button>
                    </div>`
                 : `<div class="ks-audio-hint">Audio clip: Open the KotoStream popup and load subtitles (or click “Enable Sentence Audio”) to buffer tab audio for mining.</div>`
             }

@@ -14,6 +14,7 @@ import {
 } from '../../core/storage';
 import { formatSubtitlesToSrt, parseSubtitleFile } from '../../core/subtitle-parser';
 import { preTranscribeMediaFile } from '../../core/batch-transcribe';
+import { CheckIcon, DownloadIcon, SearchIcon, SparklesIcon, UploadIcon } from '../../components/Icons';
 
 interface SubtitlesTabProps {
   settings: AppSettings;
@@ -31,6 +32,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
   onJimakuKeySaved,
 }) => {
   const [jimakuKeyDraft, setJimakuKeyDraft] = useState(settings.subtitles.jimakuApiKey);
+  const [editingJimakuKey, setEditingJimakuKey] = useState(false);
   const [jimakuQuery, setJimakuQuery] = useState('');
   const [jimakuEpisode, setJimakuEpisode] = useState('');
   const [jimakuEntries, setJimakuEntries] = useState<JimakuEntry[]>([]);
@@ -55,6 +57,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
       subtitles: { ...persisted.subtitles, jimakuApiKey: trimmed },
     });
     onJimakuKeySaved(trimmed);
+    setEditingJimakuKey(false);
     onNotice('success', 'Jimaku API key saved!');
   };
 
@@ -209,31 +212,60 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
     onNotice('success', `Deleted “${track.fileName}”.`);
   };
 
+  const hasSavedJimakuKey = Boolean(settings.subtitles.jimakuApiKey.trim());
+
   return (
     <div>
       <div className="panel">
-        <h2>1. Search Human-Made Japanese Subtitles (Jimaku.cc)</h2>
-        <p className="panel-desc">
-          Fetch accurate Japanese .srt / .ass subtitles for anime &amp; J-dramas (zero latency, perfect kanji, 2-speaker overlap support).
-          Get a free API key at <strong>jimaku.cc/account</strong>.
-        </p>
-
-        <div className="row mb-md">
-          <input
-            type="password"
-            className="input-base input-grow"
-            placeholder="Paste Jimaku.cc API key (from jimaku.cc/account)…"
-            value={jimakuKeyDraft}
-            onChange={(e) => setJimakuKeyDraft(e.target.value)}
-          />
-          <button type="button" className="btn btn-sm" onClick={() => void handleSaveJimakuKey()}>
-            Save Jimaku Key
-          </button>
+        <div className="row between mb-sm">
+          <div>
+            <h2>1. Search Human-Made Japanese Subtitles (Jimaku.cc)</h2>
+            <p className="panel-desc no-margin">
+              Fetch accurate Japanese .srt / .ass subtitles for anime &amp; J-dramas (zero latency, perfect kanji, 2-speaker overlap support).
+              {!hasSavedJimakuKey && (
+                <>
+                  {' '}
+                  Get a free API key at <strong>jimaku.cc/account</strong>.
+                </>
+              )}
+            </p>
+          </div>
+          {hasSavedJimakuKey && (
+            <div className="row tight">
+              <span className="key-configured-pill">
+                <CheckIcon size={12} /> API Key Saved
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setEditingJimakuKey((v) => !v)}
+              >
+                {editingJimakuKey ? 'Hide Key' : 'Edit Key'}
+              </button>
+            </div>
+          )}
         </div>
 
-        <form className="row mb-md" onSubmit={handleJimakuSearch}>
+        {(!hasSavedJimakuKey || editingJimakuKey) && (
+          <div className="row mb-md mt-md">
+            <input
+              type="password"
+              aria-label="Jimaku.cc API key"
+              className="input-base input-grow"
+              placeholder="Paste Jimaku.cc API key (from jimaku.cc/account)…"
+              value={jimakuKeyDraft}
+              onChange={(e) => setJimakuKeyDraft(e.target.value)}
+            />
+            <button type="button" className="btn btn-sm" onClick={() => void handleSaveJimakuKey()}>
+              Save Jimaku Key
+            </button>
+          </div>
+        )}
+
+        <form className="row mb-md mt-md" onSubmit={handleJimakuSearch}>
           <input
             type="text"
+            aria-label="Show title"
             className="input-base input-grow-2"
             placeholder="Show title (e.g. Jujutsu Kaisen or 呪術廻戦)…"
             value={jimakuQuery}
@@ -241,6 +273,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
           />
           <input
             type="number"
+            aria-label="Episode number"
             className="input-base input-ep"
             min={1}
             placeholder="Episode # (optional)"
@@ -248,6 +281,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
             onChange={(e) => setJimakuEpisode(e.target.value)}
           />
           <button type="submit" className="btn btn-primary" disabled={jimakuBusy}>
+            <SearchIcon size={14} />
             {jimakuBusy ? 'Searching…' : 'Search Jimaku'}
           </button>
         </form>
@@ -316,12 +350,12 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
             Import any .srt, .vtt, or .ass Japanese subtitle file into your Library for auto-sync on Amazon Prime Video, YouTube, or Netflix.
           </p>
           <label className="btn btn-primary file-btn">
-            Choose .SRT / .VTT / .ASS File
+            <UploadIcon size={14} /> Choose .SRT / .VTT / .ASS File
             <input
               type="file"
               accept=".srt,.vtt,.ass"
               onChange={handleImportLocalSubtitleFile}
-              style={{ display: 'none' }}
+              className="sr-only"
             />
           </label>
         </div>
@@ -332,13 +366,13 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
             If a show isn&apos;t on Jimaku, upload an episode audio/video file (.mp3, .wav, .m4a, .mp4, .webm) to pre-calculate high-quality timestamped Japanese subtitles via OpenRouter.
           </p>
           <label className={`btn file-btn ${batchBusy ? 'disabled' : ''}`}>
-            {batchBusy ? 'Pre-Generating…' : 'Upload Audio/Video to Pre-Generate'}
+            <SparklesIcon size={14} /> {batchBusy ? 'Pre-Generating…' : 'Upload Audio/Video to Pre-Generate'}
             <input
               type="file"
               accept="audio/*,video/*"
               disabled={batchBusy}
               onChange={handlePreTranscribeFile}
-              style={{ display: 'none' }}
+              className="sr-only"
             />
           </label>
           {batchProgress && <div className="status-note mt-md">{batchProgress}</div>}
@@ -352,7 +386,12 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
         </p>
 
         {subtitleLibrary.length === 0 ? (
-          <p className="panel-desc no-margin">No saved subtitle tracks yet.</p>
+          <div className="empty-state">
+            <div className="empty-state-title">No saved subtitle tracks yet</div>
+            <p className="panel-desc no-margin">
+              Search Jimaku.cc above, import a local .srt/.ass file, or run AI Pre-Scan on any video tab to build your library.
+            </p>
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -383,7 +422,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
                     <td>
                       <div className="row tight">
                         <button type="button" className="btn btn-sm" onClick={() => handleDownloadTrackSrt(track)}>
-                          Download .SRT
+                          <DownloadIcon size={13} /> Download .SRT
                         </button>
                         {confirmDeleteId === track.id ? (
                           <>
@@ -405,7 +444,7 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
                         ) : (
                           <button
                             type="button"
-                            className="btn btn-sm btn-danger"
+                            className="btn btn-sm btn-ghost-danger"
                             onClick={() => setConfirmDeleteId(track.id)}
                           >
                             Delete

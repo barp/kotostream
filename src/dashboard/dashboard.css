@@ -460,10 +460,34 @@ body {
   gap: 14px 18px;
 }
 
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+
+@media (max-width: 900px) {
+  .grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 720px) {
-  .grid-2 {
+  .grid-2,
+  .grid-3 {
     grid-template-columns: 1fr;
   }
+}
+
+.subsection-heading {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ks-text-muted);
+  margin: 18px 0 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ks-border);
 }
 
 .grid-2.align-start {
@@ -649,11 +673,30 @@ body {
 .file-btn {
   display: inline-flex;
   cursor: pointer;
+  position: relative;
+}
+
+.file-btn:focus-within {
+  outline: 2px solid var(--ks-accent);
+  outline-offset: 2px;
 }
 
 .file-btn.disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.key-configured-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #6ee7b7;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
 }
 
 /* Flex & Spacing Utilities */
@@ -983,6 +1026,7 @@ body {
 }
 
 .preview-field-val {
+  font-family: var(--ks-font-jp);
   font-size: 13.5px;
   color: var(--ks-text);
   line-height: 1.58;
@@ -997,11 +1041,13 @@ body {
 }
 
 .preview-field-val ruby {
+  ruby-position: over;
   ruby-align: center;
 }
 
 .preview-field-val ruby rt {
   font-size: 9.5px;
+  line-height: 1.1;
   color: var(--ks-text-soft);
   letter-spacing: -0.02em;
 }
@@ -1115,7 +1161,16 @@ body {
 
 .legend-line.unknown { background: var(--ks-unknown); }
 .legend-line.learning { background: var(--ks-learning); }
-.legend-line.known { background: rgba(255, 255, 255, 0.25); }
+
+.legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.legend-dot.known {
+  background: var(--ks-known);
+}
 
 .playground-sentence {
   font-family: var(--ks-font-jp);
@@ -1131,6 +1186,11 @@ body {
   padding: 0 3px 1px;
   border-radius: 6px;
   transition: background 0.14s var(--ks-ease), box-shadow 0.14s ease;
+}
+
+.pg-token ruby {
+  ruby-position: over;
+  ruby-align: center;
 }
 
 .pg-token.pg-word {

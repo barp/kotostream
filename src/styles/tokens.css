@@ -1,4 +1,7 @@
-:root {
+:root,
+:host {
+  color-scheme: dark;
+
   /* Midnight Sumi / Cinema Obsidian palette */
   --ks-bg: #080a0f;
   --ks-bg-radial: radial-gradient(900px circle at 50% -180px, rgba(99, 102, 241, 0.14), transparent 65%);
@@ -19,7 +22,6 @@
   --ks-text: #f4f6fb;
   --ks-text-soft: #cdd5e4;
   --ks-text-muted: #8b95ad;
-  --ks-text-dim: #8b95ad;
 
   /* Accents & semantic mastery colors */
   --ks-accent: #747bff;
@@ -41,4 +43,27 @@
   --ks-shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.68);
   --ks-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --ks-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

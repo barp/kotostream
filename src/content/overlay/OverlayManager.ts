@@ -1,3 +1,4 @@
+import tokensCss from '../../styles/tokens.css?raw';
 import overlayCss from './overlay.css?raw';
 import type {
   AppSettings,
@@ -131,7 +132,7 @@ export class OverlayManager {
 
   private buildDom() {
     const style = document.createElement('style');
-    style.textContent = overlayCss;
+    style.textContent = `${tokensCss}\n${overlayCss}`;
     this.shadow.appendChild(style);
 
     // Toolbar
@@ -1153,7 +1154,7 @@ export class OverlayManager {
   private positionPopoverAboveSubtitles(anchorEl: HTMLElement, fromPanel = false) {
     const tokenRect = anchorEl.getBoundingClientRect();
     const subRect = this.subtitleBoxEl.getBoundingClientRect();
-    const popWidth = 340;
+    const popWidth = 356;
     const left = Math.max(
       12,
       Math.min(window.innerWidth - popWidth - 12, tokenRect.left + tokenRect.width / 2 - popWidth / 2)

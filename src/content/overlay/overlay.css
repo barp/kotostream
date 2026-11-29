@@ -1,26 +1,10 @@
 :host {
   all: initial;
-  --ks-bg: #080a0f;
+  color-scheme: dark;
+  /* Translucent glass surface overrides on top of shared tokens.css */
   --ks-surface: rgba(16, 19, 28, 0.94);
   --ks-surface-elevated: rgba(27, 32, 48, 0.84);
   --ks-surface-hover: rgba(36, 43, 64, 0.96);
-  --ks-border: rgba(255, 255, 255, 0.08);
-  --ks-border-strong: rgba(255, 255, 255, 0.15);
-  --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --ks-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', sans-serif;
-  --ks-font-jp: 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic', sans-serif;
-  --ks-text: #f4f6fb;
-  --ks-text-soft: #cdd5e4;
-  --ks-text-muted: #8b95ad;
-  --ks-accent: #747bff;
-  --ks-accent-light: #b4bcff;
-  --ks-accent-grad: linear-gradient(135deg, #5b5ef7 0%, #7c5cff 100%);
-  --ks-accent-grad-hover: linear-gradient(135deg, #4c4ff0 0%, #6b4af5 100%);
-  --ks-known: #34d399;
-  --ks-learning: #f5b942;
-  --ks-unknown: #f47272;
-  --ks-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --ks-scrollbar-thumb: rgba(255, 255, 255, 0.16);
   position: fixed;
   inset: 0;
   pointer-events: none;
@@ -238,6 +222,18 @@
   color: #ffffff;
 }
 
+.ks-btn-subtle-accent {
+  background: rgba(116, 123, 255, 0.14);
+  border-color: rgba(148, 155, 255, 0.3);
+  color: var(--ks-accent-light);
+}
+
+.ks-btn-subtle-accent:hover {
+  background: rgba(116, 123, 255, 0.28);
+  border-color: rgba(180, 188, 255, 0.5);
+  color: #ffffff;
+}
+
 .ks-btn-danger {
   background: rgba(220, 38, 38, 0.85);
   border-color: rgba(252, 165, 165, 0.4);
@@ -380,6 +376,7 @@
 
 .ks-token ruby {
   ruby-position: over;
+  ruby-align: center;
 }
 
 .ks-token rt {
@@ -687,7 +684,8 @@
 }
 
 .ks-history-text .ks-token rt {
-  font-size: 8px;
+  font-size: 9.5px;
+  line-height: 1.1;
 }
 
 .ks-sidebar-header-actions {
@@ -828,19 +826,27 @@
 }
 
 .ks-modal-editor {
-  padding: 15px 18px;
+  padding: 13px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   border-right: 1px solid rgba(255, 255, 255, 0.07);
   overflow-y: auto;
   min-height: 0;
+  background:
+    linear-gradient(#0d1018 30%, rgba(13, 16, 24, 0)) center top,
+    linear-gradient(rgba(13, 16, 24, 0), #0d1018 70%) center bottom,
+    radial-gradient(farthest-side at 50% 0, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) center top,
+    radial-gradient(farthest-side at 50% 100%, rgba(0, 0, 0, 0.55), rgba(0, 0, 0, 0)) center bottom;
+  background-repeat: no-repeat;
+  background-size: 100% 24px, 100% 24px, 100% 12px, 100% 14px;
+  background-attachment: local, local, scroll, scroll;
   scrollbar-width: thin;
   scrollbar-color: var(--ks-scrollbar-thumb) transparent;
 }
 
 .ks-modal-preview {
-  padding: 15px 18px;
+  padding: 13px 16px;
   background: radial-gradient(400px circle at 50% 0%, rgba(99, 102, 241, 0.08), transparent 70%), rgba(6, 8, 13, 0.72);
   display: flex;
   flex-direction: column;
@@ -907,7 +913,7 @@
 .ks-shot-img {
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: 170px;
+  max-height: 132px;
   object-fit: cover;
   border-radius: 8px;
   display: block;
@@ -952,6 +958,7 @@
 }
 
 .ks-preview-val {
+  font-family: var(--ks-font-jp);
   font-size: 14px;
   color: var(--ks-text);
   line-height: 1.58;
@@ -966,11 +973,13 @@
 }
 
 .ks-preview-val ruby {
+  ruby-position: over;
   ruby-align: center;
 }
 
 .ks-preview-val ruby rt {
   font-size: 9.5px;
+  line-height: 1.1;
   color: var(--ks-text-soft);
   letter-spacing: -0.02em;
 }

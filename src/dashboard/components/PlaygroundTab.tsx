@@ -181,6 +181,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       <div className="field">
         <input
           type="text"
+          aria-label="Japanese sentence to analyze"
           value={pgText}
           onChange={(e) => {
             setPgText(e.target.value);
@@ -196,7 +197,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         <div className="playground-legend">
           <span className="legend-item"><span className="legend-line unknown" /> Unknown</span>
           <span className="legend-item"><span className="legend-line learning" /> Learning</span>
-          <span className="legend-item"><span className="legend-line known" /> Known</span>
+          <span className="legend-item"><span className="legend-dot known" /> Known (no underline)</span>
         </div>
         <div className="playground-sentence">
           {pgTokens.map((t, idx) => (
@@ -276,8 +277,9 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             )}
 
             <div className="field mb-md">
-              <label>Sentence Translation {pgTranslating ? '(Translating…)' : ''}</label>
+              <label htmlFor="ks-pg-translation">Sentence Translation {pgTranslating ? '(Translating…)' : ''}</label>
               <textarea
+                id="ks-pg-translation"
                 rows={2}
                 value={pgTranslation}
                 onChange={(e) => setPgTranslation(e.target.value)}
@@ -286,8 +288,9 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             </div>
 
             <div className="field mb-md">
-              <label>Notes (optional)</label>
+              <label htmlFor="ks-pg-notes">Notes (optional)</label>
               <input
+                id="ks-pg-notes"
                 type="text"
                 value={pgNotes}
                 onChange={(e) => setPgNotes(e.target.value)}

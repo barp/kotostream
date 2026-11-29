@@ -18,6 +18,27 @@ const baseProps = (size: number, className?: string) => ({
   className: className ? `ks-svg-icon ${className}` : 'ks-svg-icon',
 });
 
+export const BrandMark: React.FC<IconProps> = ({ size = 20, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="currentColor"
+    aria-hidden="true"
+    className={className ? `ks-svg-icon ${className}` : 'ks-svg-icon'}
+  >
+    <rect x="9.6" y="2.8" width="4.8" height="2" rx="0.7" />
+    <rect x="3.5" y="6.6" width="17" height="2.1" rx="0.8" />
+    <rect x="6.5" y="10.4" width="11" height="1.9" rx="0.7" />
+    <rect x="6.5" y="13.8" width="11" height="1.9" rx="0.7" />
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M6.2 17.2h11.6v4.6H6.2v-4.6Zm2.1 1.6v1.4h7.4v-1.4H8.3Z"
+    />
+  </svg>
+);
+
 export const VolumeIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg {...baseProps(size, className)}>
     <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />

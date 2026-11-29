@@ -16,7 +16,7 @@ import { SubtitlesTab } from './components/SubtitlesTab';
 import { VocabTab } from './components/VocabTab';
 import { SettingsTab } from './components/SettingsTab';
 import { PlaygroundTab } from './components/PlaygroundTab';
-import { BookIcon, SlidersIcon, SparklesIcon, SubtitlesIcon } from '../components/Icons';
+import { BookIcon, BrandMark, SlidersIcon, SparklesIcon, SubtitlesIcon } from '../components/Icons';
 
 type DashboardTab = 'subtitles' | 'vocab' | 'settings' | 'playground';
 
@@ -107,7 +107,7 @@ export const Dashboard: React.FC = () => {
     <div className="layout">
       <header className="topbar">
         <div className="brand">
-          <div className="logo">言</div>
+          <div className="logo"><BrandMark size={24} /></div>
           <div>
             <h1>KotoStream</h1>
             <p>Japanese Immersion • AI Subtitles &amp; Anki Mining for Prime Video, YouTube &amp; Netflix</p>
@@ -122,7 +122,13 @@ export const Dashboard: React.FC = () => {
           >
             <SubtitlesIcon size={14} />
             <span>Subtitles</span>
-            <span className="tab-count">{subtitleLibrary.length}</span>
+            <span
+              className="tab-count"
+              title={`${subtitleLibrary.length} saved subtitle track${subtitleLibrary.length === 1 ? '' : 's'}`}
+              aria-label={`${subtitleLibrary.length} saved subtitle tracks`}
+            >
+              {subtitleLibrary.length}
+            </span>
           </button>
           <button
             type="button"
@@ -131,7 +137,13 @@ export const Dashboard: React.FC = () => {
           >
             <BookIcon size={14} />
             <span>Vocab &amp; Cards</span>
-            <span className="tab-count">{cards.length}</span>
+            <span
+              className="tab-count"
+              title={`${cards.length} mined card${cards.length === 1 ? '' : 's'} · ${Object.keys(vocabMap).length.toLocaleString()} tracked words`}
+              aria-label={`${cards.length} mined cards`}
+            >
+              {cards.length} {cards.length === 1 ? 'card' : 'cards'}
+            </span>
           </button>
           <button
             type="button"
