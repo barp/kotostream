@@ -1309,18 +1309,51 @@ export class OverlayManager {
     meta?: string;
   }> {
     if (!this.settings.anki.includeScreenshot) return {};
+
+    // Ensure we capture the currently connected, visible <video> (sites like Prime Video can swap <video> elements)
+    let video = this.video;
+    if (!video || !video.isConnected || video.getBoundingClientRect().width < 40) {
+      const fresh = this.adapter.findVideo();
+      if (fresh) {
+        video = fresh;
+        this.video = fresh;
+      }
+    }
+
+    const savedSidebarScroll = this.sidebarListEl.scrollTop;
+    const hosts = Array.from(document.querySelectorAll<HTMLElement>('#kotostream-overlay-host'));
+    if (!hosts.includes(this.host)) hosts.push(this.host);
+    const savedHostStyles = hosts.map((el) => ({
+      el,
+      display: [el.style.getPropertyValue('display'), el.style.getPropertyPriority('display')] as const,
+      visibility: [el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')] as const,
+      opacity: [el.style.getPropertyValue('opacity'), el.style.getPropertyPriority('opacity')] as const,
+    }));
+
     const shot = await captureCleanVideoScreenshot(
-      this.video,
+      video,
       {
         format: this.settings.anki.screenshotFormat,
         maxHeight: this.settings.anki.screenshotMaxHeight,
         quality: this.settings.anki.screenshotQuality,
       },
       () => {
-        this.host.style.visibility = 'hidden';
+        for (const { el } of savedHostStyles) {
+          el.style.setProperty('display', 'none', 'important');
+          el.style.setProperty('visibility', 'hidden', 'important');
+          el.style.setProperty('opacity', '0', 'important');
+        }
       },
       () => {
-        this.host.style.visibility = 'visible';
+        for (const { el, display, visibility, opacity } of savedHostStyles) {
+          if (display[0]) el.style.setProperty('display', display[0], display[1]);
+          else el.style.removeProperty('display');
+          if (visibility[0]) el.style.setProperty('visibility', visibility[0], visibility[1]);
+          else el.style.removeProperty('visibility');
+          if (opacity[0]) el.style.setProperty('opacity', opacity[0], opacity[1]);
+          else el.style.removeProperty('opacity');
+        }
+        this.sidebarListEl.scrollTop = savedSidebarScroll;
       }
     );
     if (!shot) return {};

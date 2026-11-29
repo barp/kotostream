@@ -114,12 +114,11 @@ export const primeVideoAdapter: SiteAdapter = {
   },
 
   findVideo(): HTMLVideoElement | null {
-    const playerContainer = document.querySelector(
-      '#dv-web-player, .webPlayerSDKContainer, .cascadesContainer, .rendererContainer'
+    const scopedVideos = Array.from(
+      document.querySelectorAll<HTMLVideoElement>(
+        '#dv-web-player video, .webPlayerSDKContainer video, .cascadesContainer video, .rendererContainer video'
+      )
     );
-    const scopedVideos = playerContainer
-      ? Array.from(playerContainer.querySelectorAll('video'))
-      : [];
     const primary = selectPrimaryVideo(scopedVideos);
     if (primary) return primary;
 
