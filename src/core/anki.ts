@@ -1,4 +1,6 @@
 import type { AnkiSettings, FuriganaFormat, MinedCard } from '../types';
+import { alignFuriganaSegments } from './furigana';
+import { escapeHtml } from './html';
 
 export interface AnkiInvokeResponse<T = unknown> {
   result: T;
@@ -34,8 +36,11 @@ export async function invokeAnkiConnect<T = unknown>(
       action,
       params,
       url,
-    })) as { result?: T; error?: string };
-    if (res?.error) {
+    })) as { result?: T; error?: string } | undefined;
+    if (!res) {
+      throw new Error('Background service worker did not respond');
+    }
+    if (res.error) {
       throw new Error(res.error);
     }
     return res.result as T;
@@ -73,9 +78,6 @@ export async function getAnkiModels(url: string): Promise<string[]> {
 export async function getAnkiModelFields(modelName: string, url: string): Promise<string[]> {
   return invokeAnkiConnect<string[]>('modelFieldNames', { modelName }, url);
 }
-
-import { alignFuriganaSegments } from './furigana';
-import { escapeHtml } from './html';
 
 /**
  * Formats a Japanese word with furigana according to Migaku-style settings.
@@ -251,13 +253,13 @@ export function buildAnkiFieldPreview(
     if (fieldHasImage && card.screenshotDataUrl) {
       html = html.replace(
         '<img src="__PREVIEW_IMAGE__">',
-        `<img class="ks-preview-img" src="${card.screenshotDataUrl}" alt="Video screenshot">`
+        `<img class="ks-preview-img" src="${escapeHtml(card.screenshotDataUrl)}" alt="Video screenshot">`
       );
     }
     if (fieldHasAudio) {
       html = html.replace(
         '[sound:__PREVIEW_AUDIO__]',
-        `<span class="ks-preview-audio-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg> Sentence Audio Clip</span>`
+        `<span class="ks-preview-audio-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg> Sentence Audio Clip</span>`
       );
     }
 

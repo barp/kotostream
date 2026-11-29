@@ -13,12 +13,36 @@ import {
   BookIcon,
   BrandMark,
   ChevronDownIcon,
+  EyeIcon,
+  EyeOffIcon,
   SlidersIcon,
   SparklesIcon,
   SubtitlesIcon,
   VolumeIcon,
   VolumeMuteIcon,
 } from '../components/Icons';
+
+function isRestrictedTabUrl(url?: string): boolean {
+  if (!url) return true;
+  return /^(chrome|chrome-extension|edge|brave|about|view-source|devtools):/i.test(url) ||
+    /^https?:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com)/i.test(url);
+}
+
+function isKnownStreamingUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    return (
+      host.includes('primevideo.com') ||
+      (host.includes('amazon.') && u.pathname.includes('video')) ||
+      (host.includes('youtube.com') && u.pathname.startsWith('/watch')) ||
+      host.includes('netflix.com')
+    );
+  } catch {
+    return false;
+  }
+}
 
 function detectSiteLabel(url?: string): string {
   if (!url) return 'Browser Tab';
@@ -53,48 +77,67 @@ export const Popup: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [stats, setStats] = useState({ known: 0, learning: 0, mined: 0 });
   const activeTabIdRef = React.useRef<number | undefined>(undefined);
+  const activeTabTitleRef = React.useRef<string>('');
 
   // Automatic Jimaku subtitle matching state
   const [searchQuery, setSearchQuery] = useState('');
   const [episodeInput, setEpisodeInput] = useState('');
   const [detectedRawTitle, setDetectedRawTitle] = useState('');
   const [activeTrackName, setActiveTrackName] = useState<string | null>(null);
+  const [activeTrackLineCount, setActiveTrackLineCount] = useState<number | null>(null);
   const [showJimakuPicker, setShowJimakuPicker] = useState(false);
   const [jimakuEntries, setJimakuEntries] = useState<JimakuEntry[]>([]);
   const [selectedEntry, setSelectedEntry] = useState<JimakuEntry | null>(null);
   const [jimakuFiles, setJimakuFiles] = useState<JimakuFile[]>([]);
   const [subStatus, setSubStatus] = useState<string>('');
   const [subError, setSubError] = useState<string>('');
+  const [isSearchingJimaku, setIsSearchingJimaku] = useState(false);
+  const [loadingJimakuFiles, setLoadingJimakuFiles] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [togglingExtension, setTogglingExtension] = useState(false);
   const [loadingFileUrl, setLoadingFileUrl] = useState<string | null>(null);
   const [jimakuKeyDraft, setJimakuKeyDraft] = useState<string>('');
+  const [showJimakuKey, setShowJimakuKey] = useState(false);
+  const jimakuReqSeqRef = React.useRef(0);
 
   const handleSaveJimakuKeyInline = async (e: React.FormEvent) => {
     e.preventDefault();
     const key = jimakuKeyDraft.trim();
     if (!key || !settings) return;
-    const updated: AppSettings = {
-      ...settings,
-      subtitles: { ...settings.subtitles, jimakuApiKey: key },
-    };
-    await saveSettings(updated);
-    setSettings(updated);
-    setJimakuKeyDraft('');
-    if (searchQuery.trim()) {
-      void runJimakuSearch(searchQuery, episodeInput);
+    try {
+      const updated: AppSettings = {
+        ...settings,
+        subtitles: { ...settings.subtitles, jimakuApiKey: key },
+      };
+      await saveSettings(updated);
+      setSettings(updated);
+      setJimakuKeyDraft('');
+      setSubError('');
+      if (searchQuery.trim()) {
+        void runJimakuSearch(searchQuery, episodeInput);
+      }
+    } catch {
+      setSubError('Failed to save Jimaku API key.');
     }
   };
 
-  const loadFilesForEntry = async (entry: JimakuEntry, epStr: string) => {
+  const loadFilesForEntry = async (entry: JimakuEntry, epStr: string, seqOverride?: number) => {
+    const seq = seqOverride ?? ++jimakuReqSeqRef.current;
     setSelectedEntry(entry);
+    setJimakuFiles([]);
+    setLoadingJimakuFiles(true);
     setSubStatus(`Loading files for ${entry.name}…`);
     setSubError('');
     try {
-      const epNum = epStr.trim() ? Number(epStr.trim()) : undefined;
+      const parsedEp = Number(epStr.trim());
+      const epNum = epStr.trim() && Number.isFinite(parsedEp) && parsedEp > 0 ? parsedEp : undefined;
       const res = (await chrome.runtime.sendMessage({
         type: 'JIMAKU_LIST_FILES',
         entryId: entry.id,
         episode: epNum,
       } satisfies ExtensionMessage)) as { files?: JimakuFile[]; error?: string };
+
+      if (seq !== jimakuReqSeqRef.current) return;
 
       if (res?.error) {
         setSubError(res.error);
@@ -109,13 +152,20 @@ export const Popup: React.FC = () => {
         );
       }
     } catch {
+      if (seq !== jimakuReqSeqRef.current) return;
       setSubError('Failed to fetch Jimaku files.');
+    } finally {
+      if (seq === jimakuReqSeqRef.current) {
+        setLoadingJimakuFiles(false);
+      }
     }
   };
 
   const runJimakuSearch = async (query: string, epStr: string) => {
     const q = query.trim();
     if (!q) return;
+    const seq = ++jimakuReqSeqRef.current;
+    setIsSearchingJimaku(true);
     setSubStatus(`Searching Jimaku for “${q}”…`);
     setSubError('');
     setJimakuEntries([]);
@@ -127,6 +177,8 @@ export const Popup: React.FC = () => {
         type: 'JIMAKU_SEARCH',
         query: q,
       } satisfies ExtensionMessage)) as { entries?: JimakuEntry[]; error?: string };
+
+      if (seq !== jimakuReqSeqRef.current) return;
 
       if (res?.error) {
         setSubError(res.error);
@@ -141,11 +193,83 @@ export const Popup: React.FC = () => {
         return;
       }
 
-      await loadFilesForEntry(entries[0], epStr);
+      await loadFilesForEntry(entries[0], epStr, seq);
     } catch {
+      if (seq !== jimakuReqSeqRef.current) return;
       setSubError('Jimaku search failed.');
       setSubStatus('');
+    } finally {
+      if (seq === jimakuReqSeqRef.current) {
+        setIsSearchingJimaku(false);
+      }
     }
+  };
+
+  const detectMediaForTab = async (
+    targetTabId: number | undefined,
+    targetUrl: string | undefined,
+    targetTitle: string | undefined,
+    jimakuApiKey: string
+  ) => {
+    let detectedShow = '';
+    let detectedEp = '';
+    let hasVideoPageInfo = false;
+    if (targetTabId && !isRestrictedTabUrl(targetUrl)) {
+      let info:
+        | {
+            rawTitle?: string;
+            showName?: string;
+            episodeNumber?: number;
+            activeTrackName?: string | null;
+          }
+        | undefined;
+
+      try {
+        info = (await chrome.tabs.sendMessage(targetTabId, {
+          type: 'GET_PAGE_MEDIA_INFO',
+        } satisfies ExtensionMessage)) as typeof info;
+      } catch {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: targetTabId },
+            files: ['content.js'],
+          });
+          info = (await chrome.tabs.sendMessage(targetTabId, {
+            type: 'GET_PAGE_MEDIA_INFO',
+          } satisfies ExtensionMessage)) as typeof info;
+        } catch {
+          // Fall back to tab title below
+        }
+      }
+
+      if (info?.rawTitle) {
+        hasVideoPageInfo = true;
+        setDetectedRawTitle(info.rawTitle);
+      }
+      if (info?.showName) detectedShow = info.showName;
+      if (info?.episodeNumber) detectedEp = String(info.episodeNumber);
+      if (info?.activeTrackName) setActiveTrackName(info.activeTrackName);
+
+      if (!detectedShow && targetTitle && isKnownStreamingUrl(targetUrl)) {
+        setDetectedRawTitle(targetTitle);
+        const parsed = parseMediaTitle(targetTitle);
+        detectedShow = parsed.showName;
+        if (parsed.episodeNumber) detectedEp = String(parsed.episodeNumber);
+      }
+
+      setSearchQuery(detectedShow);
+      setEpisodeInput(detectedEp);
+
+      const ignoredTitles = new Set(['Amazon Prime Video', 'Prime Video', 'YouTube', 'Netflix', 'New Tab', '']);
+      const shouldAutoSearch = hasVideoPageInfo || isKnownStreamingUrl(targetUrl);
+      if (!info?.activeTrackName && shouldAutoSearch && jimakuApiKey.trim() && !ignoredTitles.has(detectedShow)) {
+        void runJimakuSearch(detectedShow, detectedEp);
+      }
+      return;
+    }
+
+    setSearchQuery(detectedShow);
+    setEpisodeInput(detectedEp);
   };
 
   useEffect(() => {
@@ -159,6 +283,7 @@ export const Popup: React.FC = () => {
 
       const activeTab = tabs[0];
       activeTabIdRef.current = activeTab?.id;
+      activeTabTitleRef.current = activeTab?.title ?? '';
       setTabId(activeTab?.id);
       setTabUrl(activeTab?.url ?? '');
       setSiteLabel(detectSiteLabel(activeTab?.url));
@@ -171,63 +296,23 @@ export const Popup: React.FC = () => {
         mined: cards.length,
       });
 
-      const capRes = (await chrome.runtime.sendMessage({
-        type: 'GET_CAPTURE_STATE',
-      } satisfies ExtensionMessage)) as { state?: CaptureState; activeTabId?: number | null };
+      const capRes = (await chrome.runtime
+        .sendMessage({
+          type: 'GET_CAPTURE_STATE',
+        } satisfies ExtensionMessage)
+        .catch(() => undefined)) as { state?: CaptureState; activeTabId?: number | null } | undefined;
       if (capRes?.state) {
         setCaptureState(capRes.state);
         setCaptureTabId(capRes.activeTabId ?? ('tabId' in capRes.state ? capRes.state.tabId : null));
       }
 
-      let detectedShow = '';
-      let detectedEp = '';
-      if (loadedSettings.enabled && activeTab?.id) {
-        let info:
-          | {
-              rawTitle?: string;
-              showName?: string;
-              episodeNumber?: number;
-              activeTrackName?: string | null;
-            }
-          | undefined;
-
-        try {
-          info = (await chrome.tabs.sendMessage(activeTab.id, {
-            type: 'GET_PAGE_MEDIA_INFO',
-          } satisfies ExtensionMessage)) as typeof info;
-        } catch {
-          try {
-            await chrome.scripting.executeScript({
-              target: { tabId: activeTab.id },
-              files: ['content.js'],
-            });
-            info = (await chrome.tabs.sendMessage(activeTab.id, {
-              type: 'GET_PAGE_MEDIA_INFO',
-            } satisfies ExtensionMessage)) as typeof info;
-          } catch {
-            // Fall back to tab title below
-          }
-        }
-
-        if (info?.rawTitle) setDetectedRawTitle(info.rawTitle);
-        if (info?.showName) detectedShow = info.showName;
-        if (info?.episodeNumber) detectedEp = String(info.episodeNumber);
-        if (info?.activeTrackName) setActiveTrackName(info.activeTrackName);
-
-        if (!detectedShow && activeTab.title) {
-          setDetectedRawTitle(activeTab.title);
-          const parsed = parseMediaTitle(activeTab.title);
-          detectedShow = parsed.showName;
-          if (parsed.episodeNumber) detectedEp = String(parsed.episodeNumber);
-        }
-      }
-
-      setSearchQuery(detectedShow);
-      setEpisodeInput(detectedEp);
-
-      const ignoredTitles = new Set(['Amazon Prime Video', 'Prime Video', 'YouTube', 'Netflix', 'New Tab', '']);
-      if (loadedSettings.enabled && loadedSettings.subtitles.jimakuApiKey.trim() && !ignoredTitles.has(detectedShow)) {
-        void runJimakuSearch(detectedShow, detectedEp);
+      if (loadedSettings.enabled) {
+        await detectMediaForTab(
+          activeTab?.id,
+          activeTab?.url,
+          activeTab?.title,
+          loadedSettings.subtitles.jimakuApiKey
+        );
       }
     };
 
@@ -249,6 +334,8 @@ export const Popup: React.FC = () => {
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, []);
 
+  const isRestrictedTab = isRestrictedTabUrl(tabUrl);
+
   const handleApplyJimakuFile = async (file: JimakuFile) => {
     setLoadingFileUrl(file.url);
     setSubError('');
@@ -269,39 +356,60 @@ export const Popup: React.FC = () => {
         return;
       }
 
+      const canSyncToTab = Boolean(tabId) && !isRestrictedTab;
       const savedTrack = await saveSubtitleTrack({
         title: selectedEntry?.name || searchQuery || file.name,
         fileName: file.name,
-        urlKey: tabUrl || undefined,
+        urlKey: canSyncToTab ? tabUrl || undefined : undefined,
         offsetSec: 0,
         source: 'jimaku',
         cues,
       });
 
-      if (tabId) {
-        await chrome.scripting
-          .executeScript({ target: { tabId }, files: ['content.js'] })
-          .catch(() => {});
-        await chrome.tabs
-          .sendMessage(tabId, {
-            type: 'APPLY_SUBTITLE_TRACK',
-            track: savedTrack,
-          } satisfies ExtensionMessage)
-          .catch(() => {});
+      if (!canSyncToTab || !tabId) {
+        setSubStatus(
+          `Saved “${savedTrack.fileName}” (${cues.length} lines) to Subtitle Library — open a video tab to sync.`
+        );
+        return;
+      }
 
-        const bufState = (await chrome.runtime.sendMessage({
+      await chrome.scripting
+        .executeScript({ target: { tabId }, files: ['content.js'] })
+        .catch(() => {});
+      let appliedToTab = false;
+      try {
+        await chrome.tabs.sendMessage(tabId, {
+          type: 'APPLY_SUBTITLE_TRACK',
+          track: savedTrack,
+        } satisfies ExtensionMessage);
+        appliedToTab = true;
+      } catch {
+        appliedToTab = false;
+      }
+
+      if (!appliedToTab) {
+        setSubStatus(
+          `Saved “${savedTrack.fileName}” (${cues.length} lines) to Subtitle Library — open or reload the video tab to sync.`
+        );
+        return;
+      }
+
+      const bufState = (await chrome.runtime
+        .sendMessage({
           type: 'START_AUDIO_BUFFER',
           tabId,
-        } satisfies ExtensionMessage)) as CaptureState;
-        if (bufState?.status) {
-          setCaptureState(bufState);
-          setCaptureTabId(bufState.status === 'idle' || bufState.status === 'error' ? null : tabId);
-        }
+        } satisfies ExtensionMessage)
+        .catch(() => undefined)) as CaptureState | undefined;
+      if (bufState?.status) {
+        setCaptureState(bufState);
+        setCaptureTabId(bufState.status === 'idle' || bufState.status === 'error' ? null : tabId);
       }
 
       setActiveTrackName(savedTrack.fileName);
+      setActiveTrackLineCount(cues.length);
       setShowJimakuPicker(false);
-      setSubStatus(`Loaded “${savedTrack.fileName}” (${cues.length} lines) + audio buffer active!`);
+    } catch {
+      setSubError('Failed to apply subtitle file.');
     } finally {
       setLoadingFileUrl(null);
     }
@@ -326,73 +434,132 @@ export const Popup: React.FC = () => {
 
   const isAudioBufferActive = effectiveCaptureState.status === 'buffering' || isCapturingLive;
 
+  const handleStopOtherTabCapture = async () => {
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      const next = (await chrome.runtime.sendMessage({
+        type: 'STOP_CAPTURE',
+      } satisfies ExtensionMessage)) as CaptureState;
+      if (next?.status) {
+        setCaptureState(next);
+        setCaptureTabId(null);
+      }
+    } catch (err) {
+      setCaptureState({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Failed to stop audio capture.',
+      });
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
   const handleToggleAudioBuffer = async () => {
-    const type = isAudioBufferActive ? 'STOP_CAPTURE' : 'START_AUDIO_BUFFER';
-    const next = (await chrome.runtime.sendMessage({
-      type,
-      tabId,
-    } satisfies ExtensionMessage)) as CaptureState;
-    if (next?.status) {
-      setCaptureState(next);
-      setCaptureTabId(next.status === 'idle' || next.status === 'error' ? null : (tabId ?? null));
+    if (captureBusy || isCapturingLive || isRestrictedTab) return;
+    setCaptureBusy(true);
+    try {
+      const type = effectiveCaptureState.status === 'buffering' ? 'STOP_CAPTURE' : 'START_AUDIO_BUFFER';
+      const next = (await chrome.runtime.sendMessage({
+        type,
+        tabId,
+      } satisfies ExtensionMessage)) as CaptureState;
+      if (next?.status) {
+        setCaptureState(next);
+        setCaptureTabId(next.status === 'idle' || next.status === 'error' ? null : (tabId ?? null));
+      }
+    } catch (err) {
+      setCaptureState({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Failed to toggle sentence audio buffer.',
+      });
+    } finally {
+      setCaptureBusy(false);
     }
   };
 
   const handleToggleCapture = async () => {
-    const type = isCapturingLive ? 'STOP_CAPTURE' : 'START_CAPTURE';
-    const next = (await chrome.runtime.sendMessage({
-      type,
-      tabId,
-    } satisfies ExtensionMessage)) as CaptureState;
-    if (next?.status) {
-      setCaptureState(next);
-      setCaptureTabId(next.status === 'idle' || next.status === 'error' ? null : (tabId ?? null));
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      const type = isCapturingLive ? 'STOP_CAPTURE' : 'START_CAPTURE';
+      const next = (await chrome.runtime.sendMessage({
+        type,
+        tabId,
+      } satisfies ExtensionMessage)) as CaptureState;
+      if (next?.status) {
+        setCaptureState(next);
+        setCaptureTabId(next.status === 'idle' || next.status === 'error' ? null : (tabId ?? null));
+      }
+    } catch (err) {
+      setCaptureState({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Failed to toggle AI capture.',
+      });
+    } finally {
+      setCaptureBusy(false);
     }
   };
 
   const isEnabled = settings?.enabled ?? true;
 
   const handleToggleExtension = async () => {
-    if (!settings) return;
-    const nextEnabled = !settings.enabled;
-    const updated: AppSettings = { ...settings, enabled: nextEnabled };
-    await saveSettings(updated);
-    setSettings(updated);
+    if (!settings || togglingExtension) return;
+    setTogglingExtension(true);
+    try {
+      const nextEnabled = !settings.enabled;
+      const updated: AppSettings = { ...settings, enabled: nextEnabled };
+      await saveSettings(updated);
+      setSettings(updated);
 
-    if (!nextEnabled) {
-      if (isAudioBufferActive || stateBelongsToOtherTab) {
-        const stopped = (await chrome.runtime.sendMessage({
-          type: 'STOP_CAPTURE',
-        } satisfies ExtensionMessage)) as CaptureState;
-        if (stopped?.status) {
-          setCaptureState(stopped);
-          setCaptureTabId(null);
+      if (!nextEnabled) {
+        if (isAudioBufferActive || stateBelongsToOtherTab) {
+          const stopped = (await chrome.runtime.sendMessage({
+            type: 'STOP_CAPTURE',
+          } satisfies ExtensionMessage)) as CaptureState;
+          if (stopped?.status) {
+            setCaptureState(stopped);
+            setCaptureTabId(null);
+          }
+        }
+        if (tabId) {
+          await chrome.tabs
+            .sendMessage(tabId, { type: 'SET_ENABLED', enabled: false } satisfies ExtensionMessage)
+            .catch(() => {
+              chrome.scripting
+                .executeScript({
+                  target: { tabId },
+                  func: () => {
+                    document.querySelectorAll('#kotostream-overlay-host').forEach((el) => el.remove());
+                  },
+                })
+                .catch(() => {});
+            });
+        }
+      } else if (nextEnabled && tabId) {
+        if (!isRestrictedTab) {
+          await chrome.scripting
+            .executeScript({ target: { tabId }, files: ['content.js'] })
+            .catch(() => {});
+          await chrome.tabs
+            .sendMessage(tabId, { type: 'SET_ENABLED', enabled: true } satisfies ExtensionMessage)
+            .catch(() => {});
+        }
+        if (searchQuery.trim()) {
+          if (jimakuEntries.length === 0 && updated.subtitles.jimakuApiKey.trim()) {
+            void runJimakuSearch(searchQuery, episodeInput);
+          }
+        } else {
+          await detectMediaForTab(
+            tabId,
+            tabUrl,
+            activeTabTitleRef.current,
+            updated.subtitles.jimakuApiKey
+          );
         }
       }
-      if (tabId) {
-        await chrome.tabs
-          .sendMessage(tabId, { type: 'SET_ENABLED', enabled: false } satisfies ExtensionMessage)
-          .catch(() => {
-            chrome.scripting
-              .executeScript({
-                target: { tabId },
-                func: () => {
-                  document.querySelectorAll('#kotostream-overlay-host').forEach((el) => el.remove());
-                },
-              })
-              .catch(() => {});
-          });
-      }
-    } else if (nextEnabled && tabId) {
-      await chrome.scripting
-        .executeScript({ target: { tabId }, files: ['content.js'] })
-        .catch(() => {});
-      await chrome.tabs
-        .sendMessage(tabId, { type: 'SET_ENABLED', enabled: true } satisfies ExtensionMessage)
-        .catch(() => {});
-      if (searchQuery.trim() && jimakuEntries.length === 0 && updated.subtitles.jimakuApiKey.trim()) {
-        void runJimakuSearch(searchQuery, episodeInput);
-      }
+    } finally {
+      setTogglingExtension(false);
     }
   };
 
@@ -400,29 +567,53 @@ export const Popup: React.FC = () => {
     chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD', tab } satisfies ExtensionMessage).catch(() => {});
   };
 
+  if (!settings) {
+    return (
+      <div className="popup" aria-busy="true" aria-label="Loading KotoStream">
+        <header className="header">
+          <div className="brand">
+            <div className="logo"><BrandMark size={19} /></div>
+            <div>
+              <h1 className="brand-title">KotoStream</h1>
+              <div className="brand-sub">Loading…</div>
+            </div>
+          </div>
+        </header>
+        <div className="skeleton-card" />
+        <div className="skeleton-card short" />
+        <div className="skeleton-card short" />
+      </div>
+    );
+  }
+
   return (
     <div className="popup">
-      <div className="header">
+      <header className="header">
         <div className="brand">
           <div className={`logo ${isEnabled ? '' : 'dim'}`}><BrandMark size={19} /></div>
-          <div>
-            <div className="brand-title">KotoStream</div>
-            <div className="brand-sub">{siteLabel}</div>
+          <div className="brand-meta">
+            <h1 className="brand-title">KotoStream</h1>
+            <div className="brand-sub" title={siteLabel}>{siteLabel}</div>
           </div>
         </div>
         <div className="header-actions">
           <button
             type="button"
+            role="switch"
+            aria-label="Enable KotoStream on video pages"
+            aria-checked={isEnabled}
+            disabled={togglingExtension}
             className={`power-toggle ${isEnabled ? 'on' : ''}`}
             onClick={() => void handleToggleExtension()}
             title={isEnabled ? 'Disable KotoStream on video pages' : 'Enable KotoStream on video pages'}
           >
-            <span className="power-knob" />
+            <span className="power-knob" aria-hidden="true" />
             <span>{isEnabled ? 'ON' : 'OFF'}</span>
           </button>
         </div>
-      </div>
+      </header>
 
+      <main className="popup-main">
       {!isEnabled ? (
         <div className="disabled-banner">
           <div className="disabled-banner-title">KotoStream is disabled</div>
@@ -432,6 +623,7 @@ export const Popup: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-inline"
+            disabled={togglingExtension}
             onClick={() => void handleToggleExtension()}
           >
             Enable KotoStream
@@ -441,14 +633,26 @@ export const Popup: React.FC = () => {
         <>
           <div className="card">
             <div className="section-title">
-              <span>Matching Subtitles (Jimaku)</span>
+              <span>Subtitles (Jimaku)</span>
               {activeTrackName && (
                 <span className="sync-actions">
-                  <span className="sync-badge">● Synced</span>
+                  <span className="sync-badge"><span className="sync-dot" aria-hidden="true" />Synced</span>
                   <button
                     type="button"
                     className="link-toggle"
-                    onClick={() => setShowJimakuPicker((v) => !v)}
+                    onClick={() => {
+                      const nextOpen = !showJimakuPicker;
+                      setShowJimakuPicker(nextOpen);
+                      if (
+                        nextOpen &&
+                        jimakuEntries.length === 0 &&
+                        !isSearchingJimaku &&
+                        searchQuery.trim() &&
+                        settings.subtitles.jimakuApiKey.trim()
+                      ) {
+                        void runJimakuSearch(searchQuery, episodeInput);
+                      }
+                    }}
                     aria-expanded={showJimakuPicker}
                   >
                     {showJimakuPicker ? 'Hide' : 'Change'}
@@ -461,29 +665,55 @@ export const Popup: React.FC = () => {
             {activeTrackName && (
               <div className={`ok-box ${!showJimakuPicker ? 'no-margin' : ''}`}>
                 Active: <strong>{activeTrackName}</strong>
+                {activeTrackLineCount !== null && <span> · {activeTrackLineCount} lines</span>}
                 <div className="ok-sub">Use -0.5s / +0.5s on the video toolbar to fine-tune sync.</div>
               </div>
             )}
 
             {(!activeTrackName || showJimakuPicker) &&
-              (settings && !settings.subtitles.jimakuApiKey.trim() ? (
+              (!settings.subtitles.jimakuApiKey.trim() ? (
                 <div>
                   <div className="key-hint">
-                    Paste your free API key from <strong>jimaku.cc/account</strong> to auto-find Japanese subtitles:
+                    Paste your free API key from{' '}
+                    <a
+                      className="inline-link"
+                      href="https://jimaku.cc/account"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      jimaku.cc/account
+                    </a>{' '}
+                    to auto-find Japanese subtitles:
                   </div>
                   <form className="mini-search no-margin" onSubmit={handleSaveJimakuKeyInline}>
-                    <input
-                      className="input-grow"
-                      type="password"
-                      aria-label="Jimaku API key"
-                      placeholder="Paste Jimaku API key…"
-                      value={jimakuKeyDraft}
-                      onChange={(e) => setJimakuKeyDraft(e.target.value)}
-                    />
-                    <button type="submit" className="btn btn-primary btn-xs">
+                    <div className="input-with-toggle input-grow">
+                      <input
+                        className="input-full"
+                        type={showJimakuKey ? 'text' : 'password'}
+                        aria-label="Jimaku API key"
+                        placeholder="Paste Jimaku API key…"
+                        value={jimakuKeyDraft}
+                        onChange={(e) => setJimakuKeyDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="input-toggle-btn"
+                        onClick={() => setShowJimakuKey((v) => !v)}
+                        aria-label={showJimakuKey ? 'Hide Jimaku API key' : 'Show Jimaku API key'}
+                        aria-pressed={showJimakuKey}
+                      >
+                        {showJimakuKey ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-xs"
+                      disabled={!jimakuKeyDraft.trim()}
+                    >
                       Save
                     </button>
                   </form>
+                  {subError && <div className="error-box" role="alert">{subError}</div>}
                 </div>
               ) : (
                 <>
@@ -504,15 +734,21 @@ export const Popup: React.FC = () => {
                     />
                     <input
                       className="input-ep"
-                      type="number"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       aria-label="Episode number"
-                      min={1}
                       placeholder="Ep"
                       value={episodeInput}
-                      onChange={(e) => setEpisodeInput(e.target.value)}
+                      onChange={(e) => setEpisodeInput(e.target.value.replace(/[^\d]/g, ''))}
                     />
-                    <button type="submit" className="btn btn-primary btn-xs">
-                      Find
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-xs"
+                      aria-label={isSearchingJimaku ? 'Searching Jimaku' : 'Find subtitles'}
+                      disabled={isSearchingJimaku || !searchQuery.trim()}
+                    >
+                      {isSearchingJimaku ? '…' : 'Find'}
                     </button>
                   </form>
 
@@ -529,6 +765,7 @@ export const Popup: React.FC = () => {
                           key={entry.id}
                           type="button"
                           className={`chip ${selectedEntry?.id === entry.id ? 'active' : ''}`}
+                          aria-pressed={selectedEntry?.id === entry.id}
                           title={entry.name}
                           onClick={() => void loadFilesForEntry(entry, episodeInput)}
                         >
@@ -538,9 +775,9 @@ export const Popup: React.FC = () => {
                     </div>
                   )}
 
-                  {subStatus && <div className="status-note">{subStatus}</div>}
+                  {subStatus && <div className="status-note" role="status" aria-live="polite">{subStatus}</div>}
 
-                  {subError && <div className="error-box tight">{subError}</div>}
+                  {subError && <div className="error-box tight" role="alert">{subError}</div>}
 
                   {jimakuFiles.length > 0 && (
                     <div className="sub-list">
@@ -550,10 +787,19 @@ export const Popup: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-subtle-accent btn-xs"
-                            disabled={loadingFileUrl === file.url}
+                            aria-label={
+                              loadingFileUrl === file.url
+                                ? isRestrictedTab || !tabId
+                                  ? `Saving ${file.name}`
+                                  : `Loading ${file.name}`
+                                : isRestrictedTab || !tabId
+                                  ? `Save ${file.name} to library`
+                                  : `Load ${file.name}`
+                            }
+                            disabled={loadingFileUrl !== null || loadingJimakuFiles || isSearchingJimaku}
                             onClick={() => void handleApplyJimakuFile(file)}
                           >
-                            {loadingFileUrl === file.url ? '…' : 'Load'}
+                            {loadingFileUrl === file.url ? '…' : isRestrictedTab || !tabId ? 'Save' : 'Load'}
                           </button>
                         </div>
                       ))}
@@ -564,21 +810,29 @@ export const Popup: React.FC = () => {
           </div>
 
           <div className="card">
-            <div className="capture-status">
+            <div
+              className="capture-status"
+              aria-live={effectiveCaptureState.status === 'prescanning' ? 'off' : 'polite'}
+            >
               <span
+                aria-hidden="true"
                 className={`dot ${
-                  effectiveCaptureState.status === 'buffering'
-                    ? 'listening'
-                    : effectiveCaptureState.status === 'prescanning'
-                      ? 'transcribing'
-                      : effectiveCaptureState.status
+                  stateBelongsToOtherTab
+                    ? 'other-tab'
+                    : effectiveCaptureState.status === 'buffering'
+                      ? 'listening'
+                      : effectiveCaptureState.status === 'prescanning'
+                        ? 'transcribing'
+                        : effectiveCaptureState.status
                 }`}
               />
               <span className="status-inline">
                 {effectiveCaptureState.status === 'idle' &&
                   (stateBelongsToOtherTab
                     ? 'Audio capture active in another tab'
-                    : 'Sentence Audio Buffer: Off')}
+                    : isRestrictedTab
+                      ? 'Audio capture unavailable on system pages'
+                      : 'Sentence Audio Buffer: Off')}
                 {effectiveCaptureState.status === 'buffering' && (
                   <>
                     <VolumeIcon size={13} /> Sentence Audio Buffer: Active (60s stereo)
@@ -602,7 +856,14 @@ export const Popup: React.FC = () => {
 
             {effectiveCaptureState.status === 'prescanning' && (
               <div className="prescan-box">
-                <div className="progress-track">
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-label="AI Pre-Scan progress"
+                  aria-valuenow={Math.round(effectiveCaptureState.progress * 100)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
                   <div
                     className="progress-fill"
                     style={{
@@ -622,30 +883,64 @@ export const Popup: React.FC = () => {
               </div>
             )}
 
-            <div className="btn-row">
-              <button
-                type="button"
-                className={`btn btn-compact ${effectiveCaptureState.status === 'buffering' ? '' : 'btn-primary'}`}
-                disabled={effectiveCaptureState.status === 'prescanning'}
-                onClick={handleToggleAudioBuffer}
-              >
-                {effectiveCaptureState.status === 'buffering' ? 'Stop Audio Buffer' : 'Enable Sentence Audio'}
-              </button>
-              <button
-                type="button"
-                className={`btn btn-compact ${isCapturingLive ? 'btn-danger' : ''}`}
-                onClick={handleToggleCapture}
-              >
-                {effectiveCaptureState.status === 'prescanning'
-                  ? 'Cancel AI Scan'
-                  : isCapturingLive
-                    ? 'Stop AI Subs'
-                    : 'AI Pre-Scan Subs'}
-              </button>
-            </div>
+            {stateBelongsToOtherTab ? (
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-compact btn-primary"
+                  disabled={captureBusy || isRestrictedTab}
+                  onClick={handleToggleAudioBuffer}
+                >
+                  Move Audio Buffer Here
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-compact btn-danger"
+                  disabled={captureBusy}
+                  onClick={handleStopOtherTabCapture}
+                >
+                  Stop Other Tab
+                </button>
+              </div>
+            ) : (
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className={`btn btn-compact ${
+                    effectiveCaptureState.status === 'buffering' || isCapturingLive ? '' : 'btn-primary'
+                  }`}
+                  disabled={captureBusy || isCapturingLive || isRestrictedTab}
+                  onClick={handleToggleAudioBuffer}
+                >
+                  {effectiveCaptureState.status === 'buffering'
+                    ? 'Stop Audio Buffer'
+                    : isCapturingLive
+                      ? 'Audio Included'
+                      : 'Enable Sentence Audio'}
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-compact ${isCapturingLive ? 'btn-danger' : ''}`}
+                  disabled={captureBusy || isRestrictedTab}
+                  onClick={handleToggleCapture}
+                >
+                  {effectiveCaptureState.status === 'prescanning'
+                    ? 'Cancel AI Scan'
+                    : isCapturingLive
+                      ? 'Stop AI Subs'
+                      : 'AI Pre-Scan Subs'}
+                </button>
+              </div>
+            )}
+
+            {isRestrictedTab && (
+              <div className="progress-hint mt-hint">
+                Open Prime Video, YouTube, or Netflix to capture sentence audio or pre-scan subtitles.
+              </div>
+            )}
 
             {effectiveCaptureState.status === 'error' && (
-              <div className="error-box">{effectiveCaptureState.message}</div>
+              <div className="error-box" role="alert">{effectiveCaptureState.message}</div>
             )}
 
             {lastSubtitle && isCapturingLive && (
@@ -703,7 +998,7 @@ export const Popup: React.FC = () => {
           <span className="nav-tile-icon"><BookIcon size={15} /></span>
           <span className="nav-tile-text">
             <span className="nav-tile-title">Vocab &amp; Cards</span>
-            <span className="nav-tile-sub">{stats.mined} mined</span>
+            <span className="nav-tile-sub">{stats.mined.toLocaleString()} mined</span>
           </span>
         </button>
         <button type="button" className="nav-tile" onClick={() => openDashboard('playground')}>
@@ -721,6 +1016,7 @@ export const Popup: React.FC = () => {
           </span>
         </button>
       </div>
+      </main>
     </div>
   );
 };

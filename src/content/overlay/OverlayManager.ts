@@ -33,7 +33,7 @@ import {
 import { exportCardToAnki } from '../../core/anki';
 import { captureCleanVideoScreenshot } from '../screenshot';
 import type { SiteAdapter } from '../adapters/base';
-import { escapeHtml, formatSeconds, playBase64Audio, safeSendMessage } from './utils';
+import { escapeHtml, formatSeconds, playBase64Audio, safeSendMessage, stopActiveBase64Audio } from './utils';
 import { ClipCaptureController } from './ClipCaptureController';
 import { CardCreatorModal, type CardDraft } from './CardCreatorModal';
 import { OVERLAY_ICONS } from './icons';
@@ -70,6 +70,7 @@ export class OverlayManager {
   private sidebarMode: 'browser' | 'library' = 'browser';
   private browserActiveIds: Set<string> = new Set();
   private browserWindowRange: { start: number; end: number } | null = null;
+  private browserWindowCenterIdx: number | null = null;
   private browserFollowLive = true;
   private browserLinesCache: SubtitleLine[] | null = null;
   private browserLinesById = new Map<string, SubtitleLine>();
@@ -80,12 +81,21 @@ export class OverlayManager {
   private activeToken: Token | null = null;
   /** Cue id of the line the open popover's word belongs to (keeps ks-selected across re-renders) */
   private activePopoverCueId: string | null = null;
+  private popoverTriggerEl: HTMLElement | null = null;
+  private popoverTriggerMeta: { cueId: string | null; surface: string; fromPanel: boolean } | null = null;
+  private cardReturnMeta: { cueId: string | null; surface: string; fromPanel: boolean } | null = null;
+  private popoverOpenedViaKeyboard = false;
+  private popoverPinned = false;
+  private popoverPlayingAudio = false;
+  private popoverAudioSeq = 0;
+  private miningInProgress = false;
   private activeRowSentence: string | null = null;
   private activeCuesForCurrentSub: SubtitleLine[] = [];
   private activeRowRange: { startSec: number; endSec: number } | null = null;
   private lastVideoSyncSentAt = 0;
   private pausedByOverlay = false;
   private hoverCloseTimer: number | null = null;
+  private hoverSwitchTimer: number | null = null;
   private toastTimer: number | null = null;
 
   private clipCapture: ClipCaptureController;
@@ -93,7 +103,11 @@ export class OverlayManager {
 
   // DOM refs inside Shadow DOM
   private toolbarEl!: HTMLDivElement;
+  private toolbarControlsEl!: HTMLSpanElement;
+  private brandBtn!: HTMLButtonElement;
   private toolbarToggleBtn!: HTMLButtonElement;
+  private libraryBtn!: HTMLButtonElement;
+  private sidebarBtn!: HTMLButtonElement;
   private dotEl!: HTMLSpanElement;
   private toggleCaptureBtn!: HTMLButtonElement;
   private furiganaBtn!: HTMLButtonElement;
@@ -104,8 +118,11 @@ export class OverlayManager {
   private subtitleBoxEl!: HTMLDivElement;
   private popoverEl!: HTMLDivElement;
   private sidebarEl!: HTMLDivElement;
+  private sidebarFollowHeaderBtn!: HTMLButtonElement;
   private sidebarSearchWrapEl!: HTMLDivElement;
   private sidebarSearchInputEl!: HTMLInputElement;
+  private sidebarSearchClearBtn!: HTMLButtonElement;
+  private sidebarLibCtaEl!: HTMLDivElement;
   private sidebarListEl!: HTMLDivElement;
   private toastEl!: HTMLDivElement;
   private fileInputEl!: HTMLInputElement;
@@ -138,31 +155,37 @@ export class OverlayManager {
     // Toolbar
     this.toolbarEl = document.createElement('div');
     this.toolbarEl.className = 'ks-toolbar';
+    this.toolbarEl.setAttribute('role', 'toolbar');
+    this.toolbarEl.setAttribute('aria-label', 'KotoStream controls');
     this.toolbarEl.innerHTML = `
-      <span class="ks-brand" data-action="brand-click" title="KotoStream (Alt+H to collapse/expand)"><span class="ks-dot"></span>KotoStream</span>
+      <button type="button" class="ks-brand" data-action="brand-click" title="Toggle KotoStream toolbar (Alt+H)" aria-label="Toggle KotoStream toolbar" aria-expanded="true"><span class="ks-dot" aria-hidden="true"></span><span class="ks-brand-name">KotoStream</span></button>
       <span class="ks-toolbar-controls">
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
-        <button class="ks-btn ks-btn-primary" data-action="toggle-capture" title="Silently pre-scan episode at 4x to generate Japanese subtitles">${OVERLAY_ICONS.sparkles} AI Pre-Scan</button>
+        <button type="button" class="ks-btn ks-btn-primary" data-action="toggle-capture" title="Silently pre-scan episode at 4x to generate Japanese subtitles">${OVERLAY_ICONS.sparkles} AI Pre-Scan</button>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
-        <button class="ks-btn" data-action="toggle-furigana" title="Cycle Furigana mode (Alt+F)">Furigana: Smart</button>
-        <button class="ks-btn" data-action="toggle-library" title="Saved Subtitle Library &amp; Jimaku">Library</button>
-        <button class="ks-btn ks-btn-icon" data-action="load-file" title="Load .srt, .vtt, or .ass Japanese subtitles" aria-label="Load subtitle file">${OVERLAY_ICONS.upload}</button>
-        <span class="ks-sync-group">
-          <button class="ks-btn" data-action="sync-minus" title="Show subtitles 0.5s earlier">-0.5s</button>
-          <button class="ks-btn" data-action="sync-reset" title="Click to reset sync offset to 0s">0.0s</button>
-          <button class="ks-btn" data-action="sync-plus" title="Delay subtitles by 0.5s">+0.5s</button>
+        <button type="button" class="ks-btn" data-action="toggle-furigana" title="Cycle Furigana mode (Alt+F)" aria-label="Furigana: Smart (Alt+F)"><span class="ks-btn-prefix">Furigana: </span><span class="ks-btn-prefix-short" aria-hidden="true">Furi: </span>Smart</button>
+        <button type="button" class="ks-btn" data-action="toggle-library" title="Saved Subtitle Library &amp; Jimaku" aria-expanded="false">Library</button>
+        <button type="button" class="ks-btn ks-btn-icon" data-action="load-file" title="Load .srt, .vtt, or .ass Japanese subtitles" aria-label="Load subtitle file">${OVERLAY_ICONS.upload}</button>
+        <span class="ks-sync-group" role="group" aria-label="Subtitle timing sync">
+          <button type="button" class="ks-btn" data-action="sync-minus" title="Show subtitles 0.5s earlier">-0.5s</button>
+          <button type="button" class="ks-btn" data-action="sync-reset" title="Click to reset sync offset to 0s">0.0s</button>
+          <button type="button" class="ks-btn" data-action="sync-plus" title="Delay subtitles by 0.5s">+0.5s</button>
         </span>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
-        <button class="ks-btn" data-action="toggle-sidebar" title="Subtitle browser — browse past &amp; upcoming lines (Alt+S)">Subtitles</button>
-        <button class="ks-btn ks-btn-icon" data-action="open-settings" title="Settings &amp; Anki" aria-label="Settings &amp; Anki">${OVERLAY_ICONS.settings}</button>
-        <span class="ks-status-pill"></span>
+        <button type="button" class="ks-btn" data-action="toggle-sidebar" title="Subtitle browser — browse past &amp; upcoming lines (Alt+S)" aria-expanded="false">Subtitles</button>
+        <button type="button" class="ks-btn ks-btn-icon" data-action="open-settings" title="Settings &amp; Anki" aria-label="Settings &amp; Anki">${OVERLAY_ICONS.settings}</button>
+        <span class="ks-status-pill" aria-live="polite"></span>
       </span>
-      <button class="ks-btn ks-btn-icon" data-action="toggle-toolbar" title="Collapse toolbar (Alt+H)" aria-label="Collapse toolbar">${OVERLAY_ICONS.chevronRight}</button>
+      <button type="button" class="ks-btn ks-btn-icon" data-action="toggle-toolbar" title="Collapse toolbar (Alt+H)" aria-label="Collapse toolbar" aria-expanded="true">${OVERLAY_ICONS.chevronRight}</button>
     `;
     this.shadow.appendChild(this.toolbarEl);
 
     this.dotEl = this.toolbarEl.querySelector('.ks-dot')!;
+    this.brandBtn = this.toolbarEl.querySelector('.ks-brand')!;
+    this.toolbarControlsEl = this.toolbarEl.querySelector('.ks-toolbar-controls')!;
     this.toolbarToggleBtn = this.toolbarEl.querySelector('[data-action="toggle-toolbar"]')!;
+    this.libraryBtn = this.toolbarEl.querySelector('[data-action="toggle-library"]')!;
+    this.sidebarBtn = this.toolbarEl.querySelector('[data-action="toggle-sidebar"]')!;
     this.toggleCaptureBtn = this.toolbarEl.querySelector('[data-action="toggle-capture"]')!;
     this.furiganaBtn = this.toolbarEl.querySelector('[data-action="toggle-furigana"]')!;
     this.syncGroupEl = this.toolbarEl.querySelector('.ks-sync-group')!;
@@ -186,34 +209,49 @@ export class OverlayManager {
     // Dictionary Popover
     this.popoverEl = document.createElement('div');
     this.popoverEl.className = 'ks-popover';
+    this.popoverEl.setAttribute('role', 'dialog');
+    this.popoverEl.setAttribute('aria-label', 'Dictionary definition');
+    this.popoverEl.tabIndex = -1;
     this.shadow.appendChild(this.popoverEl);
 
     // Sidebar — Migaku-style full transcript browser (past + upcoming lines) & Library
     this.sidebarEl = document.createElement('div');
     this.sidebarEl.className = 'ks-sidebar';
+    this.sidebarEl.setAttribute('role', 'complementary');
+    this.sidebarEl.setAttribute('aria-label', 'Subtitle browser');
     this.sidebarEl.innerHTML = `
       <div class="ks-sidebar-header">
         <span>Subtitles</span>
         <div class="ks-sidebar-header-actions">
-          <button class="ks-btn ks-btn-icon" data-action="follow-live" title="Jump back to the current line" aria-label="Jump to current line">${OVERLAY_ICONS.followDown}</button>
-          <button class="ks-btn ks-btn-icon" data-action="close-sidebar" aria-label="Close sidebar">${OVERLAY_ICONS.close}</button>
+          <button type="button" class="ks-btn ks-btn-icon ks-btn-active" data-action="toggle-follow-live" aria-pressed="true" title="Auto-scroll to current subtitle (on)" aria-label="Auto-scroll to current subtitle">${OVERLAY_ICONS.followDown}</button>
+          <button type="button" class="ks-btn ks-btn-icon" data-action="close-sidebar" aria-label="Close sidebar">${OVERLAY_ICONS.close}</button>
         </div>
       </div>
       <div class="ks-sidebar-search-wrap">
         ${OVERLAY_ICONS.search}
         <input class="ks-sidebar-search" type="text" placeholder="Filter episode lines…" aria-label="Filter subtitle lines" />
+        <button type="button" class="ks-btn ks-btn-icon ks-search-clear ks-hidden" data-action="clear-search" aria-label="Clear filter" title="Clear filter">${OVERLAY_ICONS.close}</button>
+      </div>
+      <div class="ks-sidebar-lib-cta ks-hidden">
+        <button type="button" class="ks-btn ks-btn-primary ks-btn-full" data-action="open-subtitles-dashboard">
+          Search Jimaku / Pre-Generate Subtitles
+        </button>
       </div>
       <div class="ks-sidebar-list"></div>
-      <button class="ks-follow-btn" data-action="follow-live">${OVERLAY_ICONS.followDown} Follow live</button>
     `;
+    this.sidebarFollowHeaderBtn = this.sidebarEl.querySelector('[data-action="toggle-follow-live"]')!;
     this.sidebarSearchWrapEl = this.sidebarEl.querySelector('.ks-sidebar-search-wrap')!;
     this.sidebarSearchInputEl = this.sidebarEl.querySelector('.ks-sidebar-search')!;
+    this.sidebarSearchClearBtn = this.sidebarEl.querySelector('[data-action="clear-search"]')!;
+    this.sidebarLibCtaEl = this.sidebarEl.querySelector('.ks-sidebar-lib-cta')!;
     this.sidebarListEl = this.sidebarEl.querySelector('.ks-sidebar-list')!;
     this.shadow.appendChild(this.sidebarEl);
 
     // Toast
     this.toastEl = document.createElement('div');
     this.toastEl.className = 'ks-toast';
+    this.toastEl.setAttribute('role', 'status');
+    this.toastEl.setAttribute('aria-live', 'polite');
     this.shadow.appendChild(this.toastEl);
 
     // Migaku-style Card Creator Modal
@@ -242,10 +280,23 @@ export class OverlayManager {
 
   private handleDocumentKeyDown = (e: KeyboardEvent) => {
     if (!this.settings.enabled || this.cardModal.isOpen) return;
+    if (e.isComposing || e.keyCode === 229) return;
 
-    if (e.key === 'Escape' && this.popoverEl.classList.contains('ks-open')) {
-      this.closePopover();
-      return;
+    if (e.key === 'Escape') {
+      if (this.popoverEl.classList.contains('ks-open')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopover(true);
+        return;
+      }
+      if (this.sidebarEl.classList.contains('ks-open')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const returnBtn = this.sidebarMode === 'library' ? this.libraryBtn : this.sidebarBtn;
+        this.setSidebarOpen(false);
+        returnBtn.focus();
+        return;
+      }
     }
 
     if (!e.altKey || e.ctrlKey || e.metaKey) return;
@@ -298,12 +349,41 @@ export class OverlayManager {
     const label = this.toolbarCollapsed ? 'Expand toolbar (Alt+H)' : 'Collapse toolbar (Alt+H)';
     this.toolbarToggleBtn.title = label;
     this.toolbarToggleBtn.setAttribute('aria-label', label);
+    this.toolbarToggleBtn.setAttribute('aria-expanded', String(!this.toolbarCollapsed));
+    this.brandBtn.setAttribute('aria-expanded', String(!this.toolbarCollapsed));
+    if (!this.toolbarCollapsed) {
+      window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
+    }
+  }
+
+  private updateSidebarToolbarStates(open: boolean) {
+    const libraryOpen = open && this.sidebarMode === 'library';
+    const browserOpen = open && this.sidebarMode === 'browser';
+    this.libraryBtn.classList.toggle('ks-btn-active', libraryOpen);
+    this.libraryBtn.setAttribute('aria-expanded', String(libraryOpen));
+    this.sidebarBtn.classList.toggle('ks-btn-active', browserOpen);
+    this.sidebarBtn.setAttribute('aria-expanded', String(browserOpen));
+    this.sidebarEl.setAttribute('aria-label', libraryOpen ? 'Subtitle library' : 'Subtitle browser');
   }
 
   private setSidebarOpen(open: boolean) {
     this.sidebarEl.classList.toggle('ks-open', open);
     this.subtitleWrapEl.classList.toggle('ks-sidebar-open', open);
     this.toastEl.classList.toggle('ks-sidebar-open', open);
+    this.updateSidebarToolbarStates(open);
+
+    if (this.popoverEl.classList.contains('ks-open')) {
+      if (this.popoverTriggerMeta?.fromPanel && (!open || this.sidebarMode === 'library')) {
+        this.closePopover();
+      } else if (this.popoverTriggerEl?.isConnected && !this.popoverTriggerMeta?.fromPanel) {
+        const anchor = this.popoverTriggerEl;
+        window.requestAnimationFrame(() => {
+          if (this.popoverEl.classList.contains('ks-open') && anchor.isConnected) {
+            this.positionPopoverAboveSubtitles(anchor, false);
+          }
+        });
+      }
+    }
   }
 
   private toggleSubtitleBrowser() {
@@ -351,11 +431,32 @@ export class OverlayManager {
     }
   }
 
+  private handleWindowResize = () => {
+    this.syncToolbarOverflowMask();
+    if (this.popoverEl.classList.contains('ks-open') && this.popoverTriggerEl?.isConnected) {
+      this.positionPopoverAboveSubtitles(
+        this.popoverTriggerEl,
+        Boolean(this.popoverTriggerMeta?.fromPanel)
+      );
+    }
+  };
+
+  private syncToolbarOverflowMask() {
+    const el = this.toolbarControlsEl;
+    if (!el) return;
+    const hasOverflowLeft = el.scrollLeft > 2;
+    const hasOverflowRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+    el.classList.toggle('ks-overflow-left', hasOverflowLeft);
+    el.classList.toggle('ks-overflow-right', hasOverflowRight);
+  }
+
   private attachDocumentListeners() {
     if (this.docListenersAttached) return;
     this.docListenersAttached = true;
     document.addEventListener('click', this.handleDocumentClick);
     document.addEventListener('keydown', this.handleDocumentKeyDown);
+    window.addEventListener('resize', this.handleWindowResize);
+    window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
   }
 
   private detachDocumentListeners() {
@@ -363,9 +464,60 @@ export class OverlayManager {
     this.docListenersAttached = false;
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
+    window.removeEventListener('resize', this.handleWindowResize);
   }
 
   private bindEvents() {
+    // Prevent Space / player hotkeys on focused overlay chrome from leaking to YouTube/Prime/Netflix
+    const isolateHostPlayerKeys = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.altKey || e.key === 'Escape') return;
+      e.stopPropagation();
+    };
+    for (const surface of [this.toolbarEl, this.popoverEl, this.sidebarEl, this.subtitleBoxEl]) {
+      surface.addEventListener('keydown', isolateHostPlayerKeys);
+      surface.addEventListener('keyup', isolateHostPlayerKeys);
+    }
+
+    // Clicking anywhere on overlay chrome outside the popover and word tokens dismisses a pinned popover
+    this.shadow.addEventListener('click', (e) => {
+      if (!this.popoverEl.classList.contains('ks-open')) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (this.popoverEl.contains(target) || target.closest('.ks-token.ks-word'))) {
+        return;
+      }
+      this.closePopover();
+    });
+
+    // Trap Tab inside keyboard-opened dictionary popover and let Escape close it cleanly
+    this.popoverEl.addEventListener('keydown', (e) => {
+      if (!this.popoverEl.classList.contains('ks-open')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopover(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(
+          this.popoverEl.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])')
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = this.shadow.activeElement instanceof HTMLElement ? this.shadow.activeElement : null;
+        if (e.shiftKey) {
+          if (!active || active === first || !this.popoverEl.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !this.popoverEl.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    });
+
     this.toolbarEl.addEventListener('click', (e) => {
       const target = (e.target as HTMLElement).closest<HTMLElement>('[data-action]');
       if (!target) return;
@@ -394,9 +546,7 @@ export class OverlayManager {
           this.toggleToolbarCollapsed();
           break;
         case 'brand-click':
-          if (this.toolbarCollapsed) {
-            this.toggleToolbarCollapsed(false);
-          }
+          this.toggleToolbarCollapsed();
           break;
         case 'sync-minus':
           void this.adjustSubtitleOffset(-0.5);
@@ -416,14 +566,84 @@ export class OverlayManager {
       }
     });
 
+    this.toolbarControlsEl.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.toolbarControlsEl.scrollWidth <= this.toolbarControlsEl.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          this.toolbarControlsEl.scrollLeft += e.deltaY;
+          this.syncToolbarOverflowMask();
+        }
+      },
+      { passive: false }
+    );
+    this.toolbarControlsEl.addEventListener('scroll', () => this.syncToolbarOverflowMask(), { passive: true });
+
     this.sidebarEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
       if (target.closest('[data-action="close-sidebar"]')) {
+        const returnBtn = this.sidebarMode === 'library' ? this.libraryBtn : this.sidebarBtn;
         this.setSidebarOpen(false);
+        returnBtn.focus();
         return;
       }
-      if (target.closest('[data-action="follow-live"]')) {
-        this.setBrowserFollow(true);
+      if (target.closest('[data-action="toggle-follow-live"]')) {
+        if (!this.browserFollowLive) {
+          this.browserWindowCenterIdx = null;
+          this.setBrowserFollow(true);
+        } else {
+          this.setBrowserFollow(false);
+        }
+        return;
+      }
+      const pageBtn = target.closest<HTMLElement>('[data-browser-page]');
+      if (pageBtn?.dataset.browserPage) {
+        const direction = pageBtn.dataset.browserPage;
+        const isEarlier = direction === 'earlier';
+        const existingItems = this.sidebarListEl.querySelectorAll<HTMLElement>('.ks-history-item[data-sub-id]');
+        const anchorSubId = existingItems.length > 0
+          ? (isEarlier ? existingItems[0] : existingItems[existingItems.length - 1]).dataset.subId
+          : undefined;
+        const lines = this.getBrowserLines();
+        const curStart = this.browserWindowRange?.start ?? 0;
+        const curEnd = this.browserWindowRange?.end ?? lines.length;
+        if (isEarlier) {
+          this.browserWindowCenterIdx = Math.max(0, curStart - Math.floor(BROWSER_WINDOW_LINES / 2));
+        } else {
+          this.browserWindowCenterIdx = Math.min(
+            Math.max(0, lines.length - 1),
+            curEnd + Math.floor(BROWSER_WINDOW_LINES / 2)
+          );
+        }
+        this.setBrowserFollow(false);
+        this.renderSubtitleBrowser();
+        const anchorEl = anchorSubId
+          ? Array.from(this.sidebarListEl.querySelectorAll<HTMLElement>('.ks-history-item[data-sub-id]')).find(
+              (el) => el.dataset.subId === anchorSubId
+            )
+          : undefined;
+        if (anchorEl) {
+          anchorEl.scrollIntoView({ block: isEarlier ? 'start' : 'end' });
+          const focusTarget =
+            anchorEl.querySelector<HTMLElement>('.ks-history-seek') ??
+            anchorEl.querySelector<HTMLElement>('.ks-word') ??
+            this.sidebarListEl.querySelector<HTMLElement>(`[data-browser-page="${direction}"]`);
+          focusTarget?.focus();
+        } else {
+          this.sidebarListEl.scrollTop = isEarlier ? 0 : this.sidebarListEl.scrollHeight;
+          this.sidebarListEl.querySelector<HTMLElement>(`[data-browser-page="${direction}"]`)?.focus();
+        }
+        return;
+      }
+      if (target.closest('[data-action="clear-search"]')) {
+        this.browserSearchQuery = '';
+        this.sidebarSearchInputEl.value = '';
+        this.sidebarSearchClearBtn.classList.add('ks-hidden');
+        this.sidebarSearchInputEl.focus();
+        if (this.sidebarMode === 'browser') {
+          this.renderSubtitleBrowser();
+        }
         return;
       }
       if (target.closest('[data-action="open-subtitles-dashboard"]')) {
@@ -435,45 +655,71 @@ export class OverlayManager {
         void this.loadSavedTrackById(trackItem.dataset.trackId);
         return;
       }
-      const item = target.closest<HTMLElement>('.ks-history-item');
-      if (item?.dataset.subId) {
+      const seekBtn = target.closest<HTMLElement>('[data-seek-sub]');
+      const subId =
+        seekBtn?.dataset.seekSub ??
+        (!target.closest('.ks-token.ks-word')
+          ? target.closest<HTMLElement>('.ks-history-item')?.dataset.subId
+          : undefined);
+      if (subId) {
         this.getBrowserLines();
-        const cue = this.browserLinesById.get(item.dataset.subId);
+        const cue = this.browserLinesById.get(subId);
         if (cue) {
           if (cue.videoTimeSec !== undefined && this.video) {
             this.browserActiveIds = new Set([cue.id]);
-            this.browserFollowLive = true;
             this.video.currentTime = Math.max(0, cue.videoTimeSec + this.subtitleOffsetSec);
           }
           if (this.sidebarMode === 'browser') {
-            this.updateBrowserActive();
+            this.setBrowserFollow(true);
           }
         }
       }
     });
 
-    this.sidebarEl.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'BUTTON' || target.classList.contains('ks-token')) {
-        return;
+    const userScrollHandler = () => {
+      if (this.sidebarMode === 'browser') {
+        this.setBrowserFollow(false);
       }
-      const item = target.closest<HTMLElement>('.ks-history-item');
-      if (!item) return;
-      e.preventDefault();
-      item.click();
-    });
-
-    const userScrollHandler = () => this.setBrowserFollow(false);
+    };
     this.sidebarListEl.addEventListener('wheel', userScrollHandler, { passive: true });
     this.sidebarListEl.addEventListener('touchmove', userScrollHandler, { passive: true });
-    this.sidebarListEl.addEventListener('mousedown', userScrollHandler);
+    this.sidebarListEl.addEventListener('mousedown', (e) => {
+      // Only treat dragging the scrollbar track as manual scroll, not clicking cue items
+      if (e.offsetX > this.sidebarListEl.clientWidth) {
+        userScrollHandler();
+      }
+    });
+    this.sidebarListEl.addEventListener('mouseleave', () => {
+      if (this.hoverSwitchTimer) {
+        clearTimeout(this.hoverSwitchTimer);
+        this.hoverSwitchTimer = null;
+      }
+      this.schedulePopoverClose();
+    });
 
     for (const evt of ['keydown', 'keyup', 'keypress'] as const) {
-      this.sidebarSearchInputEl.addEventListener(evt, (e) => e.stopPropagation());
+      this.sidebarSearchInputEl.addEventListener(evt, (e) => {
+        e.stopPropagation();
+        if (evt === 'keydown' && (e as KeyboardEvent).key === 'Escape') {
+          if ((e as KeyboardEvent).isComposing || (e as KeyboardEvent).keyCode === 229) return;
+          e.preventDefault();
+          if (this.sidebarSearchInputEl.value) {
+            this.browserSearchQuery = '';
+            this.sidebarSearchInputEl.value = '';
+            this.sidebarSearchClearBtn.classList.add('ks-hidden');
+            if (this.sidebarMode === 'browser') {
+              this.renderSubtitleBrowser();
+            }
+          } else {
+            this.setSidebarOpen(false);
+            this.sidebarBtn.focus();
+          }
+        }
+      });
     }
     this.sidebarSearchInputEl.addEventListener('input', () => {
       this.browserSearchQuery = this.sidebarSearchInputEl.value.trim();
+      this.sidebarSearchClearBtn.classList.toggle('ks-hidden', !this.sidebarSearchInputEl.value);
       if (this.sidebarMode === 'browser') {
         this.renderSubtitleBrowser();
       }
@@ -482,22 +728,28 @@ export class OverlayManager {
     this.fileInputEl.addEventListener('change', async () => {
       const file = this.fileInputEl.files?.[0];
       if (!file) return;
-      const text = await file.text();
-      const parsed = parseSubtitleFile(text);
-      this.fileInputEl.value = '';
-      if (parsed.length > 0) {
-        const saved = await saveSubtitleTrack({
-          title: this.adapter.getMediaTitle(),
-          fileName: file.name,
-          urlKey: window.location.href,
-          offsetSec: 0,
-          source: 'file',
-          cues: parsed,
-        });
-        this.applyLoadedTrack(saved);
-        this.showToast(`Loaded & saved ${parsed.length} lines from ${file.name}`);
-      } else {
-        this.showToast('No valid cues found in subtitle file');
+      try {
+        const text = await file.text();
+        const parsed = parseSubtitleFile(text);
+        if (parsed.length > 0) {
+          const saved = await saveSubtitleTrack({
+            title: this.adapter.getMediaTitle(),
+            fileName: file.name,
+            urlKey: window.location.href,
+            offsetSec: 0,
+            source: 'file',
+            cues: parsed,
+          });
+          this.applyLoadedTrack(saved);
+          this.showToast(`Loaded & saved ${parsed.length} lines from ${file.name}`);
+        } else {
+          this.showToast('No valid cues found in subtitle file');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load subtitle file';
+        this.showToast(msg);
+      } finally {
+        this.fileInputEl.value = '';
       }
     });
 
@@ -506,6 +758,10 @@ export class OverlayManager {
         clearTimeout(this.hoverCloseTimer);
         this.hoverCloseTimer = null;
       }
+      if (this.hoverSwitchTimer) {
+        clearTimeout(this.hoverSwitchTimer);
+        this.hoverSwitchTimer = null;
+      }
     });
 
     this.popoverEl.addEventListener('mouseleave', () => {
@@ -513,6 +769,10 @@ export class OverlayManager {
     });
 
     this.subtitleBoxEl.addEventListener('mouseleave', () => {
+      if (this.hoverSwitchTimer) {
+        clearTimeout(this.hoverSwitchTimer);
+        this.hoverSwitchTimer = null;
+      }
       this.schedulePopoverClose();
     });
   }
@@ -562,9 +822,14 @@ export class OverlayManager {
 
   public unmount() {
     this.detachDocumentListeners();
+    this.pausedByOverlay = false;
     if (this.hoverCloseTimer) {
       clearTimeout(this.hoverCloseTimer);
       this.hoverCloseTimer = null;
+    }
+    if (this.hoverSwitchTimer) {
+      clearTimeout(this.hoverSwitchTimer);
+      this.hoverSwitchTimer = null;
     }
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
@@ -574,8 +839,8 @@ export class OverlayManager {
       this.browserTokenObserver.disconnect();
       this.browserTokenObserver = null;
     }
+    this.cardModal.close(true);
     this.closePopover();
-    this.cardModal.close();
     this.setSidebarOpen(false);
     this.toastEl.classList.remove('ks-visible');
     this.subtitleBoxEl.classList.add('ks-empty');
@@ -620,12 +885,19 @@ export class OverlayManager {
     this.browserActiveIds = new Set();
     this.browserLinesCache = null;
     this.browserWindowRange = null;
+    this.browserWindowCenterIdx = null;
+    this.setBrowserFollow(true);
+    this.browserSearchQuery = '';
+    this.sidebarSearchInputEl.value = '';
+    this.sidebarSearchClearBtn.classList.add('ks-hidden');
     this.syncGroupEl.classList.add('ks-visible');
     this.updateSyncLabel();
+    this.updateCaptureButtonAppearance();
     this.syncFileSubtitleToVideo();
     if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
       this.renderSubtitleBrowser();
     }
+    window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
   }
 
   private async loadSavedTrackById(trackId: string) {
@@ -786,6 +1058,31 @@ export class OverlayManager {
     this.host.style.setProperty('--ks-font-size', `${this.settings.overlay.fontSizePx}px`);
     this.host.style.setProperty('--ks-bottom-offset', `${this.settings.overlay.bottomOffsetPx}px`);
     this.host.style.setProperty('--ks-bg-opacity', String(this.settings.overlay.backgroundOpacity));
+    this.subtitleBoxEl.classList.toggle(
+      'ks-transparent-bg',
+      this.settings.overlay.backgroundOpacity <= 0.02
+    );
+  }
+
+  private updateCaptureButtonAppearance() {
+    const state = this.captureState;
+    const isActive =
+      state.status === 'prescanning' ||
+      state.status === 'listening' ||
+      state.status === 'transcribing' ||
+      state.status === 'starting';
+
+    if (isActive) {
+      this.toggleCaptureBtn.textContent =
+        state.status === 'prescanning' ? 'Cancel AI Scan' : 'Stop AI Subs';
+      this.toggleCaptureBtn.className = 'ks-btn ks-btn-danger';
+    } else if (this.loadedFileSubtitles.length > 0) {
+      this.toggleCaptureBtn.innerHTML = `${OVERLAY_ICONS.sparkles} AI Pre-Scan`;
+      this.toggleCaptureBtn.className = 'ks-btn';
+    } else {
+      this.toggleCaptureBtn.innerHTML = `${OVERLAY_ICONS.sparkles} AI Pre-Scan`;
+      this.toggleCaptureBtn.className = 'ks-btn ks-btn-primary';
+    }
   }
 
   public updateCaptureState(state: CaptureState) {
@@ -798,19 +1095,23 @@ export class OverlayManager {
       state.status === 'transcribing' ||
       state.status === 'starting';
     this.toolbarEl.classList.toggle('ks-active', isActive);
-
-    if (isActive) {
-      this.toggleCaptureBtn.textContent =
-        state.status === 'prescanning' ? 'Cancel AI Scan' : 'Stop AI Subs';
-      this.toggleCaptureBtn.className = 'ks-btn ks-btn-danger';
-    } else {
-      this.toggleCaptureBtn.innerHTML = `${OVERLAY_ICONS.sparkles} AI Pre-Scan`;
-      this.toggleCaptureBtn.className = 'ks-btn ks-btn-primary';
-    }
+    this.updateCaptureButtonAppearance();
 
     this.statusPillEl.className = 'ks-status-pill';
+    if (state.status === 'prescanning' || state.status === 'listening') {
+      this.statusPillEl.setAttribute('aria-live', 'off');
+      this.statusPillEl.removeAttribute('role');
+    } else if (state.status === 'error') {
+      this.statusPillEl.setAttribute('role', 'alert');
+      this.statusPillEl.setAttribute('aria-live', 'assertive');
+    } else {
+      this.statusPillEl.setAttribute('role', 'status');
+      this.statusPillEl.setAttribute('aria-live', 'polite');
+    }
+    let statusSummary = '';
     if (state.status === 'buffering') {
       this.statusPillEl.innerHTML = `${OVERLAY_ICONS.volume}<span>Audio buffer ready</span>`;
+      statusSummary = 'Audio buffer ready';
     } else if (state.status === 'prescanning') {
       const pct = Math.round(state.progress * 100);
       const rateLabel = Number.isInteger(state.playbackRate)
@@ -818,31 +1119,43 @@ export class OverlayManager {
         : `${state.playbackRate.toFixed(1)}x`;
       if (state.phase === 'finalizing') {
         this.statusPillEl.textContent = `Finalizing AI subs… (${state.linesGenerated} lines)`;
+        statusSummary = `Finalizing AI subs (${state.linesGenerated} lines)`;
       } else {
         this.statusPillEl.innerHTML = `${OVERLAY_ICONS.volumeMute}<span>Scanning ${escapeHtml(rateLabel)} · ${pct}% · ${state.linesGenerated} lines</span>`;
+        statusSummary = `AI Pre-Scan ${pct}% (${state.linesGenerated} lines)`;
       }
     } else if (state.status === 'listening') {
       this.statusPillEl.textContent = state.lastLatencyMs
         ? `Listening · ${state.lastLatencyMs}ms`
         : 'Listening…';
+      statusSummary = 'Live AI Subtitles active';
     } else if (state.status === 'transcribing') {
       this.statusPillEl.textContent = 'Transcribing…';
+      statusSummary = 'Transcribing speech';
     } else if (state.status === 'starting') {
       this.statusPillEl.textContent = 'Starting…';
+      statusSummary = 'Starting capture';
     } else if (state.status === 'error') {
       this.statusPillEl.textContent = state.message;
       this.statusPillEl.classList.add('error');
+      statusSummary = `Error: ${state.message}`;
       this.showToast(state.message);
     } else {
       this.statusPillEl.textContent = '';
     }
+    const brandHint = statusSummary
+      ? `Toggle KotoStream toolbar · ${statusSummary} (Alt+H)`
+      : 'Toggle KotoStream toolbar (Alt+H)';
+    this.brandBtn.title = brandHint;
+    this.brandBtn.setAttribute('aria-label', brandHint);
+    window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
 
     if (
       state.status === 'buffering' ||
       state.status === 'listening' ||
       state.status === 'transcribing'
     ) {
-      this.emitVideoTimeSync(true);
+      void this.emitVideoTimeSync(true);
     }
   }
 
@@ -980,13 +1293,15 @@ export class OverlayManager {
         span.className = `ks-token ks-status-${token.status}`;
         if (token.isWord) {
           span.classList.add('ks-word');
+          span.dataset.tokenSurface = token.surface;
         }
+        const rowCueId = displayedCues[rowIdx]?.id ?? this.currentSubtitle?.id ?? null;
         if (
           this.popoverEl.classList.contains('ks-open') &&
           this.activeToken &&
           token.isWord &&
           token.surface === this.activeToken.surface &&
-          displayedCues[rowIdx]?.id === this.activePopoverCueId
+          rowCueId === this.activePopoverCueId
         ) {
           span.classList.add('ks-selected');
         }
@@ -1005,7 +1320,7 @@ export class OverlayManager {
           const captureRowContext = () => {
             this.activeRowSentence = lineText;
             const rowCue = displayedCues[rowIdx];
-            this.activePopoverCueId = rowCue?.id ?? null;
+            this.activePopoverCueId = rowCue?.id ?? this.currentSubtitle?.id ?? null;
             if (rowCue && rowCue.videoTimeSec !== undefined) {
               this.activeRowRange = {
                 startSec: Math.max(0, rowCue.videoTimeSec + this.subtitleOffsetSec),
@@ -1019,24 +1334,29 @@ export class OverlayManager {
             }
           };
           span.addEventListener('mouseenter', () => {
-            if (this.hoverCloseTimer) {
-              clearTimeout(this.hoverCloseTimer);
-              this.hoverCloseTimer = null;
-            }
-            captureRowContext();
-            void this.openPopoverForToken(token, span);
+            this.handleTokenHover(token, span, false, captureRowContext);
           });
           span.addEventListener('click', (e) => {
             e.stopPropagation();
+            const shadowSel = (
+              this.shadow as unknown as { getSelection?: () => Selection | null }
+            ).getSelection?.()?.toString().trim();
+            if (shadowSel || window.getSelection()?.toString().trim()) return;
+            if (this.hoverSwitchTimer) {
+              clearTimeout(this.hoverSwitchTimer);
+              this.hoverSwitchTimer = null;
+            }
             captureRowContext();
-            void this.openPopoverForToken(token, span);
+            this.popoverPinned = true;
+            void this.openPopoverForToken(token, span, false, false);
           });
           span.addEventListener('keydown', (e) => {
             if (e.key !== 'Enter' && e.key !== ' ') return;
             e.preventDefault();
             e.stopPropagation();
             captureRowContext();
-            void this.openPopoverForToken(token, span);
+            this.popoverPinned = true;
+            void this.openPopoverForToken(token, span, false, true);
           });
         }
 
@@ -1154,21 +1474,45 @@ export class OverlayManager {
   private positionPopoverAboveSubtitles(anchorEl: HTMLElement, fromPanel = false) {
     const tokenRect = anchorEl.getBoundingClientRect();
     const subRect = this.subtitleBoxEl.getBoundingClientRect();
-    const popWidth = 356;
+    const popWidth = Math.min(356, Math.max(240, window.innerWidth - 24));
+    const sidebarOpen = this.sidebarEl.classList.contains('ks-open');
+    const sidebarRect = sidebarOpen ? this.sidebarEl.getBoundingClientRect() : null;
+    const hasSideSpace = Boolean(sidebarRect && sidebarRect.left - popWidth - 24 >= 12);
+
+    this.popoverEl.style.overflowY = 'auto';
+
+    // When hovering a word inside the open transcript sidebar, dock the popover cleanly to the sidebar's left
+    // so it never covers the lines the user is reading, and stay clear of the top floating toolbar.
+    if (fromPanel && sidebarRect && hasSideSpace) {
+      const left = Math.max(12, sidebarRect.left - popWidth - 12);
+      const estHeight = Math.min(400, Math.max(320, this.popoverEl.scrollHeight || 360));
+      const maxTop = Math.max(62, window.innerHeight - estHeight - 16);
+      const top = Math.max(62, Math.min(maxTop, tokenRect.top - 16));
+      this.popoverEl.style.left = `${left}px`;
+      this.popoverEl.style.top = `${top}px`;
+      this.popoverEl.style.bottom = 'auto';
+      this.popoverEl.style.maxHeight = `${Math.max(200, window.innerHeight - top - 16)}px`;
+      return;
+    }
+
+    const rightBound =
+      sidebarRect && !fromPanel && sidebarRect.left > popWidth + 24
+        ? sidebarRect.left - 12
+        : window.innerWidth - 12;
     const left = Math.max(
       12,
-      Math.min(window.innerWidth - popWidth - 12, tokenRect.left + tokenRect.width / 2 - popWidth / 2)
+      Math.min(rightBound - popWidth, tokenRect.left + tokenRect.width / 2 - popWidth / 2)
     );
 
     const anchorTop = fromPanel ? tokenRect.top : Math.min(tokenRect.top, subRect.top);
-    const spaceAbove = anchorTop - 24;
-    const spaceBelow = window.innerHeight - tokenRect.bottom - 24;
+    const anchorBottom = fromPanel ? tokenRect.bottom : Math.max(tokenRect.bottom, subRect.bottom);
+    const spaceAbove = anchorTop - 64;
+    const spaceBelow = window.innerHeight - anchorBottom - 24;
 
     this.popoverEl.style.left = `${left}px`;
-    this.popoverEl.style.overflowY = 'auto';
 
-    if (fromPanel && spaceAbove < 240 && spaceBelow > spaceAbove) {
-      this.popoverEl.style.top = `${Math.max(12, tokenRect.bottom + 10)}px`;
+    if (spaceAbove < 220 && spaceBelow > spaceAbove) {
+      this.popoverEl.style.top = `${Math.max(12, anchorBottom + 10)}px`;
       this.popoverEl.style.bottom = 'auto';
       this.popoverEl.style.maxHeight = `${Math.max(180, spaceBelow)}px`;
     } else {
@@ -1179,8 +1523,65 @@ export class OverlayManager {
     }
   }
 
-  private async openPopoverForToken(token: Token, anchorEl: HTMLElement, fromPanel = false) {
+  private handleTokenHover(
+    token: Token,
+    anchorEl: HTMLElement,
+    fromPanel: boolean,
+    captureRowContext: () => void
+  ) {
+    if (this.hoverCloseTimer) {
+      clearTimeout(this.hoverCloseTimer);
+      this.hoverCloseTimer = null;
+    }
+    if (this.popoverPinned && this.popoverEl.classList.contains('ks-open')) {
+      return;
+    }
+    const isAlreadyOpen = this.popoverEl.classList.contains('ks-open');
+    const isSameToken =
+      isAlreadyOpen &&
+      this.activeToken?.surface === token.surface &&
+      this.popoverTriggerEl === anchorEl;
+    if (isSameToken) return;
+
+    if (this.hoverSwitchTimer) {
+      clearTimeout(this.hoverSwitchTimer);
+      this.hoverSwitchTimer = null;
+    }
+
+    // When a popover is already open (e.g. moving upward across a 2-speaker top row toward the popover),
+    // wait briefly before switching so passing over another word does not hijack the open popover.
+    if (isAlreadyOpen) {
+      this.hoverSwitchTimer = window.setTimeout(() => {
+        this.hoverSwitchTimer = null;
+        if (this.popoverPinned || !anchorEl.isConnected) return;
+        captureRowContext();
+        void this.openPopoverForToken(token, anchorEl, fromPanel, false);
+      }, 150);
+    } else {
+      captureRowContext();
+      void this.openPopoverForToken(token, anchorEl, fromPanel, false);
+    }
+  }
+
+  private async openPopoverForToken(
+    token: Token,
+    anchorEl: HTMLElement,
+    fromPanel = false,
+    fromKeyboard = false
+  ) {
+    this.popoverAudioSeq++;
+    if (this.popoverPlayingAudio) {
+      stopActiveBase64Audio();
+      this.popoverPlayingAudio = false;
+    }
     this.activeToken = token;
+    this.popoverTriggerEl = anchorEl;
+    this.popoverTriggerMeta = {
+      cueId: this.activePopoverCueId,
+      surface: token.surface,
+      fromPanel,
+    };
+    this.popoverOpenedViaKeyboard = fromKeyboard;
 
     if (this.settings.overlay.autoPauseOnHover && this.video && !this.video.paused) {
       this.video.pause();
@@ -1190,8 +1591,8 @@ export class OverlayManager {
     this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
     anchorEl.classList.add('ks-selected');
 
-    this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
     this.popoverEl.classList.add('ks-open');
+    this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
 
     const cached =
       this.entryCache.get(token.baseForm) ??
@@ -1201,10 +1602,12 @@ export class OverlayManager {
 
     if (cached) {
       this.renderPopoverContent(token, cached, false);
+      this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
       return;
     }
 
     this.renderPopoverContent(token, null, true);
+    this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
 
     try {
       const response = await safeSendMessage<{ entry?: DictionaryEntry | null }>({
@@ -1224,14 +1627,53 @@ export class OverlayManager {
         }
       }
       this.renderPopoverContent(token, entry, false);
+      if (anchorEl.isConnected) {
+        this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
+      }
     } catch {
       if (this.activeToken?.surface === token.surface) {
         this.renderPopoverContent(token, null, false);
+        if (anchorEl.isConnected) {
+          this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
+        }
       }
     }
   }
 
+  private resolveFocusReturnTarget(
+    el: HTMLElement | null,
+    meta: { cueId: string | null; surface: string; fromPanel: boolean } | null
+  ): HTMLElement | null {
+    if (el?.isConnected) return el;
+    if (!meta) return null;
+    const scope = meta.fromPanel
+      ? meta.cueId
+        ? this.sidebarListEl.querySelector<HTMLElement>(`.ks-history-item[data-sub-id="${CSS.escape(meta.cueId)}"]`) ??
+          this.sidebarListEl
+        : this.sidebarListEl
+      : this.subtitleBoxEl;
+    const tokens = Array.from(scope.querySelectorAll<HTMLElement>('.ks-token.ks-word'));
+    const match = tokens.find((t) => t.dataset.tokenSurface === meta.surface);
+    return match ?? this.brandBtn;
+  }
+
   private renderPopoverContent(token: Token, entry: DictionaryEntry | null, loading: boolean) {
+    // Capture focus target inside popover before replacing innerHTML so keyboard focus is never dropped
+    const activeEl = this.shadow.activeElement instanceof HTMLElement ? this.shadow.activeElement : null;
+    const hadPopoverFocus = Boolean(activeEl && this.popoverEl.contains(activeEl));
+    let restoreSelector: string | null = null;
+    if (hadPopoverFocus && activeEl) {
+      if (activeEl.dataset.setStatus) {
+        restoreSelector = `[data-set-status="${activeEl.dataset.setStatus}"]`;
+      } else if (activeEl.dataset.popAudio) {
+        restoreSelector = '[data-pop-audio="play"]';
+      } else if (activeEl.hasAttribute('data-pop-close')) {
+        restoreSelector = '[data-pop-close]';
+      } else if (activeEl.dataset.mine) {
+        restoreSelector = '[data-mine="card"]';
+      }
+    }
+
     const word = entry?.word || token.baseForm;
     const reading = entry?.reading || token.reading || '';
     const lookupCandidates = Array.from(
@@ -1270,25 +1712,34 @@ export class OverlayManager {
         </div>
         <div class="ks-pop-header-right">
           <div class="ks-badges">${badgesHtml}</div>
-          <button class="ks-btn ks-btn-xs" data-pop-audio="play" title="Play captured sentence audio" aria-label="Play sentence audio">${OVERLAY_ICONS.volume}</button>
+          <button type="button" class="ks-btn ks-btn-icon ${this.popoverPlayingAudio ? 'ks-btn-active' : ''}" data-pop-audio="play" aria-pressed="${this.popoverPlayingAudio}" title="${this.popoverPlayingAudio ? 'Stop sentence audio' : 'Play captured sentence audio'}" aria-label="${this.popoverPlayingAudio ? 'Stop sentence audio' : 'Play sentence audio'}">${this.popoverPlayingAudio ? OVERLAY_ICONS.stop : OVERLAY_ICONS.volume}</button>
+          <button type="button" class="ks-btn ks-btn-icon" data-pop-close aria-label="Close dictionary popup" title="Close (Esc)">${OVERLAY_ICONS.close}</button>
         </div>
       </div>
-      <div class="ks-pop-senses">${sensesHtml}</div>
-      <div class="ks-status-row">
-        <button class="ks-status-btn ${currentStatus === 'unknown' ? 'active-unknown' : ''}" data-set-status="unknown">Unknown</button>
-        <button class="ks-status-btn ${currentStatus === 'learning' ? 'active-learning' : ''}" data-set-status="learning">Learning</button>
-        <button class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known">Known</button>
-        <button class="ks-status-btn ${currentStatus === 'ignored' ? 'active-ignored' : ''}" data-set-status="ignored">Ignored</button>
+      <div class="ks-pop-senses" aria-live="polite">${sensesHtml}</div>
+      <div class="ks-status-row" role="group" aria-label="Word mastery status">
+        <button type="button" class="ks-status-btn ${currentStatus === 'unknown' ? 'active-unknown' : ''}" data-set-status="unknown" aria-pressed="${currentStatus === 'unknown'}">Unknown</button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'learning' ? 'active-learning' : ''}" data-set-status="learning" aria-pressed="${currentStatus === 'learning'}">Learning</button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known" aria-pressed="${currentStatus === 'known'}">Known</button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'ignored' ? 'active-ignored' : ''}" data-set-status="ignored" aria-pressed="${currentStatus === 'ignored'}">Ignored</button>
       </div>
       <div class="ks-pop-actions">
-        <button class="ks-btn ks-btn-primary" data-mine="card">${this.settings.anki.enabled ? 'Mine Card + Anki' : 'Mine Card'}</button>
+        <button type="button" class="ks-btn ks-btn-primary" data-mine="card">${this.settings.anki.enabled ? 'Mine Card + Anki' : 'Mine Card'}</button>
       </div>
     `;
+
+    if (hadPopoverFocus || this.popoverOpenedViaKeyboard) {
+      const targetEl = restoreSelector
+        ? this.popoverEl.querySelector<HTMLElement>(restoreSelector)
+        : this.popoverEl.querySelector<HTMLElement>('button:not([disabled])');
+      (targetEl ?? this.popoverEl).focus();
+    }
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-status]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const status = btn.dataset.setStatus as WordStatus;
+        if (currentStatus === status) return;
         const meaning = entry?.senses[0]?.definitions.slice(0, 3).join('; ') ?? '';
         const updated = await setWordStatus(word, status, { reading, meaning });
         this.vocabMap[word] = updated;
@@ -1298,26 +1749,69 @@ export class OverlayManager {
         }
         this.renderCurrentSubtitle();
         this.refreshBrowserLineStatuses();
-        this.renderPopoverContent({ ...token, status }, entry, false);
+        if (
+          this.popoverEl.classList.contains('ks-open') &&
+          this.activeToken?.surface === token.surface
+        ) {
+          this.renderPopoverContent({ ...token, status }, entry, false);
+        }
         this.showToast(`Marked “${word}” as ${status}`);
       });
     });
 
+    const popCloseBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-close]');
+    popCloseBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closePopover(true);
+    });
+
     const popAudioBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-audio="play"]');
+    const syncAudioBtn = (playing: boolean) => {
+      const liveBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-audio="play"]');
+      if (!liveBtn || !liveBtn.isConnected) return;
+      liveBtn.innerHTML = playing ? OVERLAY_ICONS.stop : OVERLAY_ICONS.volume;
+      liveBtn.classList.toggle('ks-btn-active', playing);
+      liveBtn.setAttribute('aria-pressed', String(playing));
+      const label = playing ? 'Stop sentence audio' : 'Play captured sentence audio';
+      liveBtn.title = label;
+      liveBtn.setAttribute('aria-label', label);
+    };
     popAudioBtn?.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (this.popoverPlayingAudio) {
+        this.popoverAudioSeq++;
+        stopActiveBase64Audio();
+        this.popoverPlayingAudio = false;
+        syncAudioBtn(false);
+        return;
+      }
       if (popAudioBtn.disabled) return;
+      const audioSeq = ++this.popoverAudioSeq;
       popAudioBtn.disabled = true;
       try {
         const range = this.getActiveAudioRange();
         const audioRes = await this.clipCapture.fetchSentenceAudio(range, true);
+        if (audioSeq !== this.popoverAudioSeq || !this.popoverEl.classList.contains('ks-open')) {
+          return;
+        }
         if (audioRes?.audioBase64) {
-          await playBase64Audio(audioRes.audioBase64, audioRes.mimeType);
+          this.popoverPlayingAudio = true;
+          syncAudioBtn(true);
+          const liveBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-audio="play"]');
+          if (liveBtn) liveBtn.disabled = false;
+          await playBase64Audio(audioRes.audioBase64, audioRes.mimeType, () => {
+            if (audioSeq !== this.popoverAudioSeq) return;
+            this.popoverPlayingAudio = false;
+            syncAudioBtn(false);
+          });
         } else {
           this.showToast('Enable Sentence Audio in the KotoStream popup to play clips.');
         }
       } finally {
-        popAudioBtn.disabled = false;
+        if (audioSeq === this.popoverAudioSeq) {
+          const liveBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-audio="play"]');
+          if (liveBtn && liveBtn.isConnected) liveBtn.disabled = false;
+        }
       }
     });
 
@@ -1490,75 +1984,109 @@ export class OverlayManager {
     reading: string,
     entry: DictionaryEntry | null
   ) {
-    if (this.video && !this.video.paused) {
-      this.video.pause();
-      this.pausedByOverlay = true;
-    }
+    if (this.miningInProgress) return;
+    this.miningInProgress = true;
+    try {
+      if (this.video && !this.video.paused) {
+        this.video.pause();
+        this.pausedByOverlay = true;
+      }
 
-    const sentence = this.activeRowSentence ?? this.currentSubtitle?.text ?? word;
-    const meaning =
-      entry?.senses
-        .slice(0, 3)
-        .map((s) => s.definitions.slice(0, 3).join('; '))
-        .join('\n') || '(No definition)';
+      const sentence = this.activeRowSentence ?? this.currentSubtitle?.text ?? word;
+      const meaning =
+        entry?.senses
+          .slice(0, 3)
+          .map((s) => s.definitions.slice(0, 3).join('; '))
+          .join('\n') || '(No definition)';
 
-    if (this.hoverCloseTimer) {
-      clearTimeout(this.hoverCloseTimer);
-      this.hoverCloseTimer = null;
-    }
-    this.popoverEl.classList.remove('ks-open');
-    this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
-    this.activeToken = null;
-    this.activePopoverCueId = null;
+      const returnFocusEl = this.popoverTriggerEl;
+      this.cardReturnMeta = this.popoverTriggerMeta;
+      if (this.hoverCloseTimer) {
+        clearTimeout(this.hoverCloseTimer);
+        this.hoverCloseTimer = null;
+      }
+      if (this.hoverSwitchTimer) {
+        clearTimeout(this.hoverSwitchTimer);
+        this.hoverSwitchTimer = null;
+      }
+      if (this.popoverPlayingAudio) {
+        stopActiveBase64Audio();
+        this.popoverPlayingAudio = false;
+      }
+      this.popoverEl.classList.remove('ks-open');
+      this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
+      this.activeToken = null;
+      this.activePopoverCueId = null;
+      this.popoverTriggerEl = null;
+      this.popoverTriggerMeta = null;
+      this.popoverPinned = false;
 
-    const draft: CardDraft = {
-      word,
-      surfaceWord,
-      reading,
-      meaning,
-      sentence,
-      translation: '',
-      notes: '',
-      cardType: this.settings.anki.cardType,
-      sourceTitle: this.adapter.getMediaTitle(),
-      sourceUrl: window.location.href,
-      translating: this.settings.anki.autoTranslate && this.settings.anki.translationProvider !== 'off',
-      capturingShot: this.settings.anki.includeScreenshot,
-    };
+      const draft: CardDraft = {
+        word,
+        surfaceWord,
+        reading,
+        meaning,
+        sentence,
+        translation: '',
+        notes: '',
+        cardType: this.settings.anki.cardType,
+        sourceTitle: this.adapter.getMediaTitle(),
+        sourceUrl: window.location.href,
+        translating: this.settings.anki.autoTranslate && this.settings.anki.translationProvider !== 'off',
+        capturingShot: this.settings.anki.includeScreenshot,
+      };
 
-    const range = this.getActiveAudioRange();
+      const range = this.getActiveAudioRange();
 
-    const translationPromise = draft.translating
-      ? this.fetchSentenceTranslation(sentence, word)
-      : Promise.resolve({ translation: '', providerUsed: 'off' });
+      const translationPromise = draft.translating
+        ? this.fetchSentenceTranslation(sentence, word)
+        : Promise.resolve({ translation: '', providerUsed: 'off' });
 
-    const shot = await this.captureVideoFrame();
-    const audioRes = this.settings.anki.includeAudio
-      ? await this.clipCapture.fetchSentenceAudio(range, true)
-      : undefined;
+      const shot = await this.captureVideoFrame();
+      if (this.settings.anki.includeAudio || !this.settings.anki.openPreviewBeforeSaving) {
+        this.showToast('Preparing card…');
+      }
+      const audioRes = this.settings.anki.includeAudio
+        ? await this.clipCapture.fetchSentenceAudio(range, true)
+        : undefined;
 
-    draft.screenshotDataUrl = shot.dataUrl;
-    draft.screenshotFormat = shot.format;
-    draft.screenshotMeta = shot.meta;
-    draft.capturingShot = false;
-    draft.audioBase64 = audioRes?.audioBase64;
-    draft.audioMimeType = audioRes?.mimeType;
-    draft.audioDurationSec = audioRes?.durationSec;
+      draft.screenshotDataUrl = shot.dataUrl;
+      draft.screenshotFormat = shot.format;
+      draft.screenshotMeta = shot.meta;
+      draft.capturingShot = false;
+      draft.audioBase64 = audioRes?.audioBase64;
+      draft.audioMimeType = audioRes?.mimeType;
+      draft.audioDurationSec = audioRes?.durationSec;
 
-    if (!this.settings.anki.openPreviewBeforeSaving) {
-      const transRes = await translationPromise;
-      draft.translation = transRes.translation;
-      draft.translating = false;
-      await this.commitCardDraft(draft);
+      if (!this.settings.anki.openPreviewBeforeSaving) {
+        const transRes = await translationPromise;
+        draft.translation = transRes.translation;
+        draft.translating = false;
+        await this.commitCardDraft(draft);
+        this.cardReturnMeta = null;
+        this.resumeVideoIfPausedByOverlay();
+        return;
+      }
+
+      this.hideToast();
+      this.cardModal.open(draft, returnFocusEl);
+
+      if (draft.translating) {
+        void translationPromise
+          .then((transRes) => {
+            this.cardModal.applyAsyncTranslation(draft, transRes.translation, transRes.providerUsed);
+          })
+          .catch(() => {
+            this.cardModal.applyAsyncTranslation(draft, '', 'error');
+          });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to prepare card';
+      this.showToast(msg);
+      this.cardReturnMeta = null;
       this.resumeVideoIfPausedByOverlay();
-      return;
-    }
-
-    this.cardModal.open(draft);
-
-    if (draft.translating) {
-      const transRes = await translationPromise;
-      this.cardModal.applyAsyncTranslation(draft, transRes.translation, transRes.providerUsed);
+    } finally {
+      this.miningInProgress = false;
     }
   }
 
@@ -1614,45 +2142,79 @@ export class OverlayManager {
   }
 
   private handleCardModalClose() {
+    const returnMeta = this.cardReturnMeta;
+    this.cardReturnMeta = null;
+    const activeInShadow = this.shadow.activeElement;
+    if (!activeInShadow && returnMeta) {
+      this.resolveFocusReturnTarget(null, returnMeta)?.focus();
+    }
     this.resumeVideoIfPausedByOverlay();
   }
 
   private schedulePopoverClose() {
-    if (this.cardModal.isOpen) return;
+    if (this.cardModal.isOpen || this.popoverPinned) return;
     if (this.hoverCloseTimer) clearTimeout(this.hoverCloseTimer);
     this.hoverCloseTimer = window.setTimeout(() => {
       this.closePopover();
     }, 240);
   }
 
-  private closePopover() {
+  private closePopover(restoreFocus = false) {
     if (this.cardModal.isOpen) return;
     if (this.hoverCloseTimer) {
       clearTimeout(this.hoverCloseTimer);
       this.hoverCloseTimer = null;
     }
+    if (this.hoverSwitchTimer) {
+      clearTimeout(this.hoverSwitchTimer);
+      this.hoverSwitchTimer = null;
+    }
+    this.popoverAudioSeq++;
+    if (this.popoverPlayingAudio) {
+      stopActiveBase64Audio();
+      this.popoverPlayingAudio = false;
+    }
     const wasOpen = this.popoverEl.classList.contains('ks-open');
+    const triggerEl = this.popoverTriggerEl;
+    const triggerMeta = this.popoverTriggerMeta;
+    const focusInsidePopover = Boolean(
+      this.shadow.activeElement && this.popoverEl.contains(this.shadow.activeElement)
+    );
+    const shouldRestore = restoreFocus && (this.popoverOpenedViaKeyboard || focusInsidePopover);
     this.popoverEl.classList.remove('ks-open');
     this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
     this.activeToken = null;
     this.activePopoverCueId = null;
+    this.popoverTriggerEl = null;
+    this.popoverTriggerMeta = null;
+    this.popoverOpenedViaKeyboard = false;
+    this.popoverPinned = false;
 
     if (wasOpen) {
+      if (shouldRestore) {
+        this.resolveFocusReturnTarget(triggerEl, triggerMeta)?.focus();
+      }
       this.resumeVideoIfPausedByOverlay();
     }
   }
 
   private async toggleLiveCapture() {
-    const isActive =
-      this.captureState.status === 'prescanning' ||
-      this.captureState.status === 'listening' ||
-      this.captureState.status === 'transcribing' ||
-      this.captureState.status === 'starting';
+    if (this.toggleCaptureBtn.disabled) return;
+    this.toggleCaptureBtn.disabled = true;
+    try {
+      const isActive =
+        this.captureState.status === 'prescanning' ||
+        this.captureState.status === 'listening' ||
+        this.captureState.status === 'transcribing' ||
+        this.captureState.status === 'starting';
 
-    const type = isActive ? 'STOP_CAPTURE' : 'START_CAPTURE';
-    const nextState = await safeSendMessage<CaptureState>({ type });
-    if (nextState?.status) {
-      this.updateCaptureState(nextState);
+      const type = isActive ? 'STOP_CAPTURE' : 'START_CAPTURE';
+      const nextState = await safeSendMessage<CaptureState>({ type });
+      if (nextState?.status) {
+        this.updateCaptureState(nextState);
+      }
+    } finally {
+      this.toggleCaptureBtn.disabled = false;
     }
   }
 
@@ -1675,8 +2237,10 @@ export class OverlayManager {
 
   private updateFuriganaLabel() {
     const mode = this.settings.overlay.furiganaMode;
-    this.furiganaBtn.textContent =
-      mode === 'all' ? 'Furigana: All' : mode === 'off' ? 'Furigana: Off' : 'Furigana: Smart';
+    const val = mode === 'all' ? 'All' : mode === 'off' ? 'Off' : 'Smart';
+    this.furiganaBtn.setAttribute('aria-label', `Furigana: ${val} (Alt+F)`);
+    this.furiganaBtn.innerHTML = `<span class="ks-btn-prefix">Furigana: </span><span class="ks-btn-prefix-short" aria-hidden="true">Furi: </span>${val}`;
+    window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1713,11 +2277,15 @@ export class OverlayManager {
 
   private renderSubtitleBrowser() {
     this.sidebarSearchWrapEl.classList.remove('ks-hidden');
+    this.sidebarLibCtaEl.classList.add('ks-hidden');
+    this.sidebarFollowHeaderBtn.classList.remove('ks-hidden');
     const titleEl = this.sidebarEl.querySelector('.ks-sidebar-header span');
     const allLines = this.getBrowserLines();
 
     if (allLines.length === 0) {
+      this.sidebarFollowHeaderBtn.classList.add('ks-hidden');
       if (titleEl) titleEl.textContent = 'Subtitles';
+      this.sidebarListEl.removeAttribute('role');
       this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">No subtitles yet. Load an .srt/.ass file, pick from Library, or run AI Pre-Scan.</div>`;
       this.browserWindowRange = null;
       return;
@@ -1739,18 +2307,31 @@ export class OverlayManager {
     }
 
     if (lines.length === 0) {
+      this.sidebarListEl.removeAttribute('role');
       this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">No lines match “${escapeHtml(this.browserSearchQuery)}”.</div>`;
       this.browserWindowRange = null;
       return;
     }
 
+    this.sidebarListEl.setAttribute('role', 'list');
+
     const activeIdx = this.getBrowserActiveIdx(lines);
-    const start = Math.max(0, activeIdx - BROWSER_WINDOW_LINES);
-    const end = Math.min(lines.length, activeIdx + BROWSER_WINDOW_LINES + 1);
+    const centerIdx = !q && this.browserWindowCenterIdx !== null ? this.browserWindowCenterIdx : activeIdx;
+    const start = q ? 0 : Math.max(0, centerIdx - BROWSER_WINDOW_LINES);
+    const end = q
+      ? Math.min(lines.length, BROWSER_WINDOW_LINES * 2)
+      : Math.min(lines.length, centerIdx + BROWSER_WINDOW_LINES + 1);
     const visible = lines.slice(start, end);
     this.browserWindowRange = { start, end };
 
     const frag = document.createDocumentFragment();
+    if (!q && start > 0) {
+      const earlierWrap = document.createElement('div');
+      earlierWrap.setAttribute('role', 'listitem');
+      earlierWrap.innerHTML = `<button type="button" class="ks-btn ks-sidebar-load-more" data-browser-page="earlier">Load earlier lines (${start} above)</button>`;
+      frag.appendChild(earlierWrap);
+    }
+
     const allTokens: Token[] = [];
     const lineContainers: Array<{ cue: SubtitleLine; el: HTMLElement }> = [];
 
@@ -1759,25 +2340,43 @@ export class OverlayManager {
       const itemEl = document.createElement('div');
       itemEl.className = 'ks-history-item';
       itemEl.dataset.subId = cue.id;
-      itemEl.setAttribute('role', 'button');
-      itemEl.tabIndex = 0;
+      itemEl.setAttribute('role', 'listitem');
       if (this.browserActiveIds.has(cue.id)) {
         itemEl.classList.add('ks-active');
+        itemEl.setAttribute('aria-current', 'true');
       }
       if (isLive && start + i === lines.length - 1) {
         itemEl.classList.add('ks-active');
+        itemEl.setAttribute('aria-current', 'true');
       }
-      const timeStr =
+      const timeLabel =
         cue.videoTimeSec !== undefined
-          ? `⏵ ${formatSeconds(cue.videoTimeSec)}`
+          ? formatSeconds(cue.videoTimeSec)
           : new Date(cue.timestampMs).toLocaleTimeString();
+      const timeHtml =
+        cue.videoTimeSec !== undefined
+          ? `<button type="button" class="ks-history-seek" data-seek-sub="${escapeHtml(cue.id)}" title="Seek video to ${escapeHtml(timeLabel)}" aria-label="Seek to ${escapeHtml(timeLabel)}">${OVERLAY_ICONS.play}<span>${escapeHtml(timeLabel)}</span></button>`
+          : `<span>${escapeHtml(timeLabel)}</span>`;
       const badge = isLive ? (cue.latencyMs ? `${cue.latencyMs}ms` : cue.source) : `#${start + i + 1}`;
       itemEl.innerHTML = `
-        <div class="ks-history-meta"><span>${escapeHtml(timeStr)}</span><span>${escapeHtml(badge)}</span></div>
+        <div class="ks-history-meta">${timeHtml}<span>${escapeHtml(badge)}</span></div>
         <div class="ks-history-text"></div>
       `;
       frag.appendChild(itemEl);
       lineContainers.push({ cue, el: itemEl });
+    }
+
+    if (!q && end < lines.length) {
+      const laterWrap = document.createElement('div');
+      laterWrap.setAttribute('role', 'listitem');
+      laterWrap.innerHTML = `<button type="button" class="ks-btn ks-sidebar-load-more" data-browser-page="later">Load later lines (${lines.length - end} below)</button>`;
+      frag.appendChild(laterWrap);
+    } else if (q && end < lines.length) {
+      const truncWrap = document.createElement('div');
+      truncWrap.setAttribute('role', 'listitem');
+      truncWrap.className = 'ks-sidebar-trunc-note';
+      truncWrap.textContent = `Showing first ${end} of ${lines.length} matches — refine filter to narrow results.`;
+      frag.appendChild(truncWrap);
     }
 
     this.sidebarListEl.innerHTML = '';
@@ -1835,8 +2434,6 @@ export class OverlayManager {
     if (this.browserFollowLive) {
       this.scrollBrowserToActive();
     }
-    const followBtn = this.sidebarEl.querySelector<HTMLElement>('.ks-follow-btn');
-    if (followBtn) followBtn.style.display = this.browserFollowLive ? 'none' : 'flex';
   }
 
   private renderBrowserLineTokens(
@@ -1869,6 +2466,7 @@ export class OverlayManager {
       span.className = `ks-token ks-status-${token.status}`;
       if (token.isWord) {
         span.classList.add('ks-word');
+        span.dataset.tokenSurface = token.surface;
       }
       if (
         this.popoverEl.classList.contains('ks-open') &&
@@ -1907,24 +2505,25 @@ export class OverlayManager {
           }
         };
         span.addEventListener('mouseenter', () => {
-          if (this.hoverCloseTimer) {
-            clearTimeout(this.hoverCloseTimer);
-            this.hoverCloseTimer = null;
-          }
-          captureRowContext();
-          void this.openPopoverForToken(token, span, true);
+          this.handleTokenHover(token, span, true, captureRowContext);
         });
         span.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (this.hoverSwitchTimer) {
+            clearTimeout(this.hoverSwitchTimer);
+            this.hoverSwitchTimer = null;
+          }
           captureRowContext();
-          void this.openPopoverForToken(token, span, true);
+          this.popoverPinned = true;
+          void this.openPopoverForToken(token, span, true, false);
         });
         span.addEventListener('keydown', (e) => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
           e.preventDefault();
           e.stopPropagation();
           captureRowContext();
-          void this.openPopoverForToken(token, span, true);
+          this.popoverPinned = true;
+          void this.openPopoverForToken(token, span, true, true);
         });
       }
 
@@ -1955,18 +2554,23 @@ export class OverlayManager {
 
     this.sidebarListEl
       .querySelectorAll('.ks-history-item.ks-active')
-      .forEach((el) => el.classList.remove('ks-active'));
+      .forEach((el) => {
+        el.classList.remove('ks-active');
+        el.removeAttribute('aria-current');
+      });
     const items = this.sidebarListEl.querySelectorAll<HTMLElement>('.ks-history-item');
     let activeEl: HTMLElement | null = null;
     for (const el of items) {
       if (el.dataset.subId && this.browserActiveIds.has(el.dataset.subId)) {
         el.classList.add('ks-active');
+        el.setAttribute('aria-current', 'true');
         activeEl = activeEl ?? el;
       }
     }
     if (this.loadedFileSubtitles.length === 0 && !activeEl && items.length > 0) {
       const last = items[items.length - 1];
       last.classList.add('ks-active');
+      last.setAttribute('aria-current', 'true');
       activeEl = last;
     }
 
@@ -1996,9 +2600,15 @@ export class OverlayManager {
 
   private setBrowserFollow(follow: boolean) {
     this.browserFollowLive = follow;
-    const btn = this.sidebarEl.querySelector<HTMLElement>('.ks-follow-btn');
-    if (btn) btn.style.display = follow ? 'none' : 'flex';
     if (follow) {
+      this.browserWindowCenterIdx = null;
+    }
+    this.sidebarFollowHeaderBtn.classList.toggle('ks-btn-active', follow);
+    this.sidebarFollowHeaderBtn.setAttribute('aria-pressed', String(follow));
+    this.sidebarFollowHeaderBtn.title = follow
+      ? 'Auto-scroll to current subtitle (on)'
+      : 'Auto-scroll paused — click to follow live';
+    if (follow && this.sidebarMode === 'browser') {
       this.updateBrowserActive();
     }
   }
@@ -2035,14 +2645,14 @@ export class OverlayManager {
 
       const lineText = cue.text.replace(/\n/g, ' ').trim();
       const morphemes = this.morphemeCache.get(lineText);
-      if (!morphemes) continue;
-
-      const freshTokens = buildTokensFromMorphemes(
-        morphemes,
-        this.vocabMap,
-        this.readingCache,
-        this.verifiedCompounds
-      );
+      const freshTokens = morphemes
+        ? buildTokensFromMorphemes(
+            morphemes,
+            this.vocabMap,
+            this.readingCache,
+            this.verifiedCompounds
+          )
+        : tokenizeJapanese(lineText, this.vocabMap, this.readingCache, this.verifiedCompounds);
       const renderedTokens = Array.from(textEl.querySelectorAll<HTMLElement>('.ks-token'));
       const changed =
         renderedTokens.length !== freshTokens.length ||
@@ -2058,40 +2668,64 @@ export class OverlayManager {
 
   private async renderLibrarySidebar() {
     this.sidebarSearchWrapEl.classList.add('ks-hidden');
+    this.sidebarLibCtaEl.classList.remove('ks-hidden');
+    this.sidebarFollowHeaderBtn.classList.add('ks-hidden');
     const titleEl = this.sidebarEl.querySelector('.ks-sidebar-header span');
     if (titleEl) titleEl.textContent = 'Subtitle Library';
 
-    const lib = await getSubtitleLibrary();
-    const headerBtn = `
-      <div class="ks-sidebar-lib-cta">
-        <button class="ks-btn ks-btn-primary ks-btn-full" data-action="open-subtitles-dashboard">
-          Search Jimaku / Pre-Generate Subtitles
-        </button>
-      </div>`;
+    this.sidebarListEl.removeAttribute('role');
+    this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">Loading library…</div>`;
 
-    if (lib.length === 0) {
-      this.sidebarListEl.innerHTML =
-        headerBtn +
-        `<div class="ks-sidebar-empty">No saved subtitle tracks yet. Search Jimaku.cc or import/pre-generate an .srt file in the Dashboard!</div>`;
+    let lib: SavedSubtitleTrack[];
+    try {
+      lib = await getSubtitleLibrary();
+    } catch {
+      if (this.sidebarMode === 'library' && this.sidebarEl.classList.contains('ks-open')) {
+        this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">Could not load Subtitle Library. Reload this page if the extension was updated.</div>`;
+      }
+      return;
+    }
+    if (this.sidebarMode !== 'library' || !this.sidebarEl.classList.contains('ks-open')) {
       return;
     }
 
-    this.sidebarListEl.innerHTML =
-      headerBtn +
-      lib
-        .map((track) => {
-          const isCurrent = track.id === this.activeTrackId;
-          return `
-            <div class="ks-history-item ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}" role="button" tabindex="0">
+    if (lib.length === 0) {
+      this.sidebarListEl.removeAttribute('role');
+      this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">No saved subtitle tracks yet. Search Jimaku.cc or import/pre-generate an .srt file in the Dashboard!</div>`;
+      return;
+    }
+
+    this.sidebarListEl.setAttribute('role', 'list');
+    this.sidebarListEl.innerHTML = lib
+      .map((track) => {
+        const isCurrent = track.id === this.activeTrackId;
+        const sourceLabel =
+          track.source === 'generated'
+            ? 'AI Pre-Scan'
+            : track.source === 'file'
+              ? 'Local File'
+              : 'Jimaku';
+        return `
+          <div role="listitem">
+            <button type="button" class="ks-history-item ks-lib-item-btn ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}" aria-pressed="${isCurrent}">
               <div class="ks-history-meta">
-                <span>${escapeHtml(track.source.toUpperCase())} · ${track.cues.length} lines</span>
+                <span>${escapeHtml(sourceLabel)} · ${track.cues.length} lines</span>
                 <span>${isCurrent ? 'Active' : this.formatOffset(track.offsetSec)}</span>
               </div>
               <div class="ks-history-text ks-lib-item-title">${escapeHtml(track.title || track.fileName)}</div>
               <div class="ks-lib-item-file">${escapeHtml(track.fileName)}</div>
-            </div>`;
-        })
-        .join('');
+            </button>
+          </div>`;
+      })
+      .join('');
+  }
+
+  public hideToast() {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toastEl.classList.remove('ks-visible');
   }
 
   public showToast(message: string) {

@@ -31,60 +31,91 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
 }
 
 let activeAudioStopper: (() => void) | null = null;
+let activeAudioSeq = 0;
+
+export function stopActiveBase64Audio(): void {
+  activeAudioSeq++;
+  if (activeAudioStopper) {
+    const stopper = activeAudioStopper;
+    activeAudioStopper = null;
+    stopper();
+  }
+}
 
 /**
  * Plays a base64 audio clip using Web Audio API (immune to Amazon Prime / Netflix media-src CSP!).
  * Stops any previously playing preview clip so rapid clicks never stack audio.
  */
-export async function playBase64Audio(base64: string, mimeType = 'audio/wav'): Promise<void> {
-  if (activeAudioStopper) {
-    activeAudioStopper();
-    activeAudioStopper = null;
-  }
+export async function playBase64Audio(
+  base64: string,
+  mimeType = 'audio/wav',
+  onEnded?: () => void
+): Promise<void> {
+  stopActiveBase64Audio();
+  const seq = ++activeAudioSeq;
 
   try {
     const ctx = new AudioContext();
     const arrayBuffer = base64ToArrayBuffer(base64);
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    if (seq !== activeAudioSeq) {
+      void ctx.close().catch(() => {});
+      onEnded?.();
+      return;
+    }
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(ctx.destination);
 
     let stopped = false;
-    const stop = () => {
+    const finish = () => {
       if (stopped) return;
       stopped = true;
+      if (activeAudioStopper === stop) activeAudioStopper = null;
+      void ctx.close().catch(() => {});
+      onEnded?.();
+    };
+    const stop = () => {
+      if (stopped) return;
       try {
         source.stop();
       } catch {
         // ignore if already stopped
       }
-      void ctx.close().catch(() => {});
+      finish();
     };
 
     activeAudioStopper = stop;
-    source.onended = () => {
-      if (activeAudioStopper === stop) activeAudioStopper = null;
-      stopped = true;
-      void ctx.close().catch(() => {});
-    };
+    source.onended = finish;
     source.start(0);
   } catch {
+    if (seq !== activeAudioSeq) {
+      onEnded?.();
+      return;
+    }
     // Fallback to Blob URL Audio element
-    const blob = new Blob([base64ToArrayBuffer(base64)], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    const stop = () => {
-      audio.pause();
-      URL.revokeObjectURL(url);
-    };
-    activeAudioStopper = stop;
-    audio.onended = () => {
-      if (activeAudioStopper === stop) activeAudioStopper = null;
-      URL.revokeObjectURL(url);
-    };
-    await audio.play().catch(() => {
-      URL.revokeObjectURL(url);
-    });
+    try {
+      const blob = new Blob([base64ToArrayBuffer(base64)], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      let stopped = false;
+      const finish = () => {
+        if (stopped) return;
+        stopped = true;
+        if (activeAudioStopper === stop) activeAudioStopper = null;
+        URL.revokeObjectURL(url);
+        onEnded?.();
+      };
+      const stop = () => {
+        audio.pause();
+        finish();
+      };
+      activeAudioStopper = stop;
+      audio.onended = finish;
+      audio.onerror = finish;
+      await audio.play().catch(finish);
+    } catch {
+      onEnded?.();
+    }
   }
 }

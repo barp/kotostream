@@ -17,7 +17,7 @@
   --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
   /* Typography */
-  --ks-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', sans-serif;
+  --ks-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', sans-serif;
   --ks-font-jp: 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic', sans-serif;
   --ks-text: #f4f6fb;
   --ks-text-soft: #cdd5e4;
@@ -25,17 +25,41 @@
 
   /* Accents & semantic mastery colors */
   --ks-accent: #747bff;
+  --ks-accent-solid: #5558f2;
   --ks-accent-light: #b4bcff;
   --ks-accent-soft: rgba(116, 123, 255, 0.16);
-  --ks-accent-grad: linear-gradient(135deg, #5b5ef7 0%, #7c5cff 100%);
-  --ks-accent-grad-hover: linear-gradient(135deg, #4c4ff0 0%, #6b4af5 100%);
+  --ks-accent-grad: linear-gradient(135deg, #5558f2 0%, #6b4af0 100%);
+  --ks-accent-grad-hover: linear-gradient(135deg, #474ae8 0%, #5c3ce4 100%);
   --ks-accent-glow: 0 8px 24px -6px rgba(99, 102, 241, 0.52);
 
   --ks-known: #34d399;
+  --ks-known-bg: rgba(52, 211, 153, 0.14);
+  --ks-known-border: rgba(52, 211, 153, 0.36);
+  --ks-known-text: #6ee7b7;
+
   --ks-learning: #f5b942;
+  --ks-learning-bg: rgba(245, 185, 66, 0.18);
+  --ks-learning-border: rgba(245, 185, 66, 0.5);
+  --ks-learning-text: #fde68a;
+
   --ks-unknown: #f47272;
+  --ks-unknown-bg: rgba(244, 114, 114, 0.18);
+  --ks-unknown-border: rgba(244, 114, 114, 0.5);
+  --ks-unknown-text: #ffd1d1;
+
   --ks-ignored: #8b95ad;
+  --ks-dot-idle: #64748b;
   --ks-danger: #ef4444;
+  --ks-danger-solid: #dc2626;
+  --ks-danger-solid-hover: #b91c1c;
+  --ks-danger-bg: rgba(239, 68, 68, 0.14);
+  --ks-danger-border: rgba(248, 113, 113, 0.36);
+  --ks-danger-text: #fecaca;
+
+  /* Shared border radii */
+  --ks-radius-sm: 8px;
+  --ks-radius-md: 12px;
+  --ks-radius-lg: 16px;
 
   /* Elevation & motion */
   --ks-shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.32);

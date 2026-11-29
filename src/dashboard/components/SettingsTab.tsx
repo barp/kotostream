@@ -15,7 +15,7 @@ import {
   testAnkiConnection,
 } from '../../core/anki';
 import { saveSettings } from '../../core/storage';
-import { ChevronDownIcon } from '../../components/Icons';
+import { ChevronDownIcon, EyeIcon, EyeOffIcon } from '../../components/Icons';
 
 const MIGAKU_FIELD_LABELS: Array<{ key: keyof AnkiFieldMapping; label: string; placeholder: string }> = [
   { key: 'targetWord', label: 'Target Word', placeholder: 'Target Word' },
@@ -47,8 +47,22 @@ const TRANSLATION_MODEL_PRESETS = [
 interface SettingsTabProps {
   savedSettings: AppSettings;
   onSettingsSaved: (next: AppSettings) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onNotice: (type: 'success' | 'error', text: string) => void;
 }
+
+const SAMPLE_PREVIEW_SHOT =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='180' viewBox='0 0 320 180'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231d2542'/%3E%3Cstop offset='55%25' stop-color='%232e274a'/%3E%3Cstop offset='100%25' stop-color='%234f3644'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='320' height='180' fill='url(%23g)'/%3E%3Ccircle cx='248' cy='58' r='26' fill='%23f5b942' fill-opacity='0.38'/%3E%3Crect x='0' y='126' width='320' height='54' fill='%23080a0f' fill-opacity='0.52'/%3E%3Ctext x='16' y='158' fill='%23cdd5e4' font-family='system-ui,sans-serif' font-size='12' font-weight='600'%3EClean 16:9 Video Screenshot Preview%3C/text%3E%3C/svg%3E";
+
+const PREVIEW_TOKENS = [
+  { surface: '絶対', reading: 'ぜったい', isKanji: true, status: 'learning' as const },
+  { surface: 'に', reading: '', isKanji: false, status: 'known' as const },
+  { surface: 'あの', reading: '', isKanji: false, status: 'known' as const },
+  { surface: '約束', reading: 'やくそく', isKanji: true, status: 'unknown' as const },
+  { surface: 'を', reading: '', isKanji: false, status: 'known' as const },
+  { surface: '守', reading: 'まも', isKanji: true, status: 'known' as const },
+  { surface: 'る。', reading: '', isKanji: false, status: 'known' as const },
+];
 
 function clampNumber(val: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(val)) return fallback;
@@ -58,6 +72,7 @@ function clampNumber(val: number, min: number, max: number, fallback: number): n
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   savedSettings,
   onSettingsSaved,
+  onDirtyChange,
   onNotice,
 }) => {
   const [draft, setDraft] = useState<AppSettings>(savedSettings);
@@ -65,11 +80,16 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [customTranslationModel, setCustomTranslationModel] = useState<boolean>(
     !TRANSLATION_MODEL_PRESETS.includes(savedSettings.anki.translationModel)
   );
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
+  const [showJimakuKey, setShowJimakuKey] = useState(false);
   const customModelInputRef = React.useRef<HTMLInputElement | null>(null);
+  const modelFieldReqSeqRef = React.useRef(0);
   const [ankiDecks, setAnkiDecks] = useState<string[]>([]);
   const [ankiModels, setAnkiModels] = useState<string[]>([]);
   const [ankiFields, setAnkiFields] = useState<string[]>([]);
   const [ankiStatus, setAnkiStatus] = useState<string>('');
+  const [ankiStatusState, setAnkiStatusState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+  const [saving, setSaving] = useState(false);
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(savedSettings),
@@ -77,6 +97,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   );
   const isDirtyRef = React.useRef(isDirty);
   isDirtyRef.current = isDirty;
+
+  React.useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   // Keep draft synced when savedSettings reloads from storage, without clobbering unsaved edits
   React.useEffect(() => {
@@ -90,38 +114,57 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedTags = tagsInput
-      .split(',')
-      .map((t) => t.trim())
-      .filter(Boolean);
-    const cleaned: AppSettings = {
-      ...draft,
-      overlay: {
-        ...draft.overlay,
-        fontSizePx: clampNumber(draft.overlay.fontSizePx, 16, 52, 28),
-        bottomOffsetPx: clampNumber(draft.overlay.bottomOffsetPx, 16, 240, 68),
-        backgroundOpacity: clampNumber(draft.overlay.backgroundOpacity, 0, 1, 0.78),
-      },
-      anki: {
-        ...draft.anki,
-        tags: parsedTags,
-        screenshotQuality: clampNumber(draft.anki.screenshotQuality, 0.3, 1, 0.82),
-      },
-    };
-    await saveSettings(cleaned);
-    setDraft(cleaned);
-    setTagsInput(parsedTags.join(', '));
-    onSettingsSaved(cleaned);
-    onNotice('success', 'Settings saved! Changes apply immediately to active video tabs.');
+    if (saving) return;
+    if (draft.anki.enabled && (!draft.anki.deckName.trim() || !draft.anki.modelName.trim())) {
+      onNotice('error', 'Target Deck and Note Type are required when auto-sending cards to AnkiConnect.');
+      scrollToSection('ks-sec-anki');
+      const missingId = !draft.anki.deckName.trim() ? 'ks-set-anki-deck' : 'ks-set-anki-model';
+      document.getElementById(missingId)?.focus();
+      return;
+    }
+    setSaving(true);
+    try {
+      const parsedTags = tagsInput
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const cleaned: AppSettings = {
+        ...draft,
+        overlay: {
+          ...draft.overlay,
+          fontSizePx: clampNumber(draft.overlay.fontSizePx, 16, 52, 28),
+          bottomOffsetPx: clampNumber(draft.overlay.bottomOffsetPx, 16, 240, 68),
+          backgroundOpacity: clampNumber(draft.overlay.backgroundOpacity, 0, 1, 0.78),
+        },
+        anki: {
+          ...draft.anki,
+          url: draft.anki.url.trim() || 'http://127.0.0.1:8765',
+          deckName: draft.anki.deckName.trim(),
+          modelName: draft.anki.modelName.trim(),
+          tags: parsedTags,
+          screenshotQuality: clampNumber(draft.anki.screenshotQuality, 0.3, 1, 0.82),
+        },
+      };
+      await saveSettings(cleaned);
+      setDraft(cleaned);
+      setTagsInput(parsedTags.join(', '));
+      onSettingsSaved(cleaned);
+      onNotice('success', 'Settings saved! Changes apply immediately to active video tabs.');
+    } catch {
+      onNotice('error', 'Failed to save settings. Please try again.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const applyFieldPreset = (preset: 'migaku' | 'basic') => {
+    const nextModel = preset === 'migaku' ? 'Migaku Japanese' : 'Basic';
     if (preset === 'migaku') {
       setDraft((s) => ({
         ...s,
         anki: {
           ...s.anki,
-          modelName: 'Migaku Japanese',
+          modelName: nextModel,
           fieldMapping: {
             targetWord: 'Target Word',
             reading: 'Reading',
@@ -140,7 +183,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         ...s,
         anki: {
           ...s.anki,
-          modelName: 'Basic',
+          modelName: nextModel,
           fieldMapping: {
             targetWord: 'Front',
             reading: '',
@@ -155,9 +198,23 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         },
       }));
     }
+    const fieldSeq = ++modelFieldReqSeqRef.current;
+    if (ankiModels.includes(nextModel)) {
+      void getAnkiModelFields(nextModel, draft.anki.url)
+        .then((fields) => {
+          if (fieldSeq === modelFieldReqSeqRef.current) {
+            setAnkiFields(fields);
+          }
+        })
+        .catch(() => {});
+    } else if (ankiFields.length > 0) {
+      setAnkiFields([]);
+    }
   };
 
   const handleTestAnki = async () => {
+    const fieldSeq = ++modelFieldReqSeqRef.current;
+    setAnkiStatusState('loading');
     setAnkiStatus('Connecting…');
     try {
       const version = await testAnkiConnection(draft.anki.url);
@@ -168,29 +225,40 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       setAnkiDecks(decks);
       setAnkiModels(models);
 
-      const activeModel = models.includes(draft.anki.modelName)
-        ? draft.anki.modelName
-        : models[0] ?? '';
-
-      if (activeModel) {
-        const fields = await getAnkiModelFields(activeModel, draft.anki.url);
-        setAnkiFields(fields);
+      const hasModel = models.includes(draft.anki.modelName);
+      if (hasModel) {
+        const fields = await getAnkiModelFields(draft.anki.modelName, draft.anki.url);
+        if (fieldSeq === modelFieldReqSeqRef.current) {
+          setAnkiFields(fields);
+        }
+        setAnkiStatusState('success');
+        setAnkiStatus(`Connected (AnkiConnect v${version}) — ${decks.length} decks, ${models.length} note types.`);
+      } else {
+        if (fieldSeq === modelFieldReqSeqRef.current) {
+          setAnkiFields([]);
+        }
+        setAnkiStatusState('success');
+        setAnkiStatus(
+          `Connected (AnkiConnect v${version}) — ${decks.length} decks, ${models.length} note types. Select an existing Note Type below to load its fields.`
+        );
       }
-
-      setAnkiStatus(`Connected (AnkiConnect v${version}) — ${decks.length} decks, ${models.length} note types.`);
       onNotice('success', `Connected to AnkiConnect v${version}!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      setAnkiStatusState('error');
       setAnkiStatus(`Failed: ${msg}. Make sure Anki is open with AnkiConnect (code 2055492159) installed.`);
       onNotice('error', `AnkiConnect error: ${msg}`);
     }
   };
 
   const handleModelChange = async (modelName: string) => {
+    const fieldSeq = ++modelFieldReqSeqRef.current;
     setDraft((s) => ({ ...s, anki: { ...s.anki, modelName } }));
     try {
       const fields = await getAnkiModelFields(modelName, draft.anki.url);
-      setAnkiFields(fields);
+      if (fieldSeq === modelFieldReqSeqRef.current) {
+        setAnkiFields(fields);
+      }
     } catch {
       // Ignore if Anki isn't currently connected
     }
@@ -208,6 +276,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           translation: 'I will definitely keep that promise, so please believe me.',
           notes: '～てみせる = show that one will do something',
           sourceTitle: 'Amazon Prime Video — Episode 4',
+          screenshotDataUrl: draft.anki.includeScreenshot ? SAMPLE_PREVIEW_SHOT : undefined,
           audioBase64: draft.anki.includeAudio ? 'demo' : undefined,
         },
         draft.anki
@@ -215,11 +284,36 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     [draft.anki]
   );
 
+  const scrollToSection = (id: string) => {
+    const behavior: ScrollBehavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 'auto'
+      : 'smooth';
+    document.getElementById(id)?.scrollIntoView({ behavior, block: 'start' });
+  };
+
   return (
     <form onSubmit={handleSave}>
-      {/* 1. OpenRouter STT */}
-      <div className="panel">
-        <h2>1. OpenRouter Speech-to-Text (AI Japanese Subtitles)</h2>
+      <nav className="settings-jump-nav" aria-label="Settings sections">
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-apis')}>
+          APIs &amp; Speech-to-Text
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-overlay')}>
+          Subtitle Overlay
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-creator')}>
+          Card Creator &amp; Translation
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-anki')}>
+          AnkiConnect &amp; Field Mapping
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-shortcuts')}>
+          Keyboard Shortcuts
+        </button>
+      </nav>
+
+      {/* OpenRouter STT & API Keys */}
+      <div className="panel" id="ks-sec-apis">
+        <h2>OpenRouter Speech-to-Text &amp; API Keys</h2>
         <p className="panel-desc">
           Transcribes streaming audio into Japanese subtitles via OpenRouter.
           Whisper Large v3 Turbo is routed to Groq for ~250ms latency; MAI-Transcribe 2 &amp; Scribe v2 add native 2-speaker diarization.
@@ -228,26 +322,48 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="grid-2">
           <div className="field">
             <label htmlFor="ks-set-openrouter-key">OpenRouter API Key</label>
-            <input
-              id="ks-set-openrouter-key"
-              type="password"
-              placeholder="sk-or-v1-..."
-              value={draft.stt.apiKey}
-              onChange={(e) => setDraft((s) => ({ ...s, stt: { ...s.stt, apiKey: e.target.value } }))}
-            />
+            <div className="input-with-toggle">
+              <input
+                id="ks-set-openrouter-key"
+                type={showOpenRouterKey ? 'text' : 'password'}
+                placeholder="sk-or-v1-..."
+                value={draft.stt.apiKey}
+                onChange={(e) => setDraft((s) => ({ ...s, stt: { ...s.stt, apiKey: e.target.value } }))}
+              />
+              <button
+                type="button"
+                className="input-toggle-btn"
+                onClick={() => setShowOpenRouterKey((v) => !v)}
+                aria-label={showOpenRouterKey ? 'Hide OpenRouter API key' : 'Show OpenRouter API key'}
+                aria-pressed={showOpenRouterKey}
+              >
+                {showOpenRouterKey ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
+              </button>
+            </div>
           </div>
 
           <div className="field">
             <label htmlFor="ks-set-jimaku-key">Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
-            <input
-              id="ks-set-jimaku-key"
-              type="password"
-              placeholder="Free key from jimaku.cc/account"
-              value={draft.subtitles.jimakuApiKey}
-              onChange={(e) =>
-                setDraft((s) => ({ ...s, subtitles: { ...s.subtitles, jimakuApiKey: e.target.value } }))
-              }
-            />
+            <div className="input-with-toggle">
+              <input
+                id="ks-set-jimaku-key"
+                type={showJimakuKey ? 'text' : 'password'}
+                placeholder="Free key from jimaku.cc/account"
+                value={draft.subtitles.jimakuApiKey}
+                onChange={(e) =>
+                  setDraft((s) => ({ ...s, subtitles: { ...s.subtitles, jimakuApiKey: e.target.value } }))
+                }
+              />
+              <button
+                type="button"
+                className="input-toggle-btn"
+                onClick={() => setShowJimakuKey((v) => !v)}
+                aria-label={showJimakuKey ? 'Hide Jimaku API key' : 'Show Jimaku API key'}
+                aria-pressed={showJimakuKey}
+              >
+                {showJimakuKey ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
+              </button>
+            </div>
           </div>
 
           <div className="field field-span-2">
@@ -263,6 +379,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <button
                   key={preset.id}
                   type="button"
+                  aria-pressed={draft.stt.model === preset.id}
                   className={`btn btn-sm ${draft.stt.model === preset.id ? 'btn-primary' : ''}`}
                   onClick={() => setDraft((s) => ({ ...s, stt: { ...s.stt, model: preset.id } }))}
                 >
@@ -287,10 +404,49 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       </div>
 
-      {/* 2. Overlay Preferences */}
-      <div className="panel">
-        <h2>2. Subtitle Overlay &amp; Reading Preferences</h2>
+      {/* Overlay Preferences */}
+      <div className="panel" id="ks-sec-overlay">
+        <h2>Subtitle Overlay &amp; Reading Preferences</h2>
         <p className="panel-desc">Customize how interactive Japanese subtitles look and behave on video players.</p>
+
+        <div className="settings-sub-preview" role="region" aria-label="Live subtitle style preview">
+          <div className="settings-sub-preview-label">
+            <span>Live Overlay Preview</span>
+            <span>{draft.overlay.fontSizePx}px · {Math.round(draft.overlay.backgroundOpacity * 100)}% backdrop · {draft.overlay.bottomOffsetPx}px offset</span>
+          </div>
+          <div
+            className={`settings-sub-preview-box ${draft.overlay.backgroundOpacity <= 0.02 ? 'ks-transparent-bg' : ''}`}
+            style={{
+              fontSize: `${Math.min(52, Math.max(16, draft.overlay.fontSizePx))}px`,
+              background: `rgba(7, 9, 14, ${draft.overlay.backgroundOpacity})`,
+            }}
+          >
+            {PREVIEW_TOKENS.map((tok, i) => {
+              const showFuri =
+                tok.isKanji &&
+                (draft.overlay.furiganaMode === 'all' ||
+                  (draft.overlay.furiganaMode === 'unknown_and_learning' && tok.status !== 'known'));
+              const underlineClass =
+                tok.status === 'unknown' && draft.overlay.highlightUnknown
+                  ? 'status-unknown'
+                  : tok.status === 'learning' && draft.overlay.highlightLearning
+                    ? 'status-learning'
+                    : 'status-known';
+              return (
+                <span key={i} className={`pg-token ${underlineClass}`}>
+                  {showFuri ? (
+                    <ruby>
+                      {tok.surface}
+                      <rt>{tok.reading}</rt>
+                    </ruby>
+                  ) : (
+                    tok.surface
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </div>
 
         <div className="grid-2">
           <div className="field">
@@ -328,6 +484,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 max={52}
                 step={1}
                 value={draft.overlay.fontSizePx}
+                aria-valuetext={`${draft.overlay.fontSizePx} pixels`}
                 onChange={(e) =>
                   setDraft((s) => ({
                     ...s,
@@ -352,6 +509,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 max={240}
                 step={2}
                 value={draft.overlay.bottomOffsetPx}
+                aria-valuetext={`${draft.overlay.bottomOffsetPx} pixels`}
                 onChange={(e) =>
                   setDraft((s) => ({
                     ...s,
@@ -376,6 +534,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 max={1}
                 step={0.02}
                 value={draft.overlay.backgroundOpacity}
+                aria-valuetext={`${Math.round(draft.overlay.backgroundOpacity * 100)}%`}
                 onChange={(e) =>
                   setDraft((s) => ({
                     ...s,
@@ -387,14 +546,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
         </div>
 
-        <div className="row spaced">
+        <div className="checkbox-grid">
           <label className="checkbox-row">
             <input
               type="checkbox"
               checked={draft.enabled}
               onChange={(e) => setDraft((s) => ({ ...s, enabled: e.target.checked }))}
             />
-            <strong>Extension enabled</strong> (show overlay on video pages)
+            <span><strong>Extension enabled</strong> (show overlay on video pages)</span>
           </label>
 
           <label className="checkbox-row">
@@ -408,12 +567,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Auto-pause video when hovering a word
+            <span>Auto-pause video when hovering a word</span>
           </label>
 
-          <label className="checkbox-row">
+          <label className={`checkbox-row ${!draft.overlay.autoPauseOnHover ? 'disabled' : ''}`}>
             <input
               type="checkbox"
+              disabled={!draft.overlay.autoPauseOnHover}
               checked={draft.overlay.autoResumeOnLeave}
               onChange={(e) =>
                 setDraft((s) => ({
@@ -422,7 +582,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Auto-resume when leaving popover
+            <span>Auto-resume when leaving popover</span>
           </label>
 
           <label className="checkbox-row">
@@ -436,7 +596,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Underline unknown words
+            <span>Underline unknown words (solid coral)</span>
           </label>
 
           <label className="checkbox-row">
@@ -450,14 +610,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Underline learning words
+            <span>Underline learning words (dashed amber)</span>
           </label>
         </div>
       </div>
 
-      {/* 3. Card Creator, Screenshots & Translation */}
-      <div className="panel">
-        <h2>3. Migaku-Style Card Creator, Screenshots &amp; Translation</h2>
+      {/* Card Creator, Screenshots & Translation */}
+      <div className="panel" id="ks-sec-creator">
+        <h2>Migaku-Style Card Creator, Screenshots &amp; Translation</h2>
         <p className="panel-desc">
           Configure how cards are built, translated, and screenshotted (clean video-only crop, WebP/JPEG) when you mine a sentence.
         </p>
@@ -496,10 +656,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </select>
           </div>
 
-          <div className="field">
-            <label htmlFor="ks-set-trans-provider">Sentence Translation Engine</label>
+          <div className={`field ${!draft.anki.autoTranslate ? 'field-dim' : ''}`}>
+            <label htmlFor="ks-set-trans-provider">
+              <span>Sentence Translation Engine</span>
+              {!draft.anki.autoTranslate && <span className="field-hint">Auto-translate is off</span>}
+            </label>
             <select
               id="ks-set-trans-provider"
+              disabled={!draft.anki.autoTranslate}
               value={draft.anki.translationProvider}
               onChange={(e) =>
                 setDraft((s) => ({
@@ -515,10 +679,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           {draft.anki.translationProvider === 'openrouter' && (
-            <div className="field">
+            <div className={`field ${!draft.anki.autoTranslate ? 'field-dim' : ''}`}>
               <label htmlFor="ks-set-trans-model">OpenRouter Translation Model</label>
               <select
                 id="ks-set-trans-model"
+                disabled={!draft.anki.autoTranslate}
                 value={
                   !customTranslationModel && TRANSLATION_MODEL_PRESETS.includes(draft.anki.translationModel)
                     ? draft.anki.translationModel
@@ -549,6 +714,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <input
                   ref={customModelInputRef}
                   type="text"
+                  disabled={!draft.anki.autoTranslate}
                   aria-label="Custom OpenRouter Translation Model ID"
                   className="mt-sm"
                   value={draft.anki.translationModel}
@@ -567,7 +733,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         </div>
 
-        <div className="row spaced">
+        <div className="checkbox-grid">
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -579,7 +745,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Open Card Creator preview before saving (recommended)
+            <span>Open Card Creator preview before saving (recommended)</span>
           </label>
 
           <label className="checkbox-row">
@@ -590,7 +756,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 setDraft((s) => ({ ...s, anki: { ...s.anki, autoTranslate: e.target.checked } }))
               }
             />
-            Auto-translate mined sentences
+            <span>Auto-translate mined sentences</span>
           </label>
 
           <label className="checkbox-row">
@@ -604,7 +770,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Bold/highlight target word in sentence
+            <span>Bold/highlight target word in sentence</span>
           </label>
 
           <label className="checkbox-row">
@@ -618,7 +784,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }))
               }
             />
-            Capture clean video screenshot
+            <span>Capture clean video screenshot</span>
           </label>
 
           <label className="checkbox-row">
@@ -629,7 +795,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 setDraft((s) => ({ ...s, anki: { ...s.anki, includeAudio: e.target.checked } }))
               }
             />
-            Capture sentence audio clip (48 kHz stereo WAV)
+            <span>Capture sentence audio clip (48 kHz stereo WAV)</span>
           </label>
         </div>
 
@@ -640,11 +806,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </summary>
           <div className="advanced-body">
             <div className="grid-2">
-              <div className="field">
-                <label htmlFor="ks-set-trans-lang">Translation Target Language</label>
+              <div className={`field ${!draft.anki.autoTranslate ? 'field-dim' : ''}`}>
+                <label htmlFor="ks-set-trans-lang">
+                  <span>Translation Target Language</span>
+                  {!draft.anki.autoTranslate && <span className="field-hint">Auto-translate is off</span>}
+                </label>
                 <input
                   id="ks-set-trans-lang"
                   type="text"
+                  disabled={!draft.anki.autoTranslate}
                   value={draft.anki.translationTargetLang}
                   placeholder="en"
                   onChange={(e) =>
@@ -656,10 +826,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 />
               </div>
 
-              <div className="field">
-                <label htmlFor="ks-set-shot-format">Screenshot Format (Migaku-style clean video crop)</label>
+              <div className={`field ${!draft.anki.includeScreenshot ? 'field-dim' : ''}`}>
+                <label htmlFor="ks-set-shot-format">
+                  <span>Screenshot Format (Migaku-style clean video crop)</span>
+                  {!draft.anki.includeScreenshot && <span className="field-hint">Screenshots off</span>}
+                </label>
                 <select
                   id="ks-set-shot-format"
+                  disabled={!draft.anki.includeScreenshot}
                   value={draft.anki.screenshotFormat}
                   onChange={(e) =>
                     setDraft((s) => ({
@@ -674,10 +848,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </select>
               </div>
 
-              <div className="field">
+              <div className={`field ${!draft.anki.includeScreenshot ? 'field-dim' : ''}`}>
                 <label htmlFor="ks-set-shot-height">Screenshot Max Height (px)</label>
                 <select
                   id="ks-set-shot-height"
+                  disabled={!draft.anki.includeScreenshot}
                   value={draft.anki.screenshotMaxHeight}
                   onChange={(e) =>
                     setDraft((s) => ({
@@ -693,7 +868,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </select>
               </div>
 
-              <div className="field">
+              <div className={`field ${!draft.anki.includeScreenshot ? 'field-dim' : ''}`}>
                 <label htmlFor="ks-set-shot-quality">
                   <span>Screenshot Quality</span>
                   <span className="range-val">{Math.round(draft.anki.screenshotQuality * 100)}%</span>
@@ -703,10 +878,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     id="ks-set-shot-quality"
                     type="range"
                     className="range-slider"
+                    disabled={!draft.anki.includeScreenshot}
                     min={0.3}
                     max={1}
                     step={0.02}
                     value={draft.anki.screenshotQuality}
+                    aria-valuetext={`${Math.round(draft.anki.screenshotQuality * 100)}%`}
                     onChange={(e) =>
                       setDraft((s) => ({
                         ...s,
@@ -758,11 +935,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </details>
       </div>
 
-      {/* 4. AnkiConnect & Field Mapping */}
-      <div className="panel">
+      {/* AnkiConnect & Field Mapping */}
+      <div className="panel" id="ks-sec-anki">
         <div className="row between mb-sm">
           <div>
-            <h2>4. AnkiConnect &amp; Migaku Field Mapping</h2>
+            <h2>AnkiConnect &amp; Migaku Field Mapping</h2>
             <p className="panel-desc no-margin">
               Map KotoStream fields to your Anki Note Type (supports Migaku Japanese, Lapis, Kaishi, or Basic).
             </p>
@@ -789,11 +966,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             Auto-send mined cards to AnkiConnect
           </label>
 
-          <button type="button" className="btn btn-sm" onClick={() => void handleTestAnki()}>
-            Test Connection &amp; Load Decks
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={ankiStatusState === 'loading'}
+            onClick={() => void handleTestAnki()}
+          >
+            {ankiStatusState === 'loading' ? 'Connecting…' : 'Test Connection & Load Decks'}
           </button>
-          {ankiStatus && <span className="status-note">{ankiStatus}</span>}
+          {ankiStatus && (
+            <span
+              className={`status-note ${ankiStatusState}`}
+              role={ankiStatusState === 'error' ? 'alert' : 'status'}
+            >
+              {ankiStatus}
+            </span>
+          )}
         </div>
+
+        {draft.anki.enabled && (!draft.anki.deckName.trim() || !draft.anki.modelName.trim()) && (
+          <div className="inline-notice error mb-md" role="alert">
+            Target Deck and Note Type are required when auto-sending cards to AnkiConnect.
+          </div>
+        )}
 
         <div className="grid-3">
           <div className="field">
@@ -816,6 +1011,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   setDraft((s) => ({ ...s, anki: { ...s.anki, deckName: e.target.value } }))
                 }
               >
+                {!draft.anki.deckName && <option value="">Select a deck…</option>}
+                {draft.anki.deckName && !ankiDecks.includes(draft.anki.deckName) && (
+                  <option value={draft.anki.deckName}>{draft.anki.deckName} (not found in Anki)</option>
+                )}
                 {ankiDecks.map((d) => (
                   <option key={d} value={d}>{d}</option>
                 ))}
@@ -840,6 +1039,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 value={draft.anki.modelName}
                 onChange={(e) => void handleModelChange(e.target.value)}
               >
+                {!draft.anki.modelName && <option value="">Select a note type…</option>}
+                {draft.anki.modelName && !ankiModels.includes(draft.anki.modelName) && (
+                  <option value={draft.anki.modelName}>{draft.anki.modelName} (not found in Anki)</option>
+                )}
                 {ankiModels.map((m) => (
                   <option key={m} value={m}>{m}</option>
                 ))}
@@ -862,13 +1065,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="grid-3">
           {MIGAKU_FIELD_LABELS.map(({ key, label, placeholder }) => {
             const fieldId = `ks-set-anki-field-${key}`;
+            const curVal = draft.anki.fieldMapping[key];
             return (
               <div className="field" key={key}>
                 <label htmlFor={fieldId}>{label}</label>
                 {ankiFields.length > 0 ? (
                   <select
                     id={fieldId}
-                    value={draft.anki.fieldMapping[key]}
+                    value={curVal}
                     onChange={(e) =>
                       setDraft((s) => ({
                         ...s,
@@ -880,6 +1084,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     }
                   >
                     <option value="">(Skip)</option>
+                    {curVal && !ankiFields.includes(curVal) && (
+                      <option value={curVal}>{curVal} (not in Note Type)</option>
+                    )}
                     {ankiFields.map((f) => (
                       <option key={f} value={f}>{f}</option>
                     ))}
@@ -889,7 +1096,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     id={fieldId}
                     type="text"
                     placeholder={placeholder}
-                    value={draft.anki.fieldMapping[key]}
+                    value={curVal}
                     onChange={(e) =>
                       setDraft((s) => ({
                         ...s,
@@ -908,13 +1115,64 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="mt-lg">
           <div className="preview-heading">Live Field Mapping Preview (Sample Card)</div>
-          <div className="grid-2">
-            {settingsPreviewFields.map((f) => (
-              <div key={f.fieldName} className="preview-card">
-                <div className="preview-field-label">{f.fieldName}</div>
-                <div className="preview-field-val" dangerouslySetInnerHTML={{ __html: f.html }} />
-              </div>
-            ))}
+          {settingsPreviewFields.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-state-title">No Anki fields mapped</div>
+              <p className="panel-desc no-margin">
+                Map at least one field above or apply the Migaku / Basic preset to preview how your cards will export.
+              </p>
+            </div>
+          ) : (
+            <div className="grid-2">
+              {settingsPreviewFields.map((f) => (
+                <div key={f.fieldName} className="preview-card">
+                  <div className="preview-field-label">{f.fieldName}</div>
+                  <div className="preview-field-val" dangerouslySetInnerHTML={{ __html: f.html }} />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Keyboard Shortcuts Reference */}
+      <div className="panel" id="ks-sec-shortcuts">
+        <h2>Video Overlay Keyboard Shortcuts</h2>
+        <p className="panel-desc">
+          Available on any supported video tab while KotoStream is enabled.
+        </p>
+        <div className="shortcut-grid">
+          <div className="shortcut-row">
+            <span>Cycle Furigana mode (Smart → All → Off)</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>F</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Toggle Subtitle Browser sidebar</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>S</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Collapse or expand floating toolbar</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>H</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Replay current subtitle line</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>R</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Jump to previous or next subtitle cue</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>[</kbd> / <kbd>]</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Save &amp; export inside Card Creator modal</span>
+            <span className="shortcut-keys"><kbd>Ctrl/⌘</kbd> + <kbd>Enter</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Open focused word in dictionary popup</span>
+            <span className="shortcut-keys"><kbd>Enter</kbd> / <kbd>Space</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Close dictionary popup, sidebar, or Card Creator</span>
+            <span className="shortcut-keys"><kbd>Esc</kbd></span>
           </div>
         </div>
       </div>
@@ -922,7 +1180,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       {/* Save Bar — floats only when there are unsaved changes */}
       <div className={isDirty ? 'sticky-save-bar' : 'settings-footer-bar'}>
         {isDirty ? (
-          <span className="dirty-pill">● You have unsaved changes</span>
+          <span className="dirty-pill"><span className="dirty-dot" aria-hidden="true" />You have unsaved changes</span>
         ) : (
           <span className="saved-pill">All settings saved</span>
         )}
@@ -931,6 +1189,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <button
               type="button"
               className="btn btn-sm"
+              disabled={saving}
               onClick={() => {
                 setDraft(savedSettings);
                 setTagsInput(savedSettings.anki.tags.join(', '));
@@ -942,8 +1201,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               Discard Changes
             </button>
           )}
-          <button type="submit" className={`btn ${isDirty ? 'btn-primary' : 'btn-sm'}`}>
-            Save All Settings
+          <button type="submit" className={`btn ${isDirty ? 'btn-primary' : ''}`} disabled={saving}>
+            {saving ? 'Saving…' : 'Save All Settings'}
           </button>
         </div>
       </div>

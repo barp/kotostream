@@ -10,7 +10,7 @@ import {
   markCardSentToAnki,
   setWordStatus,
 } from '../../core/storage';
-import { exportCardsToTsv, exportCardToAnki } from '../../core/anki';
+import { exportCardsToTsv, exportCardToAnki, testAnkiConnection } from '../../core/anki';
 import {
   type ImportableStatus,
   type MigakuImportEntry,
@@ -18,11 +18,19 @@ import {
   parseMigakuExport,
   parseMigakuFile,
 } from '../../core/migaku-import';
-import { CheckIcon, DownloadIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
+import { CheckIcon, CopyIcon, DownloadIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
 
 const CARDS_PER_PAGE = 25;
 const VOCAB_PER_PAGE = 50;
 const ALL_STATUSES: WordStatus[] = ['unknown', 'learning', 'known', 'ignored'];
+
+function formatShortDate(ts: number): string {
+  try {
+    return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  } catch {
+    return '';
+  }
+}
 
 interface VocabTabProps {
   settings: AppSettings;
@@ -41,13 +49,18 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 }) => {
   // Mined cards filter & pagination
   const [cardSearch, setCardSearch] = useState('');
+  const [showUnsentOnly, setShowUnsentOnly] = useState(false);
   const [cardPage, setCardPage] = useState(1);
   const [syncingCardId, setSyncingCardId] = useState<string | null>(null);
+  const [batchSendingAnki, setBatchSendingAnki] = useState<{ done: number; total: number } | null>(null);
   const [playingCardId, setPlayingCardId] = useState<string | null>(null);
+  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
   const [confirmMarkAllSent, setConfirmMarkAllSent] = useState(false);
   const [cardThumbs, setCardThumbs] = useState<Record<string, string>>({});
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playSeqRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
 
   // Tracked vocab filter & pagination
   const [vocabSearch, setVocabSearch] = useState('');
@@ -58,6 +71,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   const [migakuPaste, setMigakuPaste] = useState('');
   const [migakuFallback, setMigakuFallback] = useState<ImportableStatus>('known');
   const [migakuDragOver, setMigakuDragOver] = useState(false);
+  const [importingMigaku, setImportingMigaku] = useState(false);
   const [migakuPending, setMigakuPending] = useState<{
     entries: MigakuImportEntry[];
     skipped: number;
@@ -72,28 +86,37 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         audioRef.current.pause();
         audioRef.current = null;
       }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
     };
   }, []);
 
   const setMigakuFeedback = (type: 'success' | 'error', text: string) => {
     setMigakuNotice({ type, text });
     window.setTimeout(() => {
-      migakuNoticeRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      const behavior: ScrollBehavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth';
+      migakuNoticeRef.current?.scrollIntoView({ block: 'nearest', behavior });
     }, 60);
   };
 
   const filteredCards = useMemo(() => {
     const q = cardSearch.trim().toLowerCase();
-    if (!q) return cards;
-    return cards.filter(
-      (c) =>
+    return cards.filter((c) => {
+      if (showUnsentOnly && (c.ankiNoteId || c.ankiSentAt)) return false;
+      if (!q) return true;
+      return (
         c.word.toLowerCase().includes(q) ||
         c.reading.toLowerCase().includes(q) ||
         c.sentence.toLowerCase().includes(q) ||
         c.meaning.toLowerCase().includes(q) ||
         (c.translation ?? '').toLowerCase().includes(q)
-    );
-  }, [cards, cardSearch]);
+      );
+    });
+  }, [cards, cardSearch, showUnsentOnly]);
 
   const totalCardPages = Math.max(1, Math.ceil(filteredCards.length / CARDS_PER_PAGE));
   const safeCardPage = Math.min(cardPage, totalCardPages);
@@ -110,21 +133,25 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   useEffect(() => {
     let cancelled = false;
     const missing = pagedCards.filter(
-      (c) => (c.hasScreenshot || c.screenshotDataUrl) && !cardThumbs[c.id]
+      (c) => (c.hasScreenshot || c.screenshotDataUrl) && cardThumbs[c.id] === undefined
     );
     if (missing.length === 0) return;
 
     void Promise.all(
       missing.map(async (c) => {
         if (c.screenshotDataUrl) return [c.id, c.screenshotDataUrl] as const;
-        const media = await getCardMedia(c.id);
-        return media.screenshotDataUrl ? ([c.id, media.screenshotDataUrl] as const) : null;
+        try {
+          const media = await getCardMedia(c.id);
+          return [c.id, media.screenshotDataUrl ?? ''] as const;
+        } catch {
+          return [c.id, ''] as const;
+        }
       })
     ).then((results) => {
       if (cancelled) return;
       const updates: Record<string, string> = {};
-      for (const pair of results) {
-        if (pair) updates[pair[0]] = pair[1];
+      for (const [id, url] of results) {
+        updates[id] = url;
       }
       if (Object.keys(updates).length > 0) {
         setCardThumbs((prev) => ({ ...prev, ...updates }));
@@ -168,19 +195,74 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     safeVocabPage * VOCAB_PER_PAGE
   );
 
-  const unsentCardsCount = useMemo(
-    () => cards.filter((c) => !c.ankiNoteId && !c.ankiSentAt).length,
+  const unsentCards = useMemo(
+    () => cards.filter((c) => !c.ankiNoteId && !c.ankiSentAt),
     [cards]
   );
+  const unsentCardsCount = unsentCards.length;
+
+  const handleSendAllUnsentToAnki = async () => {
+    if (unsentCards.length === 0 || batchSendingAnki) return;
+    setBatchSendingAnki({ done: 0, total: unsentCards.length });
+    let sent = 0;
+    let failed = 0;
+    let lastError = '';
+    try {
+      try {
+        await testAnkiConnection(settings.anki.url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'AnkiConnect unavailable';
+        onNotice('error', `Cannot connect to Anki (${msg}). Open Anki Desktop with AnkiConnect and try again.`);
+        return;
+      }
+
+      for (let i = 0; i < unsentCards.length; i++) {
+        const card = unsentCards[i];
+        try {
+          const hydrated = await hydrateMinedCard(card);
+          const noteId = await exportCardToAnki(hydrated, settings.anki);
+          await markCardSentToAnki(card.id, noteId);
+          sent++;
+        } catch (err) {
+          failed++;
+          lastError = err instanceof Error ? err.message : 'AnkiConnect error';
+          if (/failed to fetch|networkerror|econnrefused/i.test(lastError)) {
+            onNotice(
+              'error',
+              `Lost connection to Anki after exporting ${sent}/${unsentCards.length} cards (${lastError}).`
+            );
+            await onReload();
+            return;
+          }
+        }
+        setBatchSendingAnki({ done: i + 1, total: unsentCards.length });
+      }
+      await onReload();
+      if (failed === 0) {
+        onNotice('success', `Exported all ${sent} unsent card${sent === 1 ? '' : 's'} to Anki!`);
+      } else {
+        onNotice(
+          'error',
+          `Exported ${sent}/${unsentCards.length} cards (${failed} failed: ${lastError})`
+        );
+      }
+    } finally {
+      setBatchSendingAnki(null);
+    }
+  };
 
   const handleMarkAllSentToAnki = async () => {
     setConfirmMarkAllSent(false);
-    const updatedCount = await markAllCardsSentToAnki();
-    await onReload();
-    onNotice(
-      'success',
-      `Marked ${updatedCount} card${updatedCount === 1 ? '' : 's'} as Sent to Anki.`
-    );
+    try {
+      const updatedCount = await markAllCardsSentToAnki();
+      await onReload();
+      onNotice(
+        'success',
+        `Marked ${updatedCount} card${updatedCount === 1 ? '' : 's'} as Sent to Anki.`
+      );
+    } catch {
+      onNotice('error', 'Failed to mark cards as sent.');
+    }
   };
 
   const handleSyncCardToAnki = async (card: MinedCard) => {
@@ -200,6 +282,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   };
 
   const handlePlayCardAudio = async (card: MinedCard) => {
+    const seq = ++playSeqRef.current;
     const wasPlayingThis = playingCardId === card.id;
     if (audioRef.current) {
       audioRef.current.pause();
@@ -210,6 +293,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
       return;
     }
     const hydrated = await hydrateMinedCard(card);
+    if (seq !== playSeqRef.current) return;
     if (!hydrated.audioBase64) {
       onNotice('error', 'No audio clip saved for this card.');
       return;
@@ -225,23 +309,56 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     audio.onerror = () => {
       if (audioRef.current === audio) audioRef.current = null;
       setPlayingCardId((id) => (id === card.id ? null : id));
+      if (seq === playSeqRef.current) {
+        onNotice('error', 'Could not play sentence audio for this card.');
+      }
     };
     try {
       await audio.play();
     } catch {
-      setPlayingCardId(null);
+      if (audioRef.current === audio) audioRef.current = null;
+      if (seq === playSeqRef.current) {
+        setPlayingCardId(null);
+        onNotice('error', 'Could not play sentence audio for this card.');
+      }
     }
   };
 
   const handleDeleteCard = async (card: MinedCard) => {
     setConfirmDeleteCardId(null);
-    await deleteMinedCard(card.id);
-    await onReload();
-    onNotice('success', `Deleted mined card “${card.word}”.`);
+    if (playingCardId === card.id && audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+      setPlayingCardId(null);
+    }
+    try {
+      await deleteMinedCard(card.id);
+      await onReload();
+      onNotice('success', `Deleted mined card “${card.word}”.`);
+    } catch {
+      onNotice('error', `Failed to delete card “${card.word}”.`);
+    }
+  };
+
+  const handleCopySentence = async (card: MinedCard) => {
+    try {
+      await navigator.clipboard.writeText(card.sentence || card.word);
+      setCopiedCardId(card.id);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedCardId((id) => (id === card.id ? null : id));
+      }, 1500);
+    } catch {
+      onNotice('error', 'Could not copy sentence to clipboard.');
+    }
   };
 
   const handleDownloadTsv = () => {
-    const tsv = exportCardsToTsv(cards);
+    const target = filteredCards.length !== cards.length ? filteredCards : cards;
+    const tsv = exportCardsToTsv(target);
     const blob = new Blob([tsv], { type: 'text/tab-separated-values;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -252,8 +369,13 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   };
 
   const handleVocabStatusChange = async (word: string, status: WordStatus) => {
-    await setWordStatus(word, status);
-    await onReload();
+    if (vocabMap[word]?.status === status) return;
+    try {
+      await setWordStatus(word, status);
+      await onReload();
+    } catch {
+      onNotice('error', `Failed to update status for “${word}”.`);
+    }
   };
 
   const handleMigakuFileList = async (files: File[]) => {
@@ -307,6 +429,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   };
 
   const handleMigakuImport = async () => {
+    if (importingMigaku) return;
     let pending = migakuPending;
     if (!pending && migakuPaste.trim()) {
       const res = parseMigakuExport(migakuPaste, { fallbackStatus: migakuFallback });
@@ -320,30 +443,35 @@ export const VocabTab: React.FC<VocabTabProps> = ({
       setMigakuFeedback('error', 'Pick a Migaku export file (or paste one) first.');
       return;
     }
-    const res = await bulkImportVocabEntries(pending.entries);
-    if (!res.persisted) {
-      setMigakuFeedback('error', `Could not save the import: ${res.error ?? 'storage write failed.'}`);
-      return;
+    setImportingMigaku(true);
+    try {
+      const res = await bulkImportVocabEntries(pending.entries);
+      if (!res.persisted) {
+        setMigakuFeedback('error', `Could not save the import: ${res.error ?? 'storage write failed.'}`);
+        return;
+      }
+      const { added, updated } = res;
+      setMigakuPending(null);
+      setMigakuPaste('');
+      await onReload();
+      const b = { known: 0, learning: 0, ignored: 0 };
+      for (const entry of pending.entries) b[entry.status]++;
+      const parts = [
+        b.known ? `${b.known} known` : '',
+        b.learning ? `${b.learning} learning` : '',
+        b.ignored ? `${b.ignored} ignored` : '',
+      ].filter(Boolean);
+      const finalMap = await getVocabMap();
+      const total = Object.keys(finalMap).length;
+      setMigakuFeedback(
+        'success',
+        `Imported ${added + updated} words (${added} new, ${updated} updated): ${parts.join(
+          ' · '
+        )}. Vocabulary now tracks ${total} words in total — subtitles update live.`
+      );
+    } finally {
+      setImportingMigaku(false);
     }
-    const { added, updated } = res;
-    setMigakuPending(null);
-    setMigakuPaste('');
-    await onReload();
-    const b = { known: 0, learning: 0, ignored: 0 };
-    for (const entry of pending.entries) b[entry.status]++;
-    const parts = [
-      b.known ? `${b.known} known` : '',
-      b.learning ? `${b.learning} learning` : '',
-      b.ignored ? `${b.ignored} ignored` : '',
-    ].filter(Boolean);
-    const finalMap = await getVocabMap();
-    const total = Object.keys(finalMap).length;
-    setMigakuFeedback(
-      'success',
-      `Imported ${added + updated} words (${added} new, ${updated} updated): ${parts.join(
-        ' · '
-      )}. Vocabulary now tracks ${total} words in total — subtitles update live.`
-    );
   };
 
   const cardStart = filteredCards.length === 0 ? 0 : (safeCardPage - 1) * CARDS_PER_PAGE + 1;
@@ -397,18 +525,33 @@ export const VocabTab: React.FC<VocabTabProps> = ({
       <div className="panel">
         <div className="row between mb-md">
           <div>
-            <h2>Mined Cards ({cards.length})</h2>
+            <h2>
+              Mined Cards ({cardSearch.trim() || showUnsentOnly ? `${filteredCards.length} / ${cards.length}` : cards.length})
+            </h2>
             <p className="panel-desc no-margin">
               Review your mined moments, replay 48 kHz sentence audio, sync to AnkiConnect, or export as TSV.
             </p>
           </div>
           <div className="row tight">
+            {unsentCardsCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={Boolean(batchSendingAnki) || Boolean(syncingCardId) || confirmMarkAllSent}
+                onClick={() => void handleSendAllUnsentToAnki()}
+                title="Export all unsent mined cards to Anki via AnkiConnect"
+              >
+                {batchSendingAnki
+                  ? `Sending ${batchSendingAnki.done}/${batchSendingAnki.total}…`
+                  : `Send All to Anki (${unsentCardsCount})`}
+              </button>
+            )}
             {unsentCardsCount > 0 &&
               (confirmMarkAllSent ? (
                 <>
                   <button
                     type="button"
-                    className="btn btn-sm btn-primary"
+                    className="btn btn-sm btn-danger"
                     onClick={() => void handleMarkAllSentToAnki()}
                   >
                     <CheckIcon size={12} /> Confirm ({unsentCardsCount})
@@ -425,6 +568,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={Boolean(batchSendingAnki)}
                   onClick={() => setConfirmMarkAllSent(true)}
                   title="Mark all currently unsent cards as already exported to Anki"
                 >
@@ -435,9 +579,17 @@ export const VocabTab: React.FC<VocabTabProps> = ({
               type="button"
               className="btn btn-sm"
               onClick={handleDownloadTsv}
-              disabled={cards.length === 0}
+              disabled={filteredCards.length === 0}
+              title={
+                filteredCards.length !== cards.length
+                  ? `Export ${filteredCards.length} filtered cards as TSV`
+                  : 'Export all mined cards as TSV'
+              }
             >
-              <DownloadIcon size={13} /> Export TSV
+              <DownloadIcon size={13} />{' '}
+              {filteredCards.length !== cards.length
+                ? `Export Filtered TSV (${filteredCards.length})`
+                : 'Export TSV'}
             </button>
           </div>
         </div>
@@ -455,6 +607,31 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 setCardPage(1);
               }}
             />
+            {cardSearch && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setCardSearch('');
+                  setCardPage(1);
+                }}
+              >
+                Clear
+              </button>
+            )}
+            {(unsentCardsCount > 0 || showUnsentOnly) && (
+              <button
+                type="button"
+                aria-pressed={showUnsentOnly}
+                className={`btn btn-sm ${showUnsentOnly ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  setShowUnsentOnly((v) => !v);
+                  setCardPage(1);
+                }}
+              >
+                Unsent only ({unsentCardsCount})
+              </button>
+            )}
           </div>
         )}
 
@@ -466,20 +643,40 @@ export const VocabTab: React.FC<VocabTabProps> = ({
             </p>
           </div>
         ) : filteredCards.length === 0 ? (
-          <p className="panel-desc no-margin">No mined cards match “{cardSearch}”.</p>
+          <div className="empty-state">
+            <div className="empty-state-title">No mined cards match your filter</div>
+            <p className="panel-desc no-margin">
+              {cardSearch.trim() ? `No mined cards matched “${cardSearch}”.` : 'All mined cards have already been sent to Anki.'}
+            </p>
+            <div className="mt-md">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setCardSearch('');
+                  setShowUnsentOnly(false);
+                  setCardPage(1);
+                }}
+              >
+                Clear filters
+              </button>
+            </div>
+          </div>
         ) : (
           <>
             <div className="mined-grid">
               {pagedCards.map((c) => {
-                const thumb = c.screenshotDataUrl || cardThumbs[c.id];
+                const thumb = c.screenshotDataUrl || cardThumbs[c.id] || '';
+                const isThumbLoading = Boolean(c.hasScreenshot && !c.screenshotDataUrl && cardThumbs[c.id] === undefined);
+                const hasMediaSlot = Boolean(thumb || isThumbLoading);
                 const hasAudio = Boolean(c.hasAudio || c.audioBase64);
                 const isPlaying = playingCardId === c.id;
                 const isSentToAnki = Boolean(c.ankiNoteId || c.ankiSentAt);
                 return (
                   <article className="mined-card" key={c.id}>
-                    {thumb && (
-                      <div className="mined-card-media">
-                        <img src={thumb} alt={c.word} loading="lazy" />
+                    {hasMediaSlot && (
+                      <div className={`mined-card-media ${!thumb ? 'loading' : ''}`}>
+                        {thumb && <img src={thumb} alt={`Video frame for ${c.word}`} loading="lazy" />}
                         <div className="mined-card-media-scrim" />
                         {c.sourceTitle && (
                           <span className="mined-source-chip" title={c.sourceTitle}>
@@ -489,12 +686,14 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                         {hasAudio && (
                           <button
                             type="button"
+                            aria-pressed={isPlaying}
+                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
                             className={`media-audio-pill ${isPlaying ? 'playing' : ''}`}
                             onClick={() => void handlePlayCardAudio(c)}
                             title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
                           >
                             {isPlaying ? <StopIcon size={11} /> : <PlayIcon size={11} />}
-                            <span>{isPlaying ? 'Playing' : 'Audio'}</span>
+                            <span>{isPlaying ? 'Stop' : 'Audio'}</span>
                           </button>
                         )}
                       </div>
@@ -520,18 +719,29 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 
                       <div className="mined-sentence">{c.sentence}</div>
                       {c.translation && <div className="mined-translation">{c.translation}</div>}
-                      {c.meaning && <div className="mined-meaning">{c.meaning}</div>}
+                      {c.meaning && (
+                        <div className="mined-meaning" title={c.meaning}>
+                          {c.meaning}
+                        </div>
+                      )}
+                      {c.notes && (
+                        <div className="mined-notes" title={c.notes}>
+                          Note: {c.notes}
+                        </div>
+                      )}
 
-                      {!thumb && c.sourceTitle && (
+                      {!hasMediaSlot && c.sourceTitle && (
                         <div className="sub-meta mt-sm">{c.sourceTitle}</div>
                       )}
                     </div>
 
                     <div className="mined-card-footer">
                       <div className="row tight">
-                        {!thumb && hasAudio && (
+                        {!hasMediaSlot && hasAudio && (
                           <button
                             type="button"
+                            aria-pressed={isPlaying}
+                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
                             className="btn btn-sm"
                             onClick={() => void handlePlayCardAudio(c)}
                             title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
@@ -544,12 +754,28 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={syncingCardId === c.id}
+                            aria-label={syncingCardId === c.id ? `Sending ${c.word} to Anki` : `Send ${c.word} to Anki`}
+                            disabled={Boolean(syncingCardId) || Boolean(batchSendingAnki)}
                             onClick={() => void handleSyncCardToAnki(c)}
                             title="Export this card to Anki via AnkiConnect"
                           >
                             {syncingCardId === c.id ? 'Sending…' : 'Send to Anki'}
                           </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          aria-label={copiedCardId === c.id ? `Copied sentence for ${c.word}` : `Copy sentence for ${c.word}`}
+                          onClick={() => void handleCopySentence(c)}
+                          title="Copy Japanese sentence"
+                        >
+                          {copiedCardId === c.id ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                          {copiedCardId === c.id ? 'Copied' : 'Copy'}
+                        </button>
+                        {c.createdAt > 0 && (
+                          <span className="mined-card-date" title={new Date(c.createdAt).toLocaleString()}>
+                            {formatShortDate(c.createdAt)}
+                          </span>
                         )}
                       </div>
 
@@ -559,6 +785,8 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
+                              aria-label={`Confirm delete mined card ${c.word}`}
+                              disabled={Boolean(batchSendingAnki) || syncingCardId === c.id}
                               onClick={() => void handleDeleteCard(c)}
                             >
                               Confirm
@@ -566,6 +794,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             <button
                               type="button"
                               className="btn btn-sm"
+                              aria-label={`Cancel deleting mined card ${c.word}`}
                               onClick={() => setConfirmDeleteCardId(null)}
                             >
                               Cancel
@@ -575,6 +804,8 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost-danger"
+                            aria-label={`Delete mined card ${c.word}`}
+                            disabled={Boolean(batchSendingAnki) || syncingCardId === c.id}
                             onClick={() => setConfirmDeleteCardId(c.id)}
                           >
                             Delete
@@ -621,7 +852,9 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 
       {/* Tracked Vocabulary Panel */}
       <div className="panel">
-        <h2>Tracked Vocabulary ({filteredVocab.length})</h2>
+        <h2>
+          Tracked Vocabulary ({vocabSearch.trim() || vocabFilter !== 'all' ? `${filteredVocab.length} / ${vocabEntries.length}` : vocabEntries.length})
+        </h2>
         <p className="panel-desc">Words marked as Known or Ignored won&apos;t be underlined in subtitles.</p>
 
         <div className="row mb-md">
@@ -636,10 +869,23 @@ export const VocabTab: React.FC<VocabTabProps> = ({
               setVocabPage(1);
             }}
           />
+          {vocabSearch && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setVocabSearch('');
+                setVocabPage(1);
+              }}
+            >
+              Clear
+            </button>
+          )}
           {(['all', ...ALL_STATUSES] as const).map((f) => (
             <button
               key={f}
               type="button"
+              aria-pressed={vocabFilter === f}
               className={`btn btn-sm ${vocabFilter === f ? 'btn-primary' : ''}`}
               onClick={() => {
                 setVocabFilter(f);
@@ -652,7 +898,31 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         </div>
 
         {filteredVocab.length === 0 ? (
-          <p className="panel-desc no-margin">No tracked vocabulary entries match this filter.</p>
+          <div className="empty-state">
+            <div className="empty-state-title">
+              {vocabEntries.length === 0 ? 'No tracked vocabulary yet' : 'No tracked vocabulary entries match this filter'}
+            </div>
+            <p className="panel-desc no-margin">
+              {vocabEntries.length === 0
+                ? 'Hover words in subtitles or import a Migaku wordlist below to start tracking mastery.'
+                : 'Try adjusting your search query or switching back to All words.'}
+            </p>
+            {(vocabSearch.trim() || vocabFilter !== 'all') && (
+              <div className="mt-md">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setVocabSearch('');
+                    setVocabFilter('all');
+                    setVocabPage(1);
+                  }}
+                >
+                  Clear filters
+                </button>
+              </div>
+            )}
+          </div>
         ) : (
           <>
             <div className="table-wrap">
@@ -668,15 +938,16 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 <tbody>
                   {pagedVocab.map((v) => (
                     <tr key={v.word}>
-                      <td><strong>{v.word}</strong></td>
-                      <td>{v.reading}</td>
-                      <td>{v.meaning}</td>
-                      <td>
-                        <div className="status-btn-group">
+                      <td className="jp-cell"><strong>{v.word}</strong></td>
+                      <td className="jp-cell">{v.reading}</td>
+                      <td><span className="vocab-meaning-cell" title={v.meaning}>{v.meaning}</span></td>
+                      <td className="status-col">
+                        <div className="status-btn-group" role="group" aria-label={`Status for ${v.word}`}>
                           {ALL_STATUSES.map((st) => (
                             <button
                               key={st}
                               type="button"
+                              aria-pressed={v.status === st}
                               className={`status-choice ${v.status === st ? `active-${st}` : ''}`}
                               onClick={() => void handleVocabStatusChange(v.word, st)}
                             >
@@ -738,7 +1009,11 @@ export const VocabTab: React.FC<VocabTabProps> = ({
             e.preventDefault();
             setMigakuDragOver(true);
           }}
-          onDragLeave={() => setMigakuDragOver(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setMigakuDragOver(false);
+            }
+          }}
           onDrop={(e) => void handleMigakuDrop(e)}
         >
           <div className="dropzone-title">
@@ -746,11 +1021,12 @@ export const VocabTab: React.FC<VocabTabProps> = ({
               ? 'Drop the files to load them…'
               : 'Drag & drop your Migaku export here — multiple files OK, .zip / .gz included'}
           </div>
-          <label className="btn btn-primary file-btn">
+          <label className={`btn btn-primary file-btn ${importingMigaku ? 'disabled' : ''}`}>
             <UploadIcon size={14} /> Choose Migaku Export File(s)
             <input
               type="file"
               multiple
+              disabled={importingMigaku}
               onChange={(e) => void handleMigakuFiles(e)}
               className="sr-only"
             />
@@ -778,7 +1054,13 @@ export const VocabTab: React.FC<VocabTabProps> = ({
             rows={5}
             placeholder={'食べる,たべる,ja,KNOWN\n今日,きょう,ja,IGNORED\n\n…or one word per line (they get the status chosen above)'}
             value={migakuPaste}
-            onChange={(e) => setMigakuPaste(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setMigakuPaste(next);
+              if (next.trim() && migakuPending) {
+                setMigakuPending(null);
+              }
+            }}
           />
         </div>
         {migakuPending && (
@@ -793,12 +1075,25 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           </div>
         )}
         <div className="mt-md">
-          <button type="button" className="btn btn-primary" onClick={() => void handleMigakuImport()}>
-            {migakuPending ? `Import ${migakuPending.entries.length} words` : 'Import to Vocab'}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={importingMigaku || (!migakuPending && !migakuPaste.trim())}
+            onClick={() => void handleMigakuImport()}
+          >
+            {importingMigaku
+              ? 'Importing…'
+              : migakuPending
+                ? `Import ${migakuPending.entries.length} words`
+                : 'Import to Vocab'}
           </button>
         </div>
         {migakuNotice && (
-          <div ref={migakuNoticeRef} className={`inline-notice ${migakuNotice.type}`}>
+          <div
+            ref={migakuNoticeRef}
+            className={`inline-notice ${migakuNotice.type}`}
+            role={migakuNotice.type === 'error' ? 'alert' : 'status'}
+          >
             {migakuNotice.text}
           </div>
         )}
