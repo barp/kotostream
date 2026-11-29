@@ -28,10 +28,10 @@ body {
 }
 
 .popup {
-  padding: 15px;
+  padding: 13px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .header {
@@ -237,6 +237,18 @@ body {
 .btn-primary:hover:not(:disabled) {
   background: var(--ks-accent-grad-hover);
   border-color: rgba(180, 188, 255, 0.52);
+}
+
+.btn-subtle-accent {
+  background: rgba(116, 123, 255, 0.14);
+  border-color: rgba(148, 155, 255, 0.3);
+  color: var(--ks-accent-light);
+}
+
+.btn-subtle-accent:hover:not(:disabled) {
+  background: rgba(116, 123, 255, 0.28);
+  border-color: rgba(180, 188, 255, 0.5);
+  color: #fff;
 }
 
 .btn-danger {
@@ -533,7 +545,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 175px;
+  max-height: 152px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--ks-scrollbar-thumb) transparent;

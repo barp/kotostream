@@ -60,22 +60,24 @@ function createPngBuffer(size) {
       const dist = Math.sqrt(dx * dx + dy * dy);
       const alpha = dist <= radius ? 255 : dist < radius + 1 ? Math.round((1 - (dist - radius)) * 255) : 0;
 
-      // Gradient from #4f46e5 to #7c3aed
+      // Gradient matching --ks-accent-grad (#5b5ef7 -> #7c5cff) with subtle top specular sheen
       const t = (x + y) / (2 * size);
-      let r = Math.round(79 + (124 - 79) * t);
-      let g = Math.round(70 + (58 - 70) * t);
-      let b = Math.round(229 + (237 - 229) * t);
+      const sheen = Math.max(0, 1 - (y / size) * 4.5) * 14;
+      let r = Math.min(255, Math.round(91 + (124 - 91) * t + sheen));
+      let g = Math.min(255, Math.round(94 + (92 - 94) * t + sheen));
+      let b = Math.min(255, Math.round(247 + (255 - 247) * t + sheen * 0.4));
 
-      // Draw crisp white stylized "言" / subtitle bars motif in the center
+      // Draw crisp white stylized "言" (koto / word) kanji mark in the center
       const nx = x / size;
       const ny = y / size;
-      const inTopBar = ny >= 0.24 && ny <= 0.32 && nx >= 0.26 && nx <= 0.74;
-      const inMidBar1 = ny >= 0.40 && ny <= 0.47 && nx >= 0.30 && nx <= 0.70;
-      const inMidBar2 = ny >= 0.54 && ny <= 0.61 && nx >= 0.30 && nx <= 0.70;
-      const inBoxOuter = ny >= 0.68 && ny <= 0.82 && nx >= 0.30 && nx <= 0.70;
-      const inBoxInner = ny >= 0.72 && ny <= 0.78 && nx >= 0.37 && nx <= 0.63;
+      const inTopDot = ny >= 0.16 && ny <= 0.23 && nx >= 0.42 && nx <= 0.58;
+      const inTopBar = ny >= 0.29 && ny <= 0.36 && nx >= 0.20 && nx <= 0.80;
+      const inMidBar1 = ny >= 0.43 && ny <= 0.49 && nx >= 0.30 && nx <= 0.70;
+      const inMidBar2 = ny >= 0.55 && ny <= 0.61 && nx >= 0.30 && nx <= 0.70;
+      const inBoxOuter = ny >= 0.68 && ny <= 0.84 && nx >= 0.29 && nx <= 0.71;
+      const inBoxInner = ny >= 0.73 && ny <= 0.79 && nx >= 0.36 && nx <= 0.64;
 
-      if (inTopBar || inMidBar1 || inMidBar2 || (inBoxOuter && !inBoxInner)) {
+      if (inTopDot || inTopBar || inMidBar1 || inMidBar2 || (inBoxOuter && !inBoxInner)) {
         r = 255;
         g = 255;
         b = 255;

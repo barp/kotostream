@@ -99,6 +99,7 @@ export class OverlayManager {
   private syncGroupEl!: HTMLSpanElement;
   private syncLabelBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLSpanElement;
+  private subtitleWrapEl!: HTMLDivElement;
   private subtitleBoxEl!: HTMLDivElement;
   private popoverEl!: HTMLDivElement;
   private sidebarEl!: HTMLDivElement;
@@ -142,9 +143,9 @@ export class OverlayManager {
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
         <button class="ks-btn ks-btn-primary" data-action="toggle-capture" title="Silently pre-scan episode at 4x to generate Japanese subtitles">${OVERLAY_ICONS.sparkles} AI Pre-Scan</button>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
-        <button class="ks-btn" data-action="toggle-furigana" title="Cycle Furigana mode (Alt+F)">振り仮名</button>
+        <button class="ks-btn" data-action="toggle-furigana" title="Cycle Furigana mode (Alt+F)">Furigana: Smart</button>
         <button class="ks-btn" data-action="toggle-library" title="Saved Subtitle Library &amp; Jimaku">Library</button>
-        <button class="ks-btn" data-action="load-file" title="Load .srt, .vtt, or .ass Japanese subtitles">Load Sub</button>
+        <button class="ks-btn ks-btn-icon" data-action="load-file" title="Load .srt, .vtt, or .ass Japanese subtitles" aria-label="Load subtitle file">${OVERLAY_ICONS.upload}</button>
         <span class="ks-sync-group">
           <button class="ks-btn" data-action="sync-minus" title="Show subtitles 0.5s earlier">-0.5s</button>
           <button class="ks-btn" data-action="sync-reset" title="Click to reset sync offset to 0s">0.0s</button>
@@ -174,12 +175,12 @@ export class OverlayManager {
     this.shadow.appendChild(this.fileInputEl);
 
     // Subtitle display
-    const subWrap = document.createElement('div');
-    subWrap.className = 'ks-subtitle-wrap';
+    this.subtitleWrapEl = document.createElement('div');
+    this.subtitleWrapEl.className = 'ks-subtitle-wrap';
     this.subtitleBoxEl = document.createElement('div');
     this.subtitleBoxEl.className = 'ks-subtitle-box ks-empty';
-    subWrap.appendChild(this.subtitleBoxEl);
-    this.shadow.appendChild(subWrap);
+    this.subtitleWrapEl.appendChild(this.subtitleBoxEl);
+    this.shadow.appendChild(this.subtitleWrapEl);
 
     // Dictionary Popover
     this.popoverEl = document.createElement('div');
@@ -298,12 +299,18 @@ export class OverlayManager {
     this.toolbarToggleBtn.setAttribute('aria-label', label);
   }
 
+  private setSidebarOpen(open: boolean) {
+    this.sidebarEl.classList.toggle('ks-open', open);
+    this.subtitleWrapEl.classList.toggle('ks-sidebar-open', open);
+    this.toastEl.classList.toggle('ks-sidebar-open', open);
+  }
+
   private toggleSubtitleBrowser() {
     if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
-      this.sidebarEl.classList.remove('ks-open');
+      this.setSidebarOpen(false);
     } else {
       this.sidebarMode = 'browser';
-      this.sidebarEl.classList.add('ks-open');
+      this.setSidebarOpen(true);
       this.renderSubtitleBrowser();
     }
   }
@@ -372,10 +379,10 @@ export class OverlayManager {
           break;
         case 'toggle-library':
           if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'library') {
-            this.sidebarEl.classList.remove('ks-open');
+            this.setSidebarOpen(false);
           } else {
             this.sidebarMode = 'library';
-            this.sidebarEl.classList.add('ks-open');
+            this.setSidebarOpen(true);
             void this.renderLibrarySidebar();
           }
           break;
@@ -411,7 +418,7 @@ export class OverlayManager {
     this.sidebarEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
       if (target.closest('[data-action="close-sidebar"]')) {
-        this.sidebarEl.classList.remove('ks-open');
+        this.setSidebarOpen(false);
         return;
       }
       if (target.closest('[data-action="follow-live"]')) {
@@ -442,6 +449,18 @@ export class OverlayManager {
           }
         }
       }
+    });
+
+    this.sidebarEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'BUTTON' || target.classList.contains('ks-token')) {
+        return;
+      }
+      const item = target.closest<HTMLElement>('.ks-history-item');
+      if (!item) return;
+      e.preventDefault();
+      item.click();
     });
 
     const userScrollHandler = () => this.setBrowserFollow(false);
@@ -556,7 +575,7 @@ export class OverlayManager {
     }
     this.closePopover();
     this.cardModal.close();
-    this.sidebarEl.classList.remove('ks-open');
+    this.setSidebarOpen(false);
     this.toastEl.classList.remove('ks-visible');
     this.subtitleBoxEl.classList.add('ks-empty');
     this.subtitleBoxEl.innerHTML = '';
@@ -614,7 +633,7 @@ export class OverlayManager {
     if (!track) return;
     await bindSubtitleTrackToUrl(track.id, window.location.href);
     this.applyLoadedTrack(track);
-    this.sidebarEl.classList.remove('ks-open');
+    this.setSidebarOpen(false);
     this.showToast(`Synced “${track.fileName}” to this episode!`);
   }
 
@@ -980,6 +999,8 @@ export class OverlayManager {
         this.appendTokenText(span, token, furiganaMode);
 
         if (token.isWord) {
+          span.setAttribute('role', 'button');
+          span.tabIndex = 0;
           const captureRowContext = () => {
             this.activeRowSentence = lineText;
             const rowCue = displayedCues[rowIdx];
@@ -1005,6 +1026,13 @@ export class OverlayManager {
             void this.openPopoverForToken(token, span);
           });
           span.addEventListener('click', (e) => {
+            e.stopPropagation();
+            captureRowContext();
+            void this.openPopoverForToken(token, span);
+          });
+          span.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
             e.stopPropagation();
             captureRowContext();
             void this.openPopoverForToken(token, span);
@@ -1647,7 +1675,7 @@ export class OverlayManager {
   private updateFuriganaLabel() {
     const mode = this.settings.overlay.furiganaMode;
     this.furiganaBtn.textContent =
-      mode === 'all' ? '振り仮名: All' : mode === 'off' ? '振り仮名: Off' : '振り仮名: Smart';
+      mode === 'all' ? 'Furigana: All' : mode === 'off' ? 'Furigana: Off' : 'Furigana: Smart';
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1730,6 +1758,8 @@ export class OverlayManager {
       const itemEl = document.createElement('div');
       itemEl.className = 'ks-history-item';
       itemEl.dataset.subId = cue.id;
+      itemEl.setAttribute('role', 'button');
+      itemEl.tabIndex = 0;
       if (this.browserActiveIds.has(cue.id)) {
         itemEl.classList.add('ks-active');
       }
@@ -1858,6 +1888,8 @@ export class OverlayManager {
       this.appendTokenText(span, token, furiganaMode);
 
       if (token.isWord) {
+        span.setAttribute('role', 'button');
+        span.tabIndex = 0;
         const captureRowContext = () => {
           this.activeRowSentence = lineText;
           this.activePopoverCueId = cue.id;
@@ -1882,6 +1914,13 @@ export class OverlayManager {
           void this.openPopoverForToken(token, span, true);
         });
         span.addEventListener('click', (e) => {
+          e.stopPropagation();
+          captureRowContext();
+          void this.openPopoverForToken(token, span, true);
+        });
+        span.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
           e.stopPropagation();
           captureRowContext();
           void this.openPopoverForToken(token, span, true);
@@ -2042,7 +2081,7 @@ export class OverlayManager {
         .map((track) => {
           const isCurrent = track.id === this.activeTrackId;
           return `
-            <div class="ks-history-item ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}">
+            <div class="ks-history-item ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}" role="button" tabindex="0">
               <div class="ks-history-meta">
                 <span>${escapeHtml(track.source.toUpperCase())} · ${track.cues.length} lines</span>
                 <span>${isCurrent ? 'Active' : this.formatOffset(track.offsetSec)}</span>

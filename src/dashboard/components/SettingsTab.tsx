@@ -237,6 +237,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <div className="field">
+            <label>Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
+            <input
+              type="password"
+              placeholder="Free key from jimaku.cc/account"
+              value={draft.subtitles.jimakuApiKey}
+              onChange={(e) =>
+                setDraft((s) => ({ ...s, subtitles: { ...s.subtitles, jimakuApiKey: e.target.value } }))
+              }
+            />
+          </div>
+
+          <div className="field field-span-2">
             <label>OpenRouter Model</label>
             <input
               type="text"
@@ -257,19 +269,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </div>
           </div>
 
-          <div className="field">
-            <label>Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
-            <input
-              type="password"
-              placeholder="Free key from jimaku.cc/account"
-              value={draft.subtitles.jimakuApiKey}
-              onChange={(e) =>
-                setDraft((s) => ({ ...s, subtitles: { ...s.subtitles, jimakuApiKey: e.target.value } }))
-              }
-            />
-          </div>
-
-          <div className="field">
+          <div className="field field-span-2">
             <label>Context Prompt (optional show/character names)</label>
             <input
               type="text"
@@ -886,8 +886,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       </div>
 
-      {/* Sticky Save Bar */}
-      <div className="sticky-save-bar">
+      {/* Save Bar — floats only when there are unsaved changes */}
+      <div className={isDirty ? 'sticky-save-bar' : 'settings-footer-bar'}>
         {isDirty ? (
           <span className="dirty-pill">● You have unsaved changes</span>
         ) : (
@@ -909,7 +909,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               Discard Changes
             </button>
           )}
-          <button type="submit" className="btn btn-primary">
+          <button type="submit" className={`btn ${isDirty ? 'btn-primary' : 'btn-sm'}`}>
             Save All Settings
           </button>
         </div>

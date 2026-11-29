@@ -202,8 +202,17 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           {pgTokens.map((t, idx) => (
             <span
               key={idx}
-              className={`pg-token status-${t.status} ${pgSelectedToken === t ? 'selected' : ''}`}
+              className={`pg-token status-${t.status} ${t.isWord ? 'pg-word' : ''} ${pgSelectedToken === t ? 'selected' : ''}`}
+              role={t.isWord ? 'button' : undefined}
+              tabIndex={t.isWord ? 0 : undefined}
               onClick={() => void handlePgTokenClick(t)}
+              onKeyDown={(e) => {
+                if (!t.isWord) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  void handlePgTokenClick(t);
+                }
+              }}
             >
               {t.hasKanji && t.reading
                 ? alignFuriganaSegments(t.surface, t.reading).map((seg, i) =>
@@ -246,7 +255,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                       await onReload();
                     }}
                   >
-                    {st}
+                    {st.charAt(0).toUpperCase() + st.slice(1)}
                   </button>
                 ))}
               </div>

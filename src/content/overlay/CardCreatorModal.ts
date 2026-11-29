@@ -164,7 +164,7 @@ export class CardCreatorModal {
 
             <div class="ks-field">
               <label>Definitions</label>
-              <textarea rows="3" data-draft-field="meaning">${escapeHtml(draft.meaning)}</textarea>
+              <textarea rows="2" data-draft-field="meaning">${escapeHtml(draft.meaning)}</textarea>
             </div>
 
             <div class="ks-field">

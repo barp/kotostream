@@ -528,7 +528,7 @@ export const Popup: React.FC = () => {
                         <span className="sub-name" title={file.name}>{file.name}</span>
                         <button
                           type="button"
-                          className="btn btn-primary btn-xs"
+                          className="btn btn-subtle-accent btn-xs"
                           disabled={loadingFileUrl === file.url}
                           onClick={() => void handleApplyJimakuFile(file)}
                         >
@@ -604,7 +604,7 @@ export const Popup: React.FC = () => {
             <div className="btn-row">
               <button
                 type="button"
-                className={`btn btn-compact ${effectiveCaptureState.status === 'buffering' ? 'btn-danger' : 'btn-primary'}`}
+                className={`btn btn-compact ${effectiveCaptureState.status === 'buffering' ? '' : 'btn-primary'}`}
                 disabled={effectiveCaptureState.status === 'prescanning'}
                 onClick={handleToggleAudioBuffer}
               >

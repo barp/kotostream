@@ -21,4 +21,8 @@ export const OVERLAY_ICONS = {
   play: svgWrap('<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>', 12),
   search: svgWrap('<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 13),
   sparkles: svgWrap('<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/>', 13),
+  upload: svgWrap(
+    '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+    13
+  ),
 };

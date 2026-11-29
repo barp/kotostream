@@ -539,29 +539,17 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             {isPlaying ? 'Stop' : 'Audio'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${isSentToAnki ? 'btn-sent' : ''}`}
-                          disabled={syncingCardId === c.id || isSentToAnki}
-                          onClick={() => void handleSyncCardToAnki(c)}
-                          title={
-                            isSentToAnki
-                              ? c.ankiNoteId
-                                ? `Already sent to Anki (Note #${c.ankiNoteId})`
-                                : 'Already sent to Anki'
-                              : 'Export this card to Anki via AnkiConnect'
-                          }
-                        >
-                          {syncingCardId === c.id ? (
-                            'Sending…'
-                          ) : isSentToAnki ? (
-                            <>
-                              <CheckIcon size={12} /> Sent to Anki
-                            </>
-                          ) : (
-                            'Send to Anki'
-                          )}
-                        </button>
+                        {!isSentToAnki && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={syncingCardId === c.id}
+                            onClick={() => void handleSyncCardToAnki(c)}
+                            title="Export this card to Anki via AnkiConnect"
+                          >
+                            {syncingCardId === c.id ? 'Sending…' : 'Send to Anki'}
+                          </button>
+                        )}
                       </div>
 
                       <div className="row tight">
@@ -690,7 +678,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                               className={`status-choice ${v.status === st ? `active-${st}` : ''}`}
                               onClick={() => void handleVocabStatusChange(v.word, st)}
                             >
-                              {st}
+                              {st.charAt(0).toUpperCase() + st.slice(1)}
                             </button>
                           ))}
                         </div>
