@@ -1,7 +1,17 @@
 import { selectPrimaryVideo, type SiteAdapter } from './base';
 
 const EPISODE_HINT_REGEX =
-  /(?:\bS\d+\s*[,·•.\s-]*E(?:p\.?)?\s*\d+|\bSeason\s*\d+.*?\bE(?:p\.?|pisode)?\s*\d+|\b\d+x\d{1,4}\b|\bEpisode\s*\d+|\bEp\.?\s*\d+|\bE\d{1,4}\b|エピソード\s*\d+|第\s*\d+\s*話|\d+\s*話|^\d{1,4}\.\s+\S)/i;
+  /(?:\bS[0-9０-９]+\s*[,·•.\s-]*E(?:p\.?)?\s*[0-9０-９]+|\bSeason\s*[0-9０-９]+.*?\bE(?:p\.?|pisode)?\s*[0-9０-９]+|\b\d+x\d{1,4}\b|\bEpisode\s*[0-9０-９]+|\bEp\.?\s*[0-9０-９]+|\bE[0-9０-９]{1,4}\b|エピソード\s*[0-9０-９]+|第\s*[0-9０-９]+\s*話|[0-9０-９]+\s*話|(?:^|\s)[#＃♯]\s*[0-9０-９]{1,4}(?=\D|$)|^[0-9０-９]{1,4}(?:\.\s+\S|．\s*[^\d０-９\s]))/i;
+
+function cleanPrimeDocumentTitle(docTitle: string): string {
+  return docTitle
+    .replace(/\s*(?:[—–―－─‒−‐‑-]|[|｜])\s*(?:Amazon\s*)?Prime Video.*$/i, '')
+    .replace(/^\s*(?:Amazon(?:\.co\.jp|\.com)?|Prime Video)\s*[:：]\s*/i, '')
+    .replace(/^\s*(?:Amazon\s*)?Prime Video\s*$/i, '')
+    .replace(/^\s*Watch\s+/i, '')
+    .replace(/を観る\s*$/, '')
+    .trim();
+}
 
 // Cache the last observed player title + episode text per URL, because Prime Video
 // hides/unmounts its player header overlay as soon as the mouse leaves the video to click the popup!
@@ -39,39 +49,54 @@ function scanPrimePlayerMetadata(): { title: string; episodeText: string } {
     cachedEpisodeText = '';
   }
 
-  // Skip expensive DOM/TreeWalker scanning once both title and episode are cached for this URL
-  if (cachedTitle && cachedEpisodeText && EPISODE_HINT_REGEX.test(cachedEpisodeText)) {
-    return { title: cachedTitle, episodeText: cachedEpisodeText };
-  }
-
-  // 1. Check browser MediaSession metadata (Prime populates this for OS media controls!)
-  const msMeta = typeof navigator !== 'undefined' ? navigator.mediaSession?.metadata : null;
-  if (msMeta) {
-    const msParts = [msMeta.title, msMeta.album, msMeta.artist].filter(Boolean) as string[];
-    for (const part of msParts) {
-      if (EPISODE_HINT_REGEX.test(part)) {
-        cachedEpisodeText = part.trim();
-      } else if (!cachedTitle && part.trim() && !/prime video/i.test(part)) {
-        cachedTitle = part.trim();
-      }
-    }
-  }
-
-  // 2. Direct Prime Video selectors
+  // 1. Direct Prime Video selectors (fast, keeps cache fresh across in-player episode switches)
   const titleEl = document.querySelector<HTMLElement>(
     '.atvwebplayersdk-title-text, [class*="atvwebplayersdk-title-text"], [data-automation-id="title"], .dv-node-dp-title, h1[data-automation-id="title"]'
   );
   const directTitle = titleEl?.textContent?.trim();
-  if (directTitle) {
-    cachedTitle = directTitle;
-  }
-
   const subtitleEl = document.querySelector<HTMLElement>(
     '.atvwebplayersdk-subtitle-text, [class*="atvwebplayersdk-subtitle-text"], [data-automation-id="subtitle"], [data-automation-id="ep-title"], .dv-node-dp-episode-title'
   );
   const directEp = subtitleEl?.textContent?.trim();
+
+  if (directTitle) {
+    if (cachedTitle && directTitle !== cachedTitle && !directEp) {
+      cachedEpisodeText = '';
+    }
+    cachedTitle = directTitle;
+  }
   if (directEp) {
     cachedEpisodeText = directEp;
+  }
+
+  // 2. Check browser MediaSession metadata (Prime populates this for OS media controls!)
+  const msMeta = typeof navigator !== 'undefined' ? navigator.mediaSession?.metadata : null;
+  if (msMeta && (!cachedTitle || !cachedEpisodeText || !EPISODE_HINT_REGEX.test(cachedEpisodeText))) {
+    const msTitle = msMeta.title?.trim() || '';
+    const msAlbum = msMeta.album?.trim() || '';
+    const msArtist = msMeta.artist?.trim() || '';
+
+    // When both album (series) and title (episode) exist, prefer album as the series title
+    if (
+      !cachedTitle &&
+      msAlbum &&
+      !/prime video/i.test(msAlbum) &&
+      !EPISODE_HINT_REGEX.test(msAlbum)
+    ) {
+      cachedTitle = msAlbum;
+      if (!cachedEpisodeText && msTitle && msTitle !== msAlbum && !/prime video/i.test(msTitle)) {
+        cachedEpisodeText = msTitle;
+      }
+    }
+
+    const msParts = [msTitle, msAlbum, msArtist].filter(Boolean);
+    for (const part of msParts) {
+      if (EPISODE_HINT_REGEX.test(part)) {
+        if (!directEp) cachedEpisodeText = part;
+      } else if (!cachedTitle && !/prime video/i.test(part)) {
+        cachedTitle = part;
+      }
+    }
   }
 
   // 3. Class-agnostic TreeWalker scan inside Prime's player container (works even with hashed CSS classes!)
@@ -88,10 +113,7 @@ function scanPrimePlayerMetadata(): { title: string; episodeText: string } {
   }
 
   return {
-    title:
-      cachedTitle ||
-      document.title.replace(/\s*[-|]\s*(?:Amazon\s*)?Prime Video.*$/i, '').trim() ||
-      'Amazon Prime Video',
+    title: cachedTitle || cleanPrimeDocumentTitle(document.title),
     episodeText: cachedEpisodeText,
   };
 }
@@ -148,6 +170,6 @@ export const primeVideoAdapter: SiteAdapter = {
     if (title && episodeText && !title.includes(episodeText)) {
       return `${title} — ${episodeText}`;
     }
-    return title;
+    return title || episodeText || 'Amazon Prime Video';
   },
 };
