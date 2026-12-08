@@ -1,5 +1,6 @@
 import type { CaptureState, DictionaryEntry, ExtensionMessage, SubtitleLine } from '../types';
 import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '../core/storage';
+import { getStoredConvexAuth } from '../core/convex-auth';
 import { lookupLocal, lookupOnJisho } from '../core/dictionary';
 import { invokeAnkiConnect } from '../core/anki';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
@@ -221,10 +222,12 @@ async function startTabCapture(
   if (!settings.enabled) {
     return { status: 'idle' };
   }
-  if ((mode === 'live_stt' || mode === 'prescan') && !settings.stt.apiKey.trim()) {
+  const convexAuth = await getStoredConvexAuth();
+  const hasSttAuth = Boolean(convexAuth?.sessionToken || settings.stt.apiKey.trim());
+  if ((mode === 'live_stt' || mode === 'prescan') && !hasSttAuth) {
     const errState: CaptureState = {
       status: 'error',
-      message: 'No OpenRouter API key set. Open Settings to add your OpenRouter key.',
+      message: 'Sign in to your KotoStream Account in Settings to use AI transcription.',
     };
     broadcastCaptureState(errState);
     return errState;
@@ -477,7 +480,10 @@ function pumpPrescanQueue() {
           job.mimeType,
           job.chunkStartSec,
           settings.stt,
-          { showTitle: session.title }
+          {
+            showTitle: session.title,
+            durationSec: Math.max(1, Math.round(job.chunkEndSec - job.chunkStartSec)),
+          }
         );
         if (!session.cancelled && !session.finalized && chunkCues.length > 0) {
           session.cues.push(...chunkCues);
@@ -573,7 +579,7 @@ async function maybeFinalizePrescanSession() {
   } else {
     const errMsg =
       session.lastError ||
-      'No Japanese speech was detected during the episode pre-scan. Check your OpenRouter API key and try again.';
+      'No Japanese speech was detected during the episode pre-scan. Check your KotoStream Account and try again.';
     if (chrome.notifications?.create) {
       chrome.notifications.create(`kotostream_err_${Date.now()}`, {
         type: 'basic',

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   AppSettings,
   ExtensionMessage,
@@ -14,6 +14,7 @@ import {
 } from '../../core/storage';
 import { formatSubtitlesToSrt, parseSubtitleFile } from '../../core/subtitle-parser';
 import { preTranscribeMediaFile } from '../../core/batch-transcribe';
+import { getStoredConvexAuth } from '../../core/convex-auth';
 import { CheckIcon, DownloadIcon, EyeIcon, EyeOffIcon, SearchIcon, SparklesIcon, UploadIcon } from '../../components/Icons';
 
 interface SubtitlesTabProps {
@@ -47,6 +48,21 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
   onNotice,
   onJimakuKeySaved,
 }) => {
+  const [isSignedInToConvex, setIsSignedInToConvex] = useState(false);
+
+  useEffect(() => {
+    void getStoredConvexAuth().then((auth) => setIsSignedInToConvex(Boolean(auth?.sessionToken)));
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
+      if (areaName !== 'local' || !changes.kotostream_convex_auth) return;
+      const next = changes.kotostream_convex_auth.newValue as { sessionToken?: string } | undefined;
+      setIsSignedInToConvex(Boolean(next?.sessionToken));
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
+  }, []);
+
+  const canPreTranscribe = isSignedInToConvex || Boolean(settings.stt.apiKey.trim());
   const [jimakuKeyDraft, setJimakuKeyDraft] = useState(settings.subtitles.jimakuApiKey);
   const [editingJimakuKey, setEditingJimakuKey] = useState(false);
   const [showJimakuKey, setShowJimakuKey] = useState(false);
@@ -548,19 +564,19 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
           <p className="panel-desc">
             If a show isn&apos;t on Jimaku, upload an episode audio/video file (.mp3, .wav, .m4a, .mp4, .webm) to pre-calculate high-quality timestamped Japanese subtitles via OpenRouter.
           </p>
-          <label className={`btn file-btn ${batchBusy || !settings.stt.apiKey.trim() ? 'disabled' : ''}`}>
+          <label className={`btn file-btn ${batchBusy || !canPreTranscribe ? 'disabled' : ''}`}>
             <SparklesIcon size={14} /> {batchBusy ? 'Pre-Generating…' : 'Upload Audio/Video to Pre-Generate'}
             <input
               type="file"
               accept="audio/*,video/*"
-              disabled={batchBusy || !settings.stt.apiKey.trim()}
+              disabled={batchBusy || !canPreTranscribe}
               onChange={handlePreTranscribeFile}
               className="sr-only"
             />
           </label>
-          {!settings.stt.apiKey.trim() && (
+          {!canPreTranscribe && (
             <div className="muted-note mt-sm">
-              Add your OpenRouter API key in{' '}
+              Sign in to your KotoStream Account in{' '}
               <a className="inline-link" href="#settings">
                 Settings &amp; Anki
               </a>{' '}

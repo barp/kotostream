@@ -12,5 +12,5 @@
     "resolveJsonModule": true,
     "types": ["chrome", "vite/client"]
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "convex/env.d.ts"]
 }

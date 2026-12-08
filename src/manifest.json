@@ -25,6 +25,8 @@
     "https://translate.googleapis.com/*",
     "https://jimaku.cc/*",
     "https://openrouter.ai/*",
+    "https://*.convex.cloud/*",
+    "https://*.convex.site/*",
     "http://127.0.0.1:8765/*",
     "http://localhost:8765/*",
     "<all_urls>"

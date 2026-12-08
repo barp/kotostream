@@ -1,4 +1,6 @@
 import type { SpeakerSegment, SttSettings, SubtitleLine } from '../types';
+import { api } from '../../convex/_generated/api';
+import { getAuthenticatedConvexHttpClient } from '../core/convex-auth';
 import { isLikelyHallucination } from '../core/hallucination';
 
 export interface TranscriptionResult {
@@ -90,8 +92,27 @@ export async function transcribeAudioChunk(
   settings: SttSettings,
   options?: { previousTranscript?: string; rms?: number }
 ): Promise<TranscriptionResult> {
+  const convexClient = await getAuthenticatedConvexHttpClient();
+  if (convexClient) {
+    const res = await convexClient.action(api.stt.transcribeChunk, {
+      audioBase64,
+      mimeType,
+      durationSec: Math.max(1, Math.round((settings.chunkDurationMs || 2200) / 1000)),
+      model: settings.model.trim() || 'openai/whisper-large-v3-turbo',
+      contextPrompt: settings.contextPrompt.trim() || undefined,
+      previousTranscript: options?.previousTranscript,
+      rms: options?.rms,
+    });
+    return {
+      text: res.text,
+      latencyMs: res.latencyMs,
+      filtered: res.filtered,
+      segments: res.segments,
+    };
+  }
+
   if (!settings.apiKey.trim()) {
-    throw new Error('OpenRouter API key is not configured. Open KotoStream Settings to add your key.');
+    throw new Error('Sign in to KotoStream (Settings → Account) or add an OpenRouter API key.');
   }
 
   const startedAt = Date.now();
@@ -311,10 +332,24 @@ export async function transcribeBatchChunkWithTimestamps(
   mimeType: string,
   chunkOffsetSec: number,
   settings: SttSettings,
-  options?: { showTitle?: string }
+  options?: { showTitle?: string; durationSec?: number }
 ): Promise<SubtitleLine[]> {
+  const convexClient = await getAuthenticatedConvexHttpClient();
+  if (convexClient) {
+    const res = await convexClient.action(api.stt.transcribeBatchChunk, {
+      audioBase64,
+      mimeType,
+      chunkOffsetSec,
+      durationSec: Math.max(1, Math.round(options?.durationSec ?? 30)),
+      model: settings.model.trim() || 'openai/whisper-large-v3-turbo',
+      showTitle: options?.showTitle?.trim() || undefined,
+      contextPrompt: settings.contextPrompt.trim() || undefined,
+    });
+    return res.cues;
+  }
+
   if (!settings.apiKey.trim()) {
-    throw new Error('OpenRouter API key is required for pre-generating subtitles.');
+    throw new Error('Sign in to KotoStream (Settings → Account) or add an OpenRouter API key to pre-generate subtitles.');
   }
 
   // Use highest-quality dedicated STT model for offline batch pre-generation

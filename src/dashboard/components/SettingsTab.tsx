@@ -16,6 +16,7 @@ import {
 } from '../../core/anki';
 import { saveSettings } from '../../core/storage';
 import { ChevronDownIcon, EyeIcon, EyeOffIcon } from '../../components/Icons';
+import { AccountSection } from './AccountSection';
 
 const MIGAKU_FIELD_LABELS: Array<{ key: keyof AnkiFieldMapping; label: string; placeholder: string }> = [
   { key: 'targetWord', label: 'Target Word', placeholder: 'Target Word' },
@@ -34,14 +35,6 @@ const STT_MODEL_PRESETS = [
   { id: 'microsoft/mai-transcribe-2', label: 'MAI-Transcribe 2 (2-Speaker)' },
   { id: 'elevenlabs/scribe-v2', label: 'Scribe v2 (Diarized)' },
   { id: 'openai/whisper-large-v3', label: 'Whisper v3 (Groq)' },
-];
-
-const TRANSLATION_MODEL_PRESETS = [
-  'google/gemini-2.5-flash',
-  'google/gemini-2.5-pro',
-  'anthropic/claude-sonnet-4',
-  'openai/gpt-4.1-mini',
-  'deepseek/deepseek-chat-v3-0324',
 ];
 
 interface SettingsTabProps {
@@ -77,12 +70,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 }) => {
   const [draft, setDraft] = useState<AppSettings>(savedSettings);
   const [tagsInput, setTagsInput] = useState<string>(savedSettings.anki.tags.join(', '));
-  const [customTranslationModel, setCustomTranslationModel] = useState<boolean>(
-    !TRANSLATION_MODEL_PRESETS.includes(savedSettings.anki.translationModel)
-  );
-  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
   const [showJimakuKey, setShowJimakuKey] = useState(false);
-  const customModelInputRef = React.useRef<HTMLInputElement | null>(null);
   const modelFieldReqSeqRef = React.useRef(0);
   const [ankiDecks, setAnkiDecks] = useState<string[]>([]);
   const [ankiModels, setAnkiModels] = useState<string[]>([]);
@@ -107,9 +95,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     if (isDirtyRef.current) return;
     setDraft(savedSettings);
     setTagsInput(savedSettings.anki.tags.join(', '));
-    setCustomTranslationModel(
-      !TRANSLATION_MODEL_PRESETS.includes(savedSettings.anki.translationModel)
-    );
   }, [savedSettings]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -292,8 +277,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   };
 
   return (
-    <form onSubmit={handleSave}>
+    <>
       <nav className="settings-jump-nav" aria-label="Settings sections">
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-account')}>
+          Account
+        </button>
         <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-apis')}>
           APIs &amp; Speech-to-Text
         </button>
@@ -311,6 +299,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </button>
       </nav>
 
+      <AccountSection onNotice={onNotice} />
+
+      <form onSubmit={handleSave}>
+
       {/* OpenRouter STT & API Keys */}
       <div className="panel" id="ks-sec-apis">
         <h2>OpenRouter Speech-to-Text &amp; API Keys</h2>
@@ -320,28 +312,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </p>
 
         <div className="grid-2">
-          <div className="field">
-            <label htmlFor="ks-set-openrouter-key">OpenRouter API Key</label>
-            <div className="input-with-toggle">
-              <input
-                id="ks-set-openrouter-key"
-                type={showOpenRouterKey ? 'text' : 'password'}
-                placeholder="sk-or-v1-..."
-                value={draft.stt.apiKey}
-                onChange={(e) => setDraft((s) => ({ ...s, stt: { ...s.stt, apiKey: e.target.value } }))}
-              />
-              <button
-                type="button"
-                className="input-toggle-btn"
-                onClick={() => setShowOpenRouterKey((v) => !v)}
-                aria-label={showOpenRouterKey ? 'Hide OpenRouter API key' : 'Show OpenRouter API key'}
-                aria-pressed={showOpenRouterKey}
-              >
-                {showOpenRouterKey ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
-              </button>
-            </div>
-          </div>
-
           <div className="field">
             <label htmlFor="ks-set-jimaku-key">Jimaku.cc API Key (for Anime/Drama Subtitles)</label>
             <div className="input-with-toggle">
@@ -677,60 +647,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <option value="off">Off</option>
             </select>
           </div>
-
-          {draft.anki.translationProvider === 'openrouter' && (
-            <div className={`field ${!draft.anki.autoTranslate ? 'field-dim' : ''}`}>
-              <label htmlFor="ks-set-trans-model">OpenRouter Translation Model</label>
-              <select
-                id="ks-set-trans-model"
-                disabled={!draft.anki.autoTranslate}
-                value={
-                  !customTranslationModel && TRANSLATION_MODEL_PRESETS.includes(draft.anki.translationModel)
-                    ? draft.anki.translationModel
-                    : '__custom__'
-                }
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === '__custom__') {
-                    setCustomTranslationModel(true);
-                    window.requestAnimationFrame(() => customModelInputRef.current?.focus());
-                  } else {
-                    setCustomTranslationModel(false);
-                    setDraft((s) => ({
-                      ...s,
-                      anki: { ...s.anki, translationModel: val },
-                    }));
-                  }
-                }}
-              >
-                <option value="google/gemini-2.5-flash">Google Gemini 2.5 Flash (Fast &amp; natural — Recommended)</option>
-                <option value="google/gemini-2.5-pro">Google Gemini 2.5 Pro (Top Japanese nuance)</option>
-                <option value="anthropic/claude-sonnet-4">Anthropic Claude Sonnet 4 (Best English localization)</option>
-                <option value="openai/gpt-4.1-mini">OpenAI GPT-4.1 Mini (Fast &amp; accurate)</option>
-                <option value="deepseek/deepseek-chat-v3-0324">DeepSeek V3 (Budget CJK)</option>
-                <option value="__custom__">Custom OpenRouter Model ID…</option>
-              </select>
-              {(customTranslationModel || !TRANSLATION_MODEL_PRESETS.includes(draft.anki.translationModel)) && (
-                <input
-                  ref={customModelInputRef}
-                  type="text"
-                  disabled={!draft.anki.autoTranslate}
-                  aria-label="Custom OpenRouter Translation Model ID"
-                  className="mt-sm"
-                  value={draft.anki.translationModel}
-                  placeholder="e.g. google/gemini-2.5-flash"
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setDraft((s) => ({
-                      ...s,
-                      anki: { ...s.anki, translationModel: next },
-                    }));
-                  }}
-                />
-              )}
-            </div>
-          )}
-
         </div>
 
         <div className="checkbox-grid">
@@ -1193,9 +1109,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               onClick={() => {
                 setDraft(savedSettings);
                 setTagsInput(savedSettings.anki.tags.join(', '));
-                setCustomTranslationModel(
-                  !TRANSLATION_MODEL_PRESETS.includes(savedSettings.anki.translationModel)
-                );
               }}
             >
               Discard Changes
@@ -1207,5 +1120,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       </div>
     </form>
+    </>
   );
 };

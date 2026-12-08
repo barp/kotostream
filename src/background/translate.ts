@@ -1,4 +1,6 @@
 import type { AppSettings } from '../types';
+import { api } from '../../convex/_generated/api';
+import { getAuthenticatedConvexHttpClient } from '../core/convex-auth';
 
 export interface TranslationResult {
   translation: string;
@@ -36,13 +38,33 @@ export async function translateJapaneseSentence(
     return { translation: '', providerUsed: 'off' };
   }
 
+  // Prefer Convex backend whenever the user is signed in
+  const convexClient = await getAuthenticatedConvexHttpClient();
+  if (convexClient) {
+    try {
+      const res = await convexClient.action(api.translate.translateSentence, {
+        sentence: cleaned,
+        targetLang,
+        targetWord: ctx.targetWord,
+        contextBefore: ctx.contextBefore,
+        contextAfter: ctx.contextAfter,
+        showTitle: ctx.showTitle,
+      });
+      if (res.translation) {
+        return { translation: res.translation, providerUsed: 'convex' };
+      }
+    } catch {
+      // Fall through to BYOK OpenRouter or Google Translate
+    }
+  }
+
   if (provider === 'openrouter' && settings.stt.apiKey.trim()) {
     try {
       const text = await translateWithOpenRouter(
         settings.stt.apiKey.trim(),
         cleaned,
         targetLang,
-        settings.anki.translationModel || 'google/gemini-2.5-flash',
+        settings.anki.translationModel || 'openai/gpt-4.1-mini',
         ctx
       );
       if (text) return { translation: text, providerUsed: 'openrouter' };
@@ -118,7 +140,7 @@ async function translateWithOpenRouter(
   ctx: TranslationContext
 ): Promise<string> {
   const payload: Record<string, unknown> = {
-    model: model.trim() || 'google/gemini-2.5-flash',
+    model: model.trim() || 'openai/gpt-4.1-mini',
     temperature: 0.2,
     max_tokens: 260,
     messages: [

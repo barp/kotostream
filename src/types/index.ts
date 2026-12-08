@@ -159,7 +159,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     includeAudio: true,
     autoTranslate: true,
     translationProvider: 'openrouter',
-    translationModel: 'google/gemini-2.5-flash',
+    translationModel: 'openai/gpt-4.1-mini',
     translationTargetLang: 'en',
     fieldMapping: {
       targetWord: 'Target Word',

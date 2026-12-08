@@ -6,12 +6,18 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p convex/tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "convex:dev": "convex dev",
+    "convex:codegen": "convex codegen",
+    "convex:deploy": "convex deploy"
   },
   "dependencies": {
+    "@convex-dev/better-auth": "^0.13.1",
     "@sglkc/kuromoji": "^1.1.0",
+    "better-auth": "^1.7.30",
+    "convex": "^1.51.1",
     "fflate": "^0.8.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
