@@ -248,9 +248,11 @@ export interface MinedCard {
   sourceTitle: string;
   sourceUrl: string;
   hasScreenshot?: boolean;
+  screenshotUrl?: string;
   screenshotDataUrl?: string;
   screenshotFormat?: ScreenshotFormat;
   hasAudio?: boolean;
+  audioUrl?: string;
   audioBase64?: string;
   audioMimeType?: string;
   createdAt: number;
@@ -409,6 +411,10 @@ export type ExtensionMessage =
         cardType?: CardType;
         sourceTitle: string;
         sourceUrl: string;
+        screenshotDataUrl?: string;
+        screenshotFormat?: ScreenshotFormat;
+        audioBase64?: string;
+        audioMimeType?: string;
         ankiNoteId?: number;
         ankiSentAt?: number;
       };

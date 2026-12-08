@@ -3,7 +3,6 @@ import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '..
 import { getStoredConvexAuth } from '../core/convex-auth';
 import { bulkSyncCloudVocab, fetchCloudVocabMap, upsertCloudVocabEntry } from '../core/cloud-vocab';
 import {
-  bulkImportCloudMinedCards,
   createCloudMinedCard,
   deleteCloudMinedCard,
   fetchCloudMinedCards,
@@ -18,57 +17,6 @@ import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
 
 // Pre-warm MeCab IPADIC dictionary in background so tokenization is instant (<1ms)
 void getMeCabTokenizer().catch(() => {});
-
-// Purge any legacy local vocabulary copy — vocabulary lives in Convex Cloud (cached in memory only)
-if (chrome.storage?.local?.remove) {
-  void chrome.storage.local.remove('kotostream_vocab').catch(() => {});
-}
-
-let legacyCardsMigrationPromise: Promise<void> | null = null;
-
-/**
- * One-time automatic migration: uploads any existing local `kotostream_cards` to Convex Cloud,
- * then deletes `kotostream_cards` and all `kotostream_card_media_*` keys from chrome.storage.local.
- */
-async function migrateLegacyLocalCardsIfNeeded(): Promise<void> {
-  if (!chrome.storage?.local?.get || !chrome.storage?.local?.remove) return;
-  if (legacyCardsMigrationPromise) return legacyCardsMigrationPromise;
-
-  legacyCardsMigrationPromise = (async () => {
-    const all = await chrome.storage.local.get(null);
-    const localCards = Array.isArray(all.kotostream_cards) ? (all.kotostream_cards as MinedCard[]) : [];
-    const mediaKeys = Object.keys(all).filter((k) => k.startsWith('kotostream_card_media_'));
-    const hasCardsKey = Object.prototype.hasOwnProperty.call(all, 'kotostream_cards');
-
-    if (!hasCardsKey && mediaKeys.length === 0) return;
-
-    if (localCards.length > 0) {
-      const auth = await getStoredConvexAuth();
-      if (!auth?.sessionToken) {
-        // Wait until the user is signed in before migrating and deleting local cards
-        return;
-      }
-      await bulkImportCloudMinedCards(localCards);
-    }
-
-    const keysToRemove = [...(hasCardsKey ? ['kotostream_cards'] : []), ...mediaKeys];
-    if (keysToRemove.length > 0) {
-      await chrome.storage.local.remove(keysToRemove);
-    }
-    cloudCardsCache = null;
-    broadcastCardsUpdated();
-  })()
-    .catch((err) => {
-      console.warn('[KotoStream] Legacy mined cards migration deferred:', err);
-    })
-    .finally(() => {
-      legacyCardsMigrationPromise = null;
-    });
-
-  return legacyCardsMigrationPromise;
-}
-
-void migrateLegacyLocalCardsIfNeeded();
 
 function syncActionBadge(enabled: boolean) {
   if (!chrome.action) return;
@@ -126,7 +74,6 @@ async function getCloudCardsCached(forceRefresh = false): Promise<MinedCard[] | 
     cloudCardsCache = null;
     return null;
   }
-  await migrateLegacyLocalCardsIfNeeded();
   if (!forceRefresh && cloudCardsCache !== null) {
     return cloudCardsCache;
   }
@@ -190,7 +137,6 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (changes.kotostream_convex_auth) {
     cloudVocabCache = null;
     cloudCardsCache = null;
-    void migrateLegacyLocalCardsIfNeeded();
     void broadcastVocabUpdated();
     broadcastCardsUpdated();
   }

@@ -13,7 +13,7 @@ import {
   parseMigakuExport,
   parseMigakuFile,
 } from '../../core/migaku-import';
-import { CheckIcon, CopyIcon, UploadIcon } from '../../components/Icons';
+import { CheckIcon, CopyIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
 
 const CARDS_PER_PAGE = 25;
 const VOCAB_PER_PAGE = 50;
@@ -44,8 +44,10 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   // Mined cards filter & pagination
   const [cardSearch, setCardSearch] = useState('');
   const [cardPage, setCardPage] = useState(1);
+  const [playingCardId, setPlayingCardId] = useState<string | null>(null);
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
 
   // Tracked vocab filter & pagination
@@ -68,6 +70,10 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 
   useEffect(() => {
     return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -142,8 +148,51 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     safeVocabPage * VOCAB_PER_PAGE
   );
 
+  const handlePlayCardAudio = async (card: MinedCard) => {
+    const wasPlayingThis = playingCardId === card.id;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (wasPlayingThis) {
+      setPlayingCardId(null);
+      return;
+    }
+    const src =
+      card.audioUrl ||
+      (card.audioBase64 ? `data:${card.audioMimeType || 'audio/wav'};base64,${card.audioBase64}` : '');
+    if (!src) {
+      onNotice('error', 'No audio clip saved for this card.');
+      return;
+    }
+    const audio = new Audio(src);
+    audioRef.current = audio;
+    setPlayingCardId(card.id);
+    audio.onended = () => {
+      if (audioRef.current === audio) audioRef.current = null;
+      setPlayingCardId((id) => (id === card.id ? null : id));
+    };
+    audio.onerror = () => {
+      if (audioRef.current === audio) audioRef.current = null;
+      setPlayingCardId((id) => (id === card.id ? null : id));
+      onNotice('error', 'Could not play sentence audio for this card.');
+    };
+    try {
+      await audio.play();
+    } catch {
+      if (audioRef.current === audio) audioRef.current = null;
+      setPlayingCardId(null);
+      onNotice('error', 'Could not play sentence audio for this card.');
+    }
+  };
+
   const handleDeleteCard = async (card: MinedCard) => {
     setConfirmDeleteCardId(null);
+    if (playingCardId === card.id && audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+      setPlayingCardId(null);
+    }
     try {
       await deleteMinedCard(card.id);
       await onReload();
@@ -391,9 +440,37 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           <>
             <div className="mined-grid">
               {pagedCards.map((c) => {
+                const thumb = c.screenshotUrl || c.screenshotDataUrl || '';
+                const hasAudio = Boolean(c.audioUrl || c.audioBase64);
+                const isPlaying = playingCardId === c.id;
                 const isSentToAnki = Boolean(c.ankiNoteId || c.ankiSentAt);
                 return (
                   <article className="mined-card" key={c.id}>
+                    {thumb && (
+                      <div className="mined-card-media">
+                        <img src={thumb} alt={`Video frame for ${c.word}`} loading="lazy" />
+                        <div className="mined-card-media-scrim" />
+                        {c.sourceTitle && (
+                          <span className="mined-source-chip" title={c.sourceTitle}>
+                            {c.sourceTitle}
+                          </span>
+                        )}
+                        {hasAudio && (
+                          <button
+                            type="button"
+                            aria-pressed={isPlaying}
+                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
+                            className={`media-audio-pill ${isPlaying ? 'playing' : ''}`}
+                            onClick={() => void handlePlayCardAudio(c)}
+                            title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
+                          >
+                            {isPlaying ? <StopIcon size={11} /> : <PlayIcon size={11} />}
+                            <span>{isPlaying ? 'Stop' : 'Audio'}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     <div className="mined-card-body">
                       <div className="mined-card-head">
                         <div className="mined-word-wrap">
@@ -425,13 +502,26 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                         </div>
                       )}
 
-                      {c.sourceTitle && (
+                      {!thumb && c.sourceTitle && (
                         <div className="sub-meta mt-sm">{c.sourceTitle}</div>
                       )}
                     </div>
 
                     <div className="mined-card-footer">
                       <div className="row tight">
+                        {!thumb && hasAudio && (
+                          <button
+                            type="button"
+                            aria-pressed={isPlaying}
+                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
+                            className="btn btn-sm"
+                            onClick={() => void handlePlayCardAudio(c)}
+                            title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
+                          >
+                            {isPlaying ? <StopIcon size={12} /> : <PlayIcon size={12} />}
+                            {isPlaying ? 'Stop' : 'Audio'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"

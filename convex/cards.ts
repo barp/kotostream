@@ -3,6 +3,7 @@ import { ConvexError, v } from 'convex/values';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 
 const cardTypeValidator = v.union(v.literal('word'), v.literal('sentence'), v.literal('audio_sentence'));
+const screenshotFormatValidator = v.union(v.literal('webp'), v.literal('jpeg'), v.literal('png'));
 
 async function requireUser(ctx: QueryCtx | MutationCtx) {
   const identity = await ctx.auth.getUserIdentity();
@@ -23,7 +24,18 @@ async function requireUser(ctx: QueryCtx | MutationCtx) {
 }
 
 /**
- * Paginated list of mined cards (newest first) for the signed-in user.
+ * Generates a short-lived Convex File Storage upload URL for card screenshots/audio.
+ */
+export const generateUploadUrl = mutation({
+  args: {},
+  handler: async (ctx) => {
+    await requireUser(ctx);
+    return ctx.storage.generateUploadUrl();
+  },
+});
+
+/**
+ * Paginated list of mined cards (newest first) with signed media URLs for the signed-in user.
  */
 export const listPage = query({
   args: { paginationOpts: paginationOptsValidator },
@@ -41,16 +53,33 @@ export const listPage = query({
       return { page: [], isDone: true, continueCursor: '' };
     }
 
-    return ctx.db
+    const result = await ctx.db
       .query('minedCards')
       .withIndex('by_user_created', (q) => q.eq('userId', user._id))
       .order('desc')
       .paginate(args.paginationOpts);
+
+    const page = await Promise.all(
+      result.page.map(async (doc) => ({
+        ...doc,
+        screenshotUrl: doc.screenshotStorageId
+          ? (await ctx.storage.getUrl(doc.screenshotStorageId)) ?? undefined
+          : undefined,
+        audioUrl: doc.audioStorageId
+          ? (await ctx.storage.getUrl(doc.audioStorageId)) ?? undefined
+          : undefined,
+      }))
+    );
+
+    return {
+      ...result,
+      page,
+    };
   },
 });
 
 /**
- * Records a lightweight mined card entry (no media blobs — history only).
+ * Records a mined card entry with optional Convex File Storage media references.
  */
 export const create = mutation({
   args: {
@@ -64,6 +93,10 @@ export const create = mutation({
     cardType: v.optional(cardTypeValidator),
     sourceTitle: v.string(),
     sourceUrl: v.string(),
+    screenshotStorageId: v.optional(v.id('_storage')),
+    screenshotFormat: v.optional(screenshotFormatValidator),
+    audioStorageId: v.optional(v.id('_storage')),
+    audioMimeType: v.optional(v.string()),
     ankiNoteId: v.optional(v.number()),
     ankiSentAt: v.optional(v.number()),
     createdAt: v.optional(v.number()),
@@ -88,12 +121,23 @@ export const create = mutation({
       cardType: args.cardType,
       sourceTitle: args.sourceTitle.trim(),
       sourceUrl: args.sourceUrl.trim(),
+      screenshotStorageId: args.screenshotStorageId,
+      screenshotFormat: args.screenshotFormat,
+      audioStorageId: args.audioStorageId,
+      audioMimeType: args.audioMimeType,
       ankiNoteId: args.ankiNoteId,
       ankiSentAt: args.ankiSentAt,
       createdAt,
     });
 
-    return { id, createdAt };
+    const screenshotUrl = args.screenshotStorageId
+      ? (await ctx.storage.getUrl(args.screenshotStorageId)) ?? undefined
+      : undefined;
+    const audioUrl = args.audioStorageId
+      ? (await ctx.storage.getUrl(args.audioStorageId)) ?? undefined
+      : undefined;
+
+    return { id, createdAt, screenshotUrl, audioUrl };
   },
 });
 
@@ -122,79 +166,7 @@ export const markSentToAnki = mutation({
 });
 
 /**
- * Batch-imports legacy local mined cards (up to 200 per call), deduplicating by word + createdAt.
- */
-export const bulkImport = mutation({
-  args: {
-    cards: v.array(
-      v.object({
-        word: v.string(),
-        surfaceWord: v.optional(v.string()),
-        reading: v.string(),
-        meaning: v.string(),
-        sentence: v.string(),
-        translation: v.optional(v.string()),
-        notes: v.optional(v.string()),
-        cardType: v.optional(cardTypeValidator),
-        sourceTitle: v.string(),
-        sourceUrl: v.string(),
-        ankiNoteId: v.optional(v.number()),
-        ankiSentAt: v.optional(v.number()),
-        createdAt: v.number(),
-      })
-    ),
-  },
-  handler: async (ctx, { cards }) => {
-    const user = await requireUser(ctx);
-    if (cards.length > 200) {
-      throw new ConvexError({ code: 'INVALID_INPUT', message: 'Send at most 200 cards per bulkImport batch.' });
-    }
-
-    let inserted = 0;
-    let skipped = 0;
-
-    for (const card of cards) {
-      const word = card.word.trim();
-      if (!word) {
-        skipped++;
-        continue;
-      }
-
-      const sameTs = await ctx.db
-        .query('minedCards')
-        .withIndex('by_user_created', (q) => q.eq('userId', user._id).eq('createdAt', card.createdAt))
-        .take(5);
-
-      if (sameTs.some((existing) => existing.word === word)) {
-        skipped++;
-        continue;
-      }
-
-      await ctx.db.insert('minedCards', {
-        userId: user._id,
-        word,
-        surfaceWord: card.surfaceWord?.trim() || undefined,
-        reading: card.reading.trim(),
-        meaning: card.meaning.trim(),
-        sentence: card.sentence.trim(),
-        translation: card.translation?.trim() || undefined,
-        notes: card.notes?.trim() || undefined,
-        cardType: card.cardType,
-        sourceTitle: card.sourceTitle.trim(),
-        sourceUrl: card.sourceUrl.trim(),
-        ankiNoteId: card.ankiNoteId,
-        ankiSentAt: card.ankiSentAt,
-        createdAt: card.createdAt,
-      });
-      inserted++;
-    }
-
-    return { inserted, skipped };
-  },
-});
-
-/**
- * Deletes a mined card record owned by the signed-in user.
+ * Deletes a mined card record owned by the signed-in user along with any stored media files.
  */
 export const remove = mutation({
   args: {
@@ -205,6 +177,12 @@ export const remove = mutation({
     const existing = await ctx.db.get(args.id);
     if (!existing || existing.userId !== user._id) {
       return { deleted: false };
+    }
+    if (existing.screenshotStorageId) {
+      await ctx.storage.delete(existing.screenshotStorageId);
+    }
+    if (existing.audioStorageId) {
+      await ctx.storage.delete(existing.audioStorageId);
     }
     await ctx.db.delete(args.id);
     return { deleted: true };

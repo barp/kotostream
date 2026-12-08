@@ -137,8 +137,8 @@ describe('backend-only vocabulary storage (no local copy)', () => {
   });
 });
 
-describe('backend-only mined cards history (no local copy or media persistence)', () => {
-  it('routes card creation, listing, Anki marking, and deletion through BE without persisting local blobs', async () => {
+describe('backend-only mined cards history (cloud media storage, no local copy)', () => {
+  it('routes card creation with media upload, listing, Anki marking, and deletion through BE without persisting locally', async () => {
     const backendCards: MinedCard[] = [];
     let nextId = 1;
     const store = installFakeChrome({
@@ -151,12 +151,17 @@ describe('backend-only mined cards history (no local copy or media persistence)'
           ankiNoteId?: number;
         };
         if (m.type === 'CARDS_CREATE' && m.card) {
-          // Verify heavy media blobs are NOT sent to the backend
-          expect((m.card as MinedCard).audioBase64).toBeUndefined();
-          expect((m.card as MinedCard).screenshotDataUrl).toBeUndefined();
+          // Media blobs are forwarded to the background worker for Convex File Storage upload
+          expect(m.card.audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
+          expect(m.card.screenshotDataUrl).toBe('data:image/webp;base64,FULL_SHOT');
+          const { audioBase64: _a, screenshotDataUrl: _s, ...meta } = m.card;
           const created: MinedCard = {
-            ...m.card,
+            ...meta,
             id: `be_card_${nextId++}`,
+            hasScreenshot: true,
+            screenshotUrl: 'https://convex.cloud/storage/shot_1.webp',
+            hasAudio: true,
+            audioUrl: 'https://convex.cloud/storage/audio_1.wav',
             createdAt: Date.now(),
           };
           backendCards.unshift(created);
@@ -202,13 +207,17 @@ describe('backend-only mined cards history (no local copy or media persistence)'
       screenshotFormat: 'webp',
     });
 
-    // Returned card keeps transient media in memory for immediate Anki export at mine time
+    // Returned card keeps transient media in memory for immediate Anki export AND cloud URLs
     expect(created.audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
     expect(created.screenshotDataUrl).toBe('data:image/webp;base64,FULL_SHOT');
+    expect(created.screenshotUrl).toBe('https://convex.cloud/storage/shot_1.webp');
+    expect(created.audioUrl).toBe('https://convex.cloud/storage/audio_1.wav');
 
-    // Stored BE history stays lightweight without media blobs
+    // Listed BE cards expose cloud storage URLs without inline base64 blobs
     const listed = await getMinedCards();
     expect(listed).toHaveLength(1);
+    expect(listed[0].screenshotUrl).toBe('https://convex.cloud/storage/shot_1.webp');
+    expect(listed[0].audioUrl).toBe('https://convex.cloud/storage/audio_1.wav');
     expect(listed[0].audioBase64).toBeUndefined();
     expect(listed[0].screenshotDataUrl).toBeUndefined();
     expect(await getMinedCardCount()).toBe(1);
