@@ -139,6 +139,26 @@ export async function getVocabMap(forceRefresh = false): Promise<Record<string, 
   return {};
 }
 
+export async function getVocabStats(): Promise<{ known: number; learning: number; ignored: number; total: number }> {
+  const empty = { known: 0, learning: 0, ignored: 0, total: 0 };
+  if (!hasChromeRuntimeMessaging()) return empty;
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return empty;
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'VOCAB_GET_STATS',
+    } satisfies ExtensionMessage)) as
+      | { ok: boolean; stats?: { known: number; learning: number; ignored: number; total: number } }
+      | undefined;
+    if (res?.ok && res.stats) {
+      return res.stats;
+    }
+  } catch {
+    // Background worker unavailable
+  }
+  return empty;
+}
+
 /**
  * Updates a word's status directly in the Convex backend (and updates the in-memory cache).
  */

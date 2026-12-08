@@ -1062,6 +1062,25 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
         }
       }
 
+      case 'VOCAB_GET_STATS': {
+        try {
+          const vocabMap = await getCloudVocabCached(false);
+          let known = 0;
+          let learning = 0;
+          let ignored = 0;
+          if (vocabMap) {
+            for (const entry of Object.values(vocabMap)) {
+              if (entry.status === 'known') known++;
+              else if (entry.status === 'learning') learning++;
+              else if (entry.status === 'ignored') ignored++;
+            }
+          }
+          return { ok: true, stats: { known, learning, ignored, total: known + learning + ignored } };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
       case 'VOCAB_SET_STATUS': {
         try {
           const currentMap = await getCloudVocabCached(false);

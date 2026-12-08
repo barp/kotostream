@@ -2,7 +2,7 @@ import { api } from '../../convex/_generated/api';
 import type { VocabEntry } from '../types';
 import { getAuthenticatedConvexHttpClient } from './convex-auth';
 
-const PAGE_SIZE = 1000;
+const PAGE_SIZE = 4000;
 const BULK_BATCH_SIZE = 250;
 
 export interface CloudBulkSyncResult {

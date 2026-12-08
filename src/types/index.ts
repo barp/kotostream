@@ -381,6 +381,7 @@ export type ExtensionMessage =
   | { type: 'BATCH_TRANSCRIBE_CHUNK'; audioBase64: string; mimeType: string; chunkOffsetSec: number }
   | { type: 'OPEN_DASHBOARD'; tab?: 'vocab' | 'subtitles' | 'settings' | 'playground' }
   | { type: 'VOCAB_GET_MAP'; forceRefresh?: boolean }
+  | { type: 'VOCAB_GET_STATS' }
   | {
       type: 'VOCAB_SET_STATUS';
       word: string;

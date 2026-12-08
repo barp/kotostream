@@ -6,7 +6,7 @@ import type {
   JimakuEntry,
   JimakuFile,
 } from '../types';
-import { getMinedCards, getSettings, getVocabMap, saveSettings, saveSubtitleTrack } from '../core/storage';
+import { getMinedCards, getSettings, getVocabStats, saveSettings, saveSubtitleTrack } from '../core/storage';
 import { parseMediaTitle } from '../core/title-parser';
 import { parseSubtitleFile } from '../core/subtitle-parser';
 import {
@@ -273,13 +273,28 @@ export const Popup: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
+
+    const loadVocabStats = async () => {
+      const vocabStats = await getVocabStats();
+      if (cancelled) return;
+      setStats((prev) => ({
+        ...prev,
+        known: vocabStats.known,
+        learning: vocabStats.learning,
+      }));
+    };
+
     const load = async () => {
-      const [tabs, loadedSettings, vocab, cards] = await Promise.all([
+      // Load vocab stats asynchronously so popup paint and controls are never blocked by BE fetches
+      void loadVocabStats();
+
+      const [tabs, loadedSettings, cards] = await Promise.all([
         chrome.tabs.query({ active: true, currentWindow: true }),
         getSettings(),
-        getVocabMap(),
         getMinedCards(),
       ]);
+      if (cancelled) return;
 
       const activeTab = tabs[0];
       activeTabIdRef.current = activeTab?.id;
@@ -288,19 +303,14 @@ export const Popup: React.FC = () => {
       setTabUrl(activeTab?.url ?? '');
       setSiteLabel(detectSiteLabel(activeTab?.url));
       setSettings(loadedSettings);
-
-      const entries = Object.values(vocab);
-      setStats({
-        known: entries.filter((e) => e.status === 'known').length,
-        learning: entries.filter((e) => e.status === 'learning').length,
-        mined: cards.length,
-      });
+      setStats((prev) => ({ ...prev, mined: cards.length }));
 
       const capRes = (await chrome.runtime
         .sendMessage({
           type: 'GET_CAPTURE_STATE',
         } satisfies ExtensionMessage)
         .catch(() => undefined)) as { state?: CaptureState; activeTabId?: number | null } | undefined;
+      if (cancelled) return;
       if (capRes?.state) {
         setCaptureState(capRes.state);
         setCaptureTabId(capRes.activeTabId ?? ('tabId' in capRes.state ? capRes.state.tabId : null));
@@ -328,10 +338,15 @@ export const Popup: React.FC = () => {
         if (msg.tabId === undefined || msg.tabId === activeTabIdRef.current) {
           setLastSubtitle(msg.subtitle.text);
         }
+      } else if (msg.type === 'VOCAB_UPDATED') {
+        void loadVocabStats();
       }
     };
     chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
+    return () => {
+      cancelled = true;
+      chrome.runtime.onMessage.removeListener(listener);
+    };
   }, []);
 
   const isRestrictedTab = isRestrictedTabUrl(tabUrl);
