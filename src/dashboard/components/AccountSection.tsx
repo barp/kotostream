@@ -167,7 +167,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
 
   return (
     <div className="panel" id="ks-sec-account">
-      <h2>KotoStream Account (Convex Backend)</h2>
+      <h2>KotoStream Account</h2>
       <p className="panel-desc">
         Sign in to route AI translations and speech-to-text through your Convex backend without entering an OpenRouter key in the extension.
       </p>
