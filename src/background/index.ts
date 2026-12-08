@@ -1,10 +1,16 @@
 import type { CaptureState, DictionaryEntry, ExtensionMessage, MinedCard, SubtitleLine, VocabEntry, WordStatus } from '../types';
 import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '../core/storage';
 import { getStoredConvexAuth } from '../core/convex-auth';
-import { bulkSyncCloudVocab, fetchCloudVocabMap, upsertCloudVocabEntry } from '../core/cloud-vocab';
+import {
+  bulkSyncCloudVocab,
+  fetchCloudVocabMap,
+  fetchCloudVocabStats,
+  upsertCloudVocabEntry,
+} from '../core/cloud-vocab';
 import {
   createCloudMinedCard,
   deleteCloudMinedCard,
+  fetchCloudMinedCardCount,
   fetchCloudMinedCards,
   markCloudCardSentToAnki,
 } from '../core/cloud-cards';
@@ -1099,18 +1105,19 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_GET_STATS': {
         try {
-          const vocabMap = await getCloudVocabCached(false);
-          let known = 0;
-          let learning = 0;
-          let ignored = 0;
-          if (vocabMap) {
-            for (const entry of Object.values(vocabMap)) {
+          if (cloudVocabCache !== null) {
+            let known = 0;
+            let learning = 0;
+            let ignored = 0;
+            for (const entry of Object.values(cloudVocabCache)) {
               if (entry.status === 'known') known++;
               else if (entry.status === 'learning') learning++;
               else if (entry.status === 'ignored') ignored++;
             }
+            return { ok: true, stats: { known, learning, ignored, total: known + learning + ignored } };
           }
-          return { ok: true, stats: { known, learning, ignored, total: known + learning + ignored } };
+          const stats = await fetchCloudVocabStats();
+          return { ok: true, stats };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -1217,8 +1224,11 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'CARDS_GET_COUNT': {
         try {
-          const cards = await getCloudCardsCached(false);
-          return { ok: true, count: cards?.length ?? 0 };
+          if (cloudCardsCache !== null) {
+            return { ok: true, count: cloudCardsCache.length };
+          }
+          const count = await fetchCloudMinedCardCount();
+          return { ok: true, count };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }

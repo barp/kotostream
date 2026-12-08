@@ -11,6 +11,24 @@ export interface CloudBulkSyncResult {
   skipped: number;
 }
 
+export interface CloudVocabStats {
+  known: number;
+  learning: number;
+  ignored: number;
+  total: number;
+}
+
+/**
+ * Fetches O(log n) vocabulary status counts from Convex's @convex-dev/aggregate component.
+ */
+export async function fetchCloudVocabStats(): Promise<CloudVocabStats> {
+  const client = await getAuthenticatedConvexHttpClient();
+  if (!client) {
+    return { known: 0, learning: 0, ignored: 0, total: 0 };
+  }
+  return client.query(api.vocab.getStats, {});
+}
+
 /**
  * Fetches the signed-in user's full vocabulary map from Convex using pagination.
  * Returns `null` if the user is not signed in or Convex is not configured.

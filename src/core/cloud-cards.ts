@@ -108,6 +108,15 @@ async function uploadCardMedia(
 }
 
 /**
+ * Fetches O(log n) mined card count from Convex's @convex-dev/aggregate component.
+ */
+export async function fetchCloudMinedCardCount(): Promise<number> {
+  const client = await getAuthenticatedConvexHttpClient();
+  if (!client) return 0;
+  return client.query(api.cards.count, {});
+}
+
+/**
  * Fetches the signed-in user's mined cards (newest first) from Convex using pagination.
  * Returns `null` if signed out or Convex is not configured.
  */

@@ -1,6 +1,8 @@
 import { paginationOptsValidator } from 'convex/server';
 import { ConvexError, v } from 'convex/values';
-import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internal } from './_generated/api';
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { applyUserStatsDelta, getUserStats } from './lib/userStats';
 import { wordStatusValidator } from './schema';
 import { getEffectivePlan, getPlanLimits } from './lib/plans';
 
@@ -30,6 +32,35 @@ async function requireSyncCapableUser(ctx: QueryCtx | MutationCtx) {
 
   return user;
 }
+
+/**
+ * O(1) per-user vocabulary status counts from the userStats counter document.
+ */
+export const getStats = query({
+  args: {},
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      return { known: 0, learning: 0, ignored: 0, total: 0 };
+    }
+
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_token', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique();
+    if (!user) {
+      return { known: 0, learning: 0, ignored: 0, total: 0 };
+    }
+
+    const stats = await getUserStats(ctx, user._id);
+    return {
+      known: stats.known,
+      learning: stats.learning,
+      ignored: stats.ignored,
+      total: stats.total,
+    };
+  },
+});
 
 /**
  * Paginated vocabulary list for syncing large wordlists (10k+ words) safely within Convex limits.
@@ -125,10 +156,17 @@ export const upsert = mutation({
         encounters: Math.max(existing.encounters, args.encounters ?? existing.encounters),
         updatedAt: nextUpdatedAt,
       });
+      if (existing.status !== args.status) {
+        await applyUserStatsDelta(ctx, user._id, {
+          known: (args.status === 'known' ? 1 : 0) - (existing.status === 'known' ? 1 : 0),
+          learning: (args.status === 'learning' ? 1 : 0) - (existing.status === 'learning' ? 1 : 0),
+          ignored: (args.status === 'ignored' ? 1 : 0) - (existing.status === 'ignored' ? 1 : 0),
+        });
+      }
       return existing._id;
     }
 
-    return ctx.db.insert('vocabEntries', {
+    const insertedId = await ctx.db.insert('vocabEntries', {
       userId: user._id,
       word,
       reading: args.reading,
@@ -138,6 +176,12 @@ export const upsert = mutation({
       firstSeenAt: args.firstSeenAt ?? now,
       updatedAt: args.updatedAt ?? now,
     });
+    await applyUserStatsDelta(ctx, user._id, {
+      known: args.status === 'known' ? 1 : 0,
+      learning: args.status === 'learning' ? 1 : 0,
+      ignored: args.status === 'ignored' ? 1 : 0,
+    });
+    return insertedId;
   },
 });
 
@@ -167,6 +211,9 @@ export const bulkSync = mutation({
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
+    let knownDelta = 0;
+    let learningDelta = 0;
+    let ignoredDelta = 0;
 
     for (const entry of entries) {
       const word = entry.word.trim();
@@ -189,6 +236,14 @@ export const bulkSync = mutation({
             encounters: Math.max(existing.encounters, entry.encounters),
             updatedAt: entry.updatedAt,
           });
+          if (existing.status !== entry.status) {
+            if (existing.status === 'known') knownDelta--;
+            else if (existing.status === 'learning') learningDelta--;
+            else if (existing.status === 'ignored') ignoredDelta--;
+            if (entry.status === 'known') knownDelta++;
+            else if (entry.status === 'learning') learningDelta++;
+            else if (entry.status === 'ignored') ignoredDelta++;
+          }
           updated++;
         } else {
           skipped++;
@@ -204,10 +259,102 @@ export const bulkSync = mutation({
           firstSeenAt: entry.firstSeenAt,
           updatedAt: entry.updatedAt,
         });
+        if (entry.status === 'known') knownDelta++;
+        else if (entry.status === 'learning') learningDelta++;
+        else if (entry.status === 'ignored') ignoredDelta++;
         inserted++;
       }
     }
 
+    await applyUserStatsDelta(ctx, user._id, {
+      known: knownDelta,
+      learning: learningDelta,
+      ignored: ignoredDelta,
+    });
+
     return { inserted, updated, skipped };
+  },
+});
+
+/**
+ * Recomputes userStats counters from existing vocabEntries + minedCards in lightweight 1000-row batches.
+ */
+export const recomputeUserStatsBatch = internalMutation({
+  args: {
+    phase: v.optional(v.union(v.literal('reset'), v.literal('vocab'), v.literal('cards'))),
+    cursor: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const phase = args.phase ?? 'reset';
+
+    if (phase === 'reset') {
+      const existingStats = await ctx.db.query('userStats').take(500);
+      for (const doc of existingStats) {
+        await ctx.db.patch(doc._id, {
+          knownCount: 0,
+          learningCount: 0,
+          ignoredCount: 0,
+          minedCardsCount: 0,
+          updatedAt: Date.now(),
+        });
+      }
+      await ctx.scheduler.runAfter(0, internal.vocab.recomputeUserStatsBatch, {
+        phase: 'vocab',
+        cursor: null,
+      });
+      return { phase: 'reset', processed: existingStats.length, isDone: false };
+    }
+
+    if (phase === 'vocab') {
+      const page = await ctx.db
+        .query('vocabEntries')
+        .paginate({ numItems: 1000, cursor: args.cursor ?? null });
+
+      const deltas = new Map<string, { known: number; learning: number; ignored: number }>();
+      for (const doc of page.page) {
+        const key = doc.userId;
+        const cur = deltas.get(key) ?? { known: 0, learning: 0, ignored: 0 };
+        if (doc.status === 'known') cur.known++;
+        else if (doc.status === 'learning') cur.learning++;
+        else if (doc.status === 'ignored') cur.ignored++;
+        deltas.set(key, cur);
+      }
+      for (const [userId, d] of deltas) {
+        await applyUserStatsDelta(ctx, userId as typeof page.page[number]['userId'], d);
+      }
+
+      if (!page.isDone && page.continueCursor) {
+        await ctx.scheduler.runAfter(0, internal.vocab.recomputeUserStatsBatch, {
+          phase: 'vocab',
+          cursor: page.continueCursor,
+        });
+      } else {
+        await ctx.scheduler.runAfter(0, internal.vocab.recomputeUserStatsBatch, {
+          phase: 'cards',
+          cursor: null,
+        });
+      }
+      return { phase: 'vocab', processed: page.page.length, isDone: false };
+    }
+
+    const page = await ctx.db
+      .query('minedCards')
+      .paginate({ numItems: 1000, cursor: args.cursor ?? null });
+
+    const cardDeltas = new Map<string, number>();
+    for (const doc of page.page) {
+      cardDeltas.set(doc.userId, (cardDeltas.get(doc.userId) ?? 0) + 1);
+    }
+    for (const [userId, count] of cardDeltas) {
+      await applyUserStatsDelta(ctx, userId as typeof page.page[number]['userId'], { minedCards: count });
+    }
+
+    if (!page.isDone && page.continueCursor) {
+      await ctx.scheduler.runAfter(0, internal.vocab.recomputeUserStatsBatch, {
+        phase: 'cards',
+        cursor: page.continueCursor,
+      });
+    }
+    return { phase: 'cards', processed: page.page.length, isDone: page.isDone };
   },
 });

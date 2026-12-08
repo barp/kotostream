@@ -95,4 +95,13 @@ export default defineSchema({
     windowStartMs: v.number(),
     count: v.number(),
   }).index('by_key', ['key']),
+
+  userStats: defineTable({
+    userId: v.id('users'),
+    knownCount: v.number(),
+    learningCount: v.number(),
+    ignoredCount: v.number(),
+    minedCardsCount: v.number(),
+    updatedAt: v.number(),
+  }).index('by_user', ['userId']),
 });

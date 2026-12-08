@@ -16,6 +16,7 @@ import type * as http from "../http.js";
 import type * as internal_ from "../internal.js";
 import type * as lib_aiHelpers from "../lib/aiHelpers.js";
 import type * as lib_plans from "../lib/plans.js";
+import type * as lib_userStats from "../lib/userStats.js";
 import type * as stt from "../stt.js";
 import type * as translate from "../translate.js";
 import type * as vocab from "../vocab.js";
@@ -35,6 +36,7 @@ declare const fullApi: ApiFromModules<{
   internal: typeof internal_;
   "lib/aiHelpers": typeof lib_aiHelpers;
   "lib/plans": typeof lib_plans;
+  "lib/userStats": typeof lib_userStats;
   stt: typeof stt;
   translate: typeof translate;
   vocab: typeof vocab;

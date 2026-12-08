@@ -1,6 +1,7 @@
 import { paginationOptsValidator } from 'convex/server';
 import { ConvexError, v } from 'convex/values';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { applyUserStatsDelta, getUserStats } from './lib/userStats';
 
 const cardTypeValidator = v.union(v.literal('word'), v.literal('sentence'), v.literal('audio_sentence'));
 const screenshotFormatValidator = v.union(v.literal('webp'), v.literal('jpeg'), v.literal('png'));
@@ -22,6 +23,26 @@ async function requireUser(ctx: QueryCtx | MutationCtx) {
 
   return user;
 }
+
+/**
+ * O(1) mined card count for the signed-in user from the userStats counter document.
+ */
+export const count = query({
+  args: {},
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return 0;
+
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_token', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique();
+    if (!user) return 0;
+
+    const stats = await getUserStats(ctx, user._id);
+    return stats.minedCards;
+  },
+});
 
 /**
  * Generates a short-lived Convex File Storage upload URL for card screenshots/audio.
@@ -130,6 +151,8 @@ export const create = mutation({
       createdAt,
     });
 
+    await applyUserStatsDelta(ctx, user._id, { minedCards: 1 });
+
     const screenshotUrl = args.screenshotStorageId
       ? (await ctx.storage.getUrl(args.screenshotStorageId)) ?? undefined
       : undefined;
@@ -184,6 +207,7 @@ export const remove = mutation({
     if (existing.audioStorageId) {
       await ctx.storage.delete(existing.audioStorageId);
     }
+    await applyUserStatsDelta(ctx, user._id, { minedCards: -1 });
     await ctx.db.delete(args.id);
     return { deleted: true };
   },
