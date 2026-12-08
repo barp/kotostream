@@ -1,7 +1,14 @@
-import type { CaptureState, DictionaryEntry, ExtensionMessage, SubtitleLine, VocabEntry, WordStatus } from '../types';
+import type { CaptureState, DictionaryEntry, ExtensionMessage, MinedCard, SubtitleLine, VocabEntry, WordStatus } from '../types';
 import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '../core/storage';
 import { getStoredConvexAuth } from '../core/convex-auth';
 import { bulkSyncCloudVocab, fetchCloudVocabMap, upsertCloudVocabEntry } from '../core/cloud-vocab';
+import {
+  bulkImportCloudMinedCards,
+  createCloudMinedCard,
+  deleteCloudMinedCard,
+  fetchCloudMinedCards,
+  markCloudCardSentToAnki,
+} from '../core/cloud-cards';
 import { lookupLocal, lookupOnJisho } from '../core/dictionary';
 import { invokeAnkiConnect } from '../core/anki';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
@@ -16,6 +23,52 @@ void getMeCabTokenizer().catch(() => {});
 if (chrome.storage?.local?.remove) {
   void chrome.storage.local.remove('kotostream_vocab').catch(() => {});
 }
+
+let legacyCardsMigrationPromise: Promise<void> | null = null;
+
+/**
+ * One-time automatic migration: uploads any existing local `kotostream_cards` to Convex Cloud,
+ * then deletes `kotostream_cards` and all `kotostream_card_media_*` keys from chrome.storage.local.
+ */
+async function migrateLegacyLocalCardsIfNeeded(): Promise<void> {
+  if (!chrome.storage?.local?.get || !chrome.storage?.local?.remove) return;
+  if (legacyCardsMigrationPromise) return legacyCardsMigrationPromise;
+
+  legacyCardsMigrationPromise = (async () => {
+    const all = await chrome.storage.local.get(null);
+    const localCards = Array.isArray(all.kotostream_cards) ? (all.kotostream_cards as MinedCard[]) : [];
+    const mediaKeys = Object.keys(all).filter((k) => k.startsWith('kotostream_card_media_'));
+    const hasCardsKey = Object.prototype.hasOwnProperty.call(all, 'kotostream_cards');
+
+    if (!hasCardsKey && mediaKeys.length === 0) return;
+
+    if (localCards.length > 0) {
+      const auth = await getStoredConvexAuth();
+      if (!auth?.sessionToken) {
+        // Wait until the user is signed in before migrating and deleting local cards
+        return;
+      }
+      await bulkImportCloudMinedCards(localCards);
+    }
+
+    const keysToRemove = [...(hasCardsKey ? ['kotostream_cards'] : []), ...mediaKeys];
+    if (keysToRemove.length > 0) {
+      await chrome.storage.local.remove(keysToRemove);
+    }
+    cloudCardsCache = null;
+    broadcastCardsUpdated();
+  })()
+    .catch((err) => {
+      console.warn('[KotoStream] Legacy mined cards migration deferred:', err);
+    })
+    .finally(() => {
+      legacyCardsMigrationPromise = null;
+    });
+
+  return legacyCardsMigrationPromise;
+}
+
+void migrateLegacyLocalCardsIfNeeded();
 
 function syncActionBadge(enabled: boolean) {
   if (!chrome.action) return;
@@ -59,6 +112,39 @@ void getSettings().then((s) => syncActionBadge(s.enabled));
 
 let cloudVocabCache: Record<string, VocabEntry> | null = null;
 let cloudVocabLoadPromise: Promise<Record<string, VocabEntry> | null> | null = null;
+let cloudCardsCache: MinedCard[] | null = null;
+let cloudCardsLoadPromise: Promise<MinedCard[] | null> | null = null;
+
+function broadcastCardsUpdated() {
+  const msg: ExtensionMessage = { type: 'CARDS_UPDATED' };
+  chrome.runtime.sendMessage(msg).catch(() => {});
+}
+
+async function getCloudCardsCached(forceRefresh = false): Promise<MinedCard[] | null> {
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    cloudCardsCache = null;
+    return null;
+  }
+  await migrateLegacyLocalCardsIfNeeded();
+  if (!forceRefresh && cloudCardsCache !== null) {
+    return cloudCardsCache;
+  }
+  if (!forceRefresh && cloudCardsLoadPromise) {
+    return cloudCardsLoadPromise;
+  }
+
+  cloudCardsLoadPromise = fetchCloudMinedCards()
+    .then((cards) => {
+      cloudCardsCache = cards;
+      return cards;
+    })
+    .finally(() => {
+      cloudCardsLoadPromise = null;
+    });
+
+  return cloudCardsLoadPromise;
+}
 
 async function broadcastVocabUpdated() {
   const msg: ExtensionMessage = { type: 'VOCAB_UPDATED' };
@@ -103,7 +189,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   if (changes.kotostream_convex_auth) {
     cloudVocabCache = null;
+    cloudCardsCache = null;
+    void migrateLegacyLocalCardsIfNeeded();
     void broadcastVocabUpdated();
+    broadcastCardsUpdated();
   }
   if (!changes.kotostream_settings) return;
   void getSettings().then((s) => {
@@ -1169,6 +1258,67 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
         cloudVocabCache = null;
         void broadcastVocabUpdated();
         return { ok: true };
+      }
+
+      case 'CARDS_GET_LIST': {
+        try {
+          const cards = await getCloudCardsCached(Boolean(message.forceRefresh));
+          return { ok: true, cards: cards ?? [] };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'CARDS_GET_COUNT': {
+        try {
+          const cards = await getCloudCardsCached(false);
+          return { ok: true, count: cards?.length ?? 0 };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'CARDS_CREATE': {
+        try {
+          const created = await createCloudMinedCard(message.card);
+          if (cloudCardsCache) {
+            cloudCardsCache = [created, ...cloudCardsCache];
+          }
+          broadcastCardsUpdated();
+          return { ok: true, card: created };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'CARDS_MARK_ANKI_SENT': {
+        try {
+          const updated = await markCloudCardSentToAnki(message.cardId, message.ankiNoteId);
+          if (updated && cloudCardsCache) {
+            cloudCardsCache = cloudCardsCache.map((c) =>
+              c.id === message.cardId
+                ? { ...c, ankiNoteId: updated.ankiNoteId, ankiSentAt: updated.ankiSentAt }
+                : c
+            );
+          }
+          broadcastCardsUpdated();
+          return { ok: true, updated };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'CARDS_DELETE': {
+        try {
+          const deleted = await deleteCloudMinedCard(message.cardId);
+          if (deleted && cloudCardsCache) {
+            cloudCardsCache = cloudCardsCache.filter((c) => c.id !== message.cardId);
+          }
+          broadcastCardsUpdated();
+          return { ok: true, deleted };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
       }
 
       default:

@@ -6,7 +6,7 @@ import type {
   JimakuEntry,
   JimakuFile,
 } from '../types';
-import { getMinedCards, getSettings, getVocabStats, saveSettings, saveSubtitleTrack } from '../core/storage';
+import { getMinedCardCount, getSettings, getVocabStats, saveSettings, saveSubtitleTrack } from '../core/storage';
 import { parseMediaTitle } from '../core/title-parser';
 import { parseSubtitleFile } from '../core/subtitle-parser';
 import {
@@ -275,24 +275,23 @@ export const Popup: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
 
-    const loadVocabStats = async () => {
-      const vocabStats = await getVocabStats();
+    const loadCloudStats = async () => {
+      const [vocabStats, minedCount] = await Promise.all([getVocabStats(), getMinedCardCount()]);
       if (cancelled) return;
-      setStats((prev) => ({
-        ...prev,
+      setStats({
         known: vocabStats.known,
         learning: vocabStats.learning,
-      }));
+        mined: minedCount,
+      });
     };
 
     const load = async () => {
-      // Load vocab stats asynchronously so popup paint and controls are never blocked by BE fetches
-      void loadVocabStats();
+      // Load vocab & card counts asynchronously so popup paint and controls are never blocked by BE fetches
+      void loadCloudStats();
 
-      const [tabs, loadedSettings, cards] = await Promise.all([
+      const [tabs, loadedSettings] = await Promise.all([
         chrome.tabs.query({ active: true, currentWindow: true }),
         getSettings(),
-        getMinedCards(),
       ]);
       if (cancelled) return;
 
@@ -303,7 +302,6 @@ export const Popup: React.FC = () => {
       setTabUrl(activeTab?.url ?? '');
       setSiteLabel(detectSiteLabel(activeTab?.url));
       setSettings(loadedSettings);
-      setStats((prev) => ({ ...prev, mined: cards.length }));
 
       const capRes = (await chrome.runtime
         .sendMessage({
@@ -338,8 +336,8 @@ export const Popup: React.FC = () => {
         if (msg.tabId === undefined || msg.tabId === activeTabIdRef.current) {
           setLastSubtitle(msg.subtitle.text);
         }
-      } else if (msg.type === 'VOCAB_UPDATED') {
-        void loadVocabStats();
+      } else if (msg.type === 'VOCAB_UPDATED' || msg.type === 'CARDS_UPDATED') {
+        void loadCloudStats();
       }
     };
     chrome.runtime.onMessage.addListener(listener);

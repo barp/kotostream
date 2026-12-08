@@ -12,17 +12,9 @@ import { getStoredConvexAuth } from './convex-auth';
 
 const STORAGE_KEYS = {
   SETTINGS: 'kotostream_settings',
-  CARDS: 'kotostream_cards',
   DICT_CACHE: 'kotostream_dict_cache',
   SUBTITLE_LIBRARY: 'kotostream_subtitle_library',
 } as const;
-
-const CARD_MEDIA_PREFIX = 'kotostream_card_media_';
-
-export interface CardMedia {
-  audioBase64?: string;
-  screenshotDataUrl?: string;
-}
 
 const MAX_DICT_CACHE_ENTRIES = 600;
 
@@ -266,142 +258,130 @@ export async function bulkImportVocabEntries(entries: BulkVocabEntry[]): Promise
   }
 }
 
-function cardMediaKey(cardId: string): string {
-  return `${CARD_MEDIA_PREFIX}${cardId}`;
-}
-
-function stripCardMedia(card: MinedCard): MinedCard {
-  const { audioBase64, screenshotDataUrl, ...meta } = card;
-  return {
-    ...meta,
-    hasAudio: Boolean(meta.hasAudio || audioBase64),
-    hasScreenshot: Boolean(meta.hasScreenshot || screenshotDataUrl),
-  };
-}
-
-export async function getCardMedia(cardId: string): Promise<CardMedia> {
-  return storageGet<CardMedia>(cardMediaKey(cardId), {});
-}
-
-export async function hydrateMinedCard(card: MinedCard): Promise<MinedCard> {
-  if (
-    (!card.hasAudio || card.audioBase64) &&
-    (!card.hasScreenshot || card.screenshotDataUrl)
-  ) {
-    return card;
+/**
+ * Reads mined card history exclusively from the Convex backend (cached in background memory only).
+ */
+export async function getMinedCards(forceRefresh = false): Promise<MinedCard[]> {
+  if (!hasChromeRuntimeMessaging()) return [];
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return [];
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'CARDS_GET_LIST',
+      forceRefresh,
+    } satisfies ExtensionMessage)) as { ok: boolean; cards?: MinedCard[] } | undefined;
+    if (res?.ok && Array.isArray(res.cards)) {
+      return res.cards;
+    }
+  } catch {
+    // Background worker unavailable
   }
-  const media = await getCardMedia(card.id);
-  return {
-    ...card,
-    audioBase64: card.audioBase64 ?? media.audioBase64,
-    screenshotDataUrl: card.screenshotDataUrl ?? media.screenshotDataUrl,
-  };
+  return [];
 }
 
-export async function getMinedCards(): Promise<MinedCard[]> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  return cards.map((card) => ({
-    ...card,
-    hasAudio: Boolean(card.hasAudio || card.audioBase64),
-    hasScreenshot: Boolean(card.hasScreenshot || card.screenshotDataUrl),
-  }));
+/**
+ * Lightweight count of mined cards for the popup without transferring the full list.
+ */
+export async function getMinedCardCount(): Promise<number> {
+  if (!hasChromeRuntimeMessaging()) return 0;
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return 0;
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'CARDS_GET_COUNT',
+    } satisfies ExtensionMessage)) as { ok: boolean; count?: number } | undefined;
+    if (res?.ok && typeof res.count === 'number') {
+      return res.count;
+    }
+  } catch {
+    // Background worker unavailable
+  }
+  return 0;
 }
 
+/**
+ * Records a lightweight mined card in Convex Cloud (no media blobs persisted).
+ * Returns the card with the caller's transient audio/screenshot fields intact so immediate
+ * AnkiConnect export at mine time can still include them.
+ */
 export async function addMinedCard(
   cardInput: Omit<MinedCard, 'id' | 'createdAt'>
 ): Promise<MinedCard> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  const now = Date.now();
-  const card: MinedCard = {
-    ...cardInput,
-    hasAudio: Boolean(cardInput.hasAudio || cardInput.audioBase64),
-    hasScreenshot: Boolean(cardInput.hasScreenshot || cardInput.screenshotDataUrl),
-    id: `card_${now}_${Math.random().toString(36).slice(2, 7)}`,
-    createdAt: now,
-  };
-
-  // Store full-quality media (48kHz stereo WAV / WebP screenshot) under a dedicated per-card key
-  // so listing/counting/updating kotostream_cards stays fast and lightweight.
-  if (card.audioBase64 || card.screenshotDataUrl) {
-    const media: CardMedia = {};
-    if (card.audioBase64) media.audioBase64 = card.audioBase64;
-    if (card.screenshotDataUrl) media.screenshotDataUrl = card.screenshotDataUrl;
-    await storageSet({ [cardMediaKey(card.id)]: media });
+  if (!hasChromeRuntimeMessaging()) {
+    throw new Error('Sign in to KotoStream Cloud to save mined cards.');
+  }
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    throw new Error('Sign in to KotoStream Cloud to save mined cards.');
   }
 
-  // Strip heavy media blobs from the index array (also migrates any legacy inline media entries on write)
-  cards.unshift(stripCardMedia(card));
-  await storageSet({ [STORAGE_KEYS.CARDS]: cards });
+  const res = (await chrome.runtime.sendMessage({
+    type: 'CARDS_CREATE',
+    card: {
+      word: cardInput.word,
+      surfaceWord: cardInput.surfaceWord,
+      reading: cardInput.reading,
+      meaning: cardInput.meaning,
+      sentence: cardInput.sentence,
+      translation: cardInput.translation,
+      notes: cardInput.notes,
+      cardType: cardInput.cardType,
+      sourceTitle: cardInput.sourceTitle,
+      sourceUrl: cardInput.sourceUrl,
+      ankiNoteId: cardInput.ankiNoteId,
+      ankiSentAt: cardInput.ankiSentAt,
+    },
+  } satisfies ExtensionMessage)) as { ok: boolean; card?: MinedCard; error?: string } | undefined;
 
-  // Also ensure the word is marked as learning in Convex Cloud vocab tracker (best-effort if signed out)
+  if (!res?.ok || !res.card) {
+    throw new Error(res?.error || 'Failed to save mined card to Convex Cloud.');
+  }
+
+  // Also ensure the word is marked as learning in Convex Cloud vocab tracker
   try {
-    await setWordStatus(card.word, 'learning', {
-      reading: card.reading,
-      meaning: card.meaning,
+    await setWordStatus(res.card.word, 'learning', {
+      reading: res.card.reading,
+      meaning: res.card.meaning,
     });
   } catch {
-    // Ignore when signed out or offline
+    // Best-effort
   }
 
-  return card;
-}
-
-export async function updateMinedCard(updated: MinedCard): Promise<void> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  const idx = cards.findIndex((c) => c.id === updated.id);
-  if (idx >= 0) {
-    if (updated.audioBase64 || updated.screenshotDataUrl) {
-      const existingMedia = await getCardMedia(updated.id);
-      const nextMedia: CardMedia = {
-        audioBase64: updated.audioBase64 ?? existingMedia.audioBase64,
-        screenshotDataUrl: updated.screenshotDataUrl ?? existingMedia.screenshotDataUrl,
-      };
-      await storageSet({ [cardMediaKey(updated.id)]: nextMedia });
-    }
-    cards[idx] = stripCardMedia(updated);
-    await storageSet({ [STORAGE_KEYS.CARDS]: cards });
-  }
+  // Return transient media fields in memory so immediate Anki export can attach them
+  return {
+    ...res.card,
+    audioBase64: cardInput.audioBase64,
+    audioMimeType: cardInput.audioMimeType,
+    screenshotDataUrl: cardInput.screenshotDataUrl,
+    screenshotFormat: cardInput.screenshotFormat,
+  };
 }
 
 export async function markCardSentToAnki(
   cardId: string,
   ankiNoteId?: number
-): Promise<MinedCard | null> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  const idx = cards.findIndex((c) => c.id === cardId);
-  if (idx < 0) return null;
-  const updated: MinedCard = {
-    ...cards[idx],
-    ...(ankiNoteId !== undefined ? { ankiNoteId } : {}),
-    ankiSentAt: Date.now(),
-  };
-  cards[idx] = stripCardMedia(updated);
-  await storageSet({ [STORAGE_KEYS.CARDS]: cards });
-  return cards[idx];
-}
-
-export async function markAllCardsSentToAnki(): Promise<number> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  const now = Date.now();
-  let updatedCount = 0;
-  const next = cards.map((card) => {
-    if (card.ankiNoteId || card.ankiSentAt) return card;
-    updatedCount++;
-    return stripCardMedia({ ...card, ankiSentAt: now });
-  });
-  if (updatedCount > 0) {
-    await storageSet({ [STORAGE_KEYS.CARDS]: next });
-  }
-  return updatedCount;
+): Promise<void> {
+  if (!hasChromeRuntimeMessaging()) return;
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return;
+  await chrome.runtime.sendMessage({
+    type: 'CARDS_MARK_ANKI_SENT',
+    cardId,
+    ankiNoteId,
+  } satisfies ExtensionMessage);
 }
 
 export async function deleteMinedCard(cardId: string): Promise<void> {
-  const cards = await storageGet<MinedCard[]>(STORAGE_KEYS.CARDS, []);
-  const filtered = cards.filter((c) => c.id !== cardId);
-  await Promise.all([
-    storageSet({ [STORAGE_KEYS.CARDS]: filtered }),
-    storageRemove(cardMediaKey(cardId)),
-  ]);
+  if (!hasChromeRuntimeMessaging()) return;
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return;
+  const res = (await chrome.runtime.sendMessage({
+    type: 'CARDS_DELETE',
+    cardId,
+  } satisfies ExtensionMessage)) as { ok: boolean; error?: string } | undefined;
+  if (!res?.ok) {
+    throw new Error(res?.error || 'Failed to delete mined card.');
+  }
 }
 
 export async function getDictCache(): Promise<Record<string, DictionaryEntry>> {

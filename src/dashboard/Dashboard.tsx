@@ -167,7 +167,6 @@ export const Dashboard: React.FC = () => {
     const onChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
       if (areaName !== 'local') return;
       if (
-        changes.kotostream_cards ||
         changes.kotostream_convex_auth ||
         changes.kotostream_subtitle_library ||
         changes.kotostream_settings
@@ -182,7 +181,7 @@ export const Dashboard: React.FC = () => {
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
     const onMessage = (message: { type?: string }) => {
-      if (message?.type === 'VOCAB_UPDATED') {
+      if (message?.type === 'VOCAB_UPDATED' || message?.type === 'CARDS_UPDATED') {
         void reloadAll();
       }
     };

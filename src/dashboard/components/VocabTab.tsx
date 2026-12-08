@@ -3,14 +3,9 @@ import type { AppSettings, MinedCard, VocabEntry, WordStatus } from '../../types
 import {
   bulkImportVocabEntries,
   deleteMinedCard,
-  getCardMedia,
   getVocabMap,
-  hydrateMinedCard,
-  markAllCardsSentToAnki,
-  markCardSentToAnki,
   setWordStatus,
 } from '../../core/storage';
-import { exportCardsToTsv, exportCardToAnki, testAnkiConnection } from '../../core/anki';
 import {
   type ImportableStatus,
   type MigakuImportEntry,
@@ -18,7 +13,7 @@ import {
   parseMigakuExport,
   parseMigakuFile,
 } from '../../core/migaku-import';
-import { CheckIcon, CopyIcon, DownloadIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
+import { CheckIcon, CopyIcon, UploadIcon } from '../../components/Icons';
 
 const CARDS_PER_PAGE = 25;
 const VOCAB_PER_PAGE = 50;
@@ -41,7 +36,6 @@ interface VocabTabProps {
 }
 
 export const VocabTab: React.FC<VocabTabProps> = ({
-  settings,
   cards,
   vocabMap,
   onReload,
@@ -49,17 +43,9 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 }) => {
   // Mined cards filter & pagination
   const [cardSearch, setCardSearch] = useState('');
-  const [showUnsentOnly, setShowUnsentOnly] = useState(false);
   const [cardPage, setCardPage] = useState(1);
-  const [syncingCardId, setSyncingCardId] = useState<string | null>(null);
-  const [batchSendingAnki, setBatchSendingAnki] = useState<{ done: number; total: number } | null>(null);
-  const [playingCardId, setPlayingCardId] = useState<string | null>(null);
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
-  const [confirmMarkAllSent, setConfirmMarkAllSent] = useState(false);
-  const [cardThumbs, setCardThumbs] = useState<Record<string, string>>({});
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const playSeqRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
 
   // Tracked vocab filter & pagination
@@ -82,10 +68,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 
   useEffect(() => {
     return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -106,7 +88,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   const filteredCards = useMemo(() => {
     const q = cardSearch.trim().toLowerCase();
     return cards.filter((c) => {
-      if (showUnsentOnly && (c.ankiNoteId || c.ankiSentAt)) return false;
       if (!q) return true;
       return (
         c.word.toLowerCase().includes(q) ||
@@ -116,7 +97,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         (c.translation ?? '').toLowerCase().includes(q)
       );
     });
-  }, [cards, cardSearch, showUnsentOnly]);
+  }, [cards, cardSearch]);
 
   const totalCardPages = Math.max(1, Math.ceil(filteredCards.length / CARDS_PER_PAGE));
   const safeCardPage = Math.min(cardPage, totalCardPages);
@@ -128,40 +109,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
       ),
     [filteredCards, safeCardPage]
   );
-
-  // Lazily hydrate screenshots only for cards visible on the current gallery page
-  useEffect(() => {
-    let cancelled = false;
-    const missing = pagedCards.filter(
-      (c) => (c.hasScreenshot || c.screenshotDataUrl) && cardThumbs[c.id] === undefined
-    );
-    if (missing.length === 0) return;
-
-    void Promise.all(
-      missing.map(async (c) => {
-        if (c.screenshotDataUrl) return [c.id, c.screenshotDataUrl] as const;
-        try {
-          const media = await getCardMedia(c.id);
-          return [c.id, media.screenshotDataUrl ?? ''] as const;
-        } catch {
-          return [c.id, ''] as const;
-        }
-      })
-    ).then((results) => {
-      if (cancelled) return;
-      const updates: Record<string, string> = {};
-      for (const [id, url] of results) {
-        updates[id] = url;
-      }
-      if (Object.keys(updates).length > 0) {
-        setCardThumbs((prev) => ({ ...prev, ...updates }));
-      }
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [pagedCards, cardThumbs]);
 
   const vocabEntries = useMemo(() => Object.values(vocabMap), [vocabMap]);
 
@@ -195,142 +142,8 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     safeVocabPage * VOCAB_PER_PAGE
   );
 
-  const unsentCards = useMemo(
-    () => cards.filter((c) => !c.ankiNoteId && !c.ankiSentAt),
-    [cards]
-  );
-  const unsentCardsCount = unsentCards.length;
-
-  const handleSendAllUnsentToAnki = async () => {
-    if (unsentCards.length === 0 || batchSendingAnki) return;
-    setBatchSendingAnki({ done: 0, total: unsentCards.length });
-    let sent = 0;
-    let failed = 0;
-    let lastError = '';
-    try {
-      try {
-        await testAnkiConnection(settings.anki.url);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'AnkiConnect unavailable';
-        onNotice('error', `Cannot connect to Anki (${msg}). Open Anki Desktop with AnkiConnect and try again.`);
-        return;
-      }
-
-      for (let i = 0; i < unsentCards.length; i++) {
-        const card = unsentCards[i];
-        try {
-          const hydrated = await hydrateMinedCard(card);
-          const noteId = await exportCardToAnki(hydrated, settings.anki);
-          await markCardSentToAnki(card.id, noteId);
-          sent++;
-        } catch (err) {
-          failed++;
-          lastError = err instanceof Error ? err.message : 'AnkiConnect error';
-          if (/failed to fetch|networkerror|econnrefused/i.test(lastError)) {
-            onNotice(
-              'error',
-              `Lost connection to Anki after exporting ${sent}/${unsentCards.length} cards (${lastError}).`
-            );
-            await onReload();
-            return;
-          }
-        }
-        setBatchSendingAnki({ done: i + 1, total: unsentCards.length });
-      }
-      await onReload();
-      if (failed === 0) {
-        onNotice('success', `Exported all ${sent} unsent card${sent === 1 ? '' : 's'} to Anki!`);
-      } else {
-        onNotice(
-          'error',
-          `Exported ${sent}/${unsentCards.length} cards (${failed} failed: ${lastError})`
-        );
-      }
-    } finally {
-      setBatchSendingAnki(null);
-    }
-  };
-
-  const handleMarkAllSentToAnki = async () => {
-    setConfirmMarkAllSent(false);
-    try {
-      const updatedCount = await markAllCardsSentToAnki();
-      await onReload();
-      onNotice(
-        'success',
-        `Marked ${updatedCount} card${updatedCount === 1 ? '' : 's'} as Sent to Anki.`
-      );
-    } catch {
-      onNotice('error', 'Failed to mark cards as sent.');
-    }
-  };
-
-  const handleSyncCardToAnki = async (card: MinedCard) => {
-    if (card.ankiNoteId || card.ankiSentAt) return;
-    setSyncingCardId(card.id);
-    try {
-      const hydrated = await hydrateMinedCard(card);
-      const noteId = await exportCardToAnki(hydrated, settings.anki);
-      await markCardSentToAnki(card.id, noteId);
-      await onReload();
-      onNotice('success', `Exported “${card.word}” to Anki (Note #${noteId})`);
-    } catch (err) {
-      onNotice('error', err instanceof Error ? err.message : 'Anki export failed');
-    } finally {
-      setSyncingCardId(null);
-    }
-  };
-
-  const handlePlayCardAudio = async (card: MinedCard) => {
-    const seq = ++playSeqRef.current;
-    const wasPlayingThis = playingCardId === card.id;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    if (wasPlayingThis) {
-      setPlayingCardId(null);
-      return;
-    }
-    const hydrated = await hydrateMinedCard(card);
-    if (seq !== playSeqRef.current) return;
-    if (!hydrated.audioBase64) {
-      onNotice('error', 'No audio clip saved for this card.');
-      return;
-    }
-    const mime = hydrated.audioMimeType || 'audio/wav';
-    const audio = new Audio(`data:${mime};base64,${hydrated.audioBase64}`);
-    audioRef.current = audio;
-    setPlayingCardId(card.id);
-    audio.onended = () => {
-      if (audioRef.current === audio) audioRef.current = null;
-      setPlayingCardId((id) => (id === card.id ? null : id));
-    };
-    audio.onerror = () => {
-      if (audioRef.current === audio) audioRef.current = null;
-      setPlayingCardId((id) => (id === card.id ? null : id));
-      if (seq === playSeqRef.current) {
-        onNotice('error', 'Could not play sentence audio for this card.');
-      }
-    };
-    try {
-      await audio.play();
-    } catch {
-      if (audioRef.current === audio) audioRef.current = null;
-      if (seq === playSeqRef.current) {
-        setPlayingCardId(null);
-        onNotice('error', 'Could not play sentence audio for this card.');
-      }
-    }
-  };
-
   const handleDeleteCard = async (card: MinedCard) => {
     setConfirmDeleteCardId(null);
-    if (playingCardId === card.id && audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-      setPlayingCardId(null);
-    }
     try {
       await deleteMinedCard(card.id);
       await onReload();
@@ -354,18 +167,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     } catch {
       onNotice('error', 'Could not copy sentence to clipboard.');
     }
-  };
-
-  const handleDownloadTsv = () => {
-    const target = filteredCards.length !== cards.length ? filteredCards : cards;
-    const tsv = exportCardsToTsv(target);
-    const blob = new Blob([tsv], { type: 'text/tab-separated-values;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `kotostream-cards-${new Date().toISOString().slice(0, 10)}.tsv`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const handleVocabStatusChange = async (word: string, status: WordStatus) => {
@@ -521,77 +322,15 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         )}
       </div>
 
-      {/* Mined Cards Gallery Panel */}
+      {/* Mined Cards History Panel */}
       <div className="panel">
-        <div className="row between mb-md">
-          <div>
-            <h2>
-              Mined Cards ({cardSearch.trim() || showUnsentOnly ? `${filteredCards.length} / ${cards.length}` : cards.length})
-            </h2>
-            <p className="panel-desc no-margin">
-              Review your mined moments, replay 48 kHz sentence audio, sync to AnkiConnect, or export as TSV.
-            </p>
-          </div>
-          <div className="row tight">
-            {unsentCardsCount > 0 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={Boolean(batchSendingAnki) || Boolean(syncingCardId) || confirmMarkAllSent}
-                onClick={() => void handleSendAllUnsentToAnki()}
-                title="Export all unsent mined cards to Anki via AnkiConnect"
-              >
-                {batchSendingAnki
-                  ? `Sending ${batchSendingAnki.done}/${batchSendingAnki.total}…`
-                  : `Send All to Anki (${unsentCardsCount})`}
-              </button>
-            )}
-            {unsentCardsCount > 0 &&
-              (confirmMarkAllSent ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger"
-                    onClick={() => void handleMarkAllSentToAnki()}
-                  >
-                    <CheckIcon size={12} /> Confirm ({unsentCardsCount})
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setConfirmMarkAllSent(false)}
-                  >
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={Boolean(batchSendingAnki)}
-                  onClick={() => setConfirmMarkAllSent(true)}
-                  title="Mark all currently unsent cards as already exported to Anki"
-                >
-                  <CheckIcon size={12} /> Mark All Sent ({unsentCardsCount})
-                </button>
-              ))}
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={handleDownloadTsv}
-              disabled={filteredCards.length === 0}
-              title={
-                filteredCards.length !== cards.length
-                  ? `Export ${filteredCards.length} filtered cards as TSV`
-                  : 'Export all mined cards as TSV'
-              }
-            >
-              <DownloadIcon size={13} />{' '}
-              {filteredCards.length !== cards.length
-                ? `Export Filtered TSV (${filteredCards.length})`
-                : 'Export TSV'}
-            </button>
-          </div>
+        <div className="mb-md">
+          <h2>
+            Mined Cards ({cardSearch.trim() ? `${filteredCards.length} / ${cards.length}` : cards.length})
+          </h2>
+          <p className="panel-desc no-margin">
+            History of cards you&apos;ve created while watching.
+          </p>
         </div>
 
         {cards.length > 0 && (
@@ -619,19 +358,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 Clear
               </button>
             )}
-            {(unsentCardsCount > 0 || showUnsentOnly) && (
-              <button
-                type="button"
-                aria-pressed={showUnsentOnly}
-                className={`btn btn-sm ${showUnsentOnly ? 'btn-primary' : ''}`}
-                onClick={() => {
-                  setShowUnsentOnly((v) => !v);
-                  setCardPage(1);
-                }}
-              >
-                Unsent only ({unsentCardsCount})
-              </button>
-            )}
           </div>
         )}
 
@@ -639,14 +365,14 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           <div className="empty-state">
             <div className="empty-state-title">No mined cards yet</div>
             <p className="panel-desc no-margin">
-              Hover over any Japanese word while watching a video and click <strong>Mine Card</strong> to capture the frame, audio, and sentence.
+              Hover over any Japanese word while watching a video and click <strong>Mine Card</strong> to create a card.
             </p>
           </div>
         ) : filteredCards.length === 0 ? (
           <div className="empty-state">
             <div className="empty-state-title">No mined cards match your filter</div>
             <p className="panel-desc no-margin">
-              {cardSearch.trim() ? `No mined cards matched “${cardSearch}”.` : 'All mined cards have already been sent to Anki.'}
+              No mined cards matched “{cardSearch}”.
             </p>
             <div className="mt-md">
               <button
@@ -654,11 +380,10 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 className="btn btn-sm"
                 onClick={() => {
                   setCardSearch('');
-                  setShowUnsentOnly(false);
                   setCardPage(1);
                 }}
               >
-                Clear filters
+                Clear search
               </button>
             </div>
           </div>
@@ -666,39 +391,9 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           <>
             <div className="mined-grid">
               {pagedCards.map((c) => {
-                const thumb = c.screenshotDataUrl || cardThumbs[c.id] || '';
-                const isThumbLoading = Boolean(c.hasScreenshot && !c.screenshotDataUrl && cardThumbs[c.id] === undefined);
-                const hasMediaSlot = Boolean(thumb || isThumbLoading);
-                const hasAudio = Boolean(c.hasAudio || c.audioBase64);
-                const isPlaying = playingCardId === c.id;
                 const isSentToAnki = Boolean(c.ankiNoteId || c.ankiSentAt);
                 return (
                   <article className="mined-card" key={c.id}>
-                    {hasMediaSlot && (
-                      <div className={`mined-card-media ${!thumb ? 'loading' : ''}`}>
-                        {thumb && <img src={thumb} alt={`Video frame for ${c.word}`} loading="lazy" />}
-                        <div className="mined-card-media-scrim" />
-                        {c.sourceTitle && (
-                          <span className="mined-source-chip" title={c.sourceTitle}>
-                            {c.sourceTitle}
-                          </span>
-                        )}
-                        {hasAudio && (
-                          <button
-                            type="button"
-                            aria-pressed={isPlaying}
-                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
-                            className={`media-audio-pill ${isPlaying ? 'playing' : ''}`}
-                            onClick={() => void handlePlayCardAudio(c)}
-                            title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
-                          >
-                            {isPlaying ? <StopIcon size={11} /> : <PlayIcon size={11} />}
-                            <span>{isPlaying ? 'Stop' : 'Audio'}</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-
                     <div className="mined-card-body">
                       <div className="mined-card-head">
                         <div className="mined-word-wrap">
@@ -730,38 +425,13 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                         </div>
                       )}
 
-                      {!hasMediaSlot && c.sourceTitle && (
+                      {c.sourceTitle && (
                         <div className="sub-meta mt-sm">{c.sourceTitle}</div>
                       )}
                     </div>
 
                     <div className="mined-card-footer">
                       <div className="row tight">
-                        {!hasMediaSlot && hasAudio && (
-                          <button
-                            type="button"
-                            aria-pressed={isPlaying}
-                            aria-label={isPlaying ? `Stop sentence audio for ${c.word}` : `Play sentence audio for ${c.word}`}
-                            className="btn btn-sm"
-                            onClick={() => void handlePlayCardAudio(c)}
-                            title={isPlaying ? 'Stop sentence audio' : 'Play sentence audio'}
-                          >
-                            {isPlaying ? <StopIcon size={12} /> : <PlayIcon size={12} />}
-                            {isPlaying ? 'Stop' : 'Audio'}
-                          </button>
-                        )}
-                        {!isSentToAnki && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            aria-label={syncingCardId === c.id ? `Sending ${c.word} to Anki` : `Send ${c.word} to Anki`}
-                            disabled={Boolean(syncingCardId) || Boolean(batchSendingAnki)}
-                            onClick={() => void handleSyncCardToAnki(c)}
-                            title="Export this card to Anki via AnkiConnect"
-                          >
-                            {syncingCardId === c.id ? 'Sending…' : 'Send to Anki'}
-                          </button>
-                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -786,7 +456,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                               type="button"
                               className="btn btn-sm btn-danger"
                               aria-label={`Confirm delete mined card ${c.word}`}
-                              disabled={Boolean(batchSendingAnki) || syncingCardId === c.id}
                               onClick={() => void handleDeleteCard(c)}
                             >
                               Confirm
@@ -805,7 +474,6 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             type="button"
                             className="btn btn-sm btn-ghost-danger"
                             aria-label={`Delete mined card ${c.word}`}
-                            disabled={Boolean(batchSendingAnki) || syncingCardId === c.id}
                             onClick={() => setConfirmDeleteCardId(c.id)}
                           >
                             Delete

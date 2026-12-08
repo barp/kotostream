@@ -2127,7 +2127,7 @@ export class OverlayManager {
         this.showToast(`Created “${card.word}” → Exported to Anki!`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'AnkiConnect unavailable';
-        this.showToast(`Saved locally (Anki failed: ${msg})`);
+        this.showToast(`Saved to history (Anki failed: ${msg})`);
       }
     } else {
       this.showToast(`Saved “${card.word}” to Mined Cards!`);

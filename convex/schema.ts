@@ -69,6 +69,23 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_user_word', ['userId', 'word']),
 
+  minedCards: defineTable({
+    userId: v.id('users'),
+    word: v.string(),
+    surfaceWord: v.optional(v.string()),
+    reading: v.string(),
+    meaning: v.string(),
+    sentence: v.string(),
+    translation: v.optional(v.string()),
+    notes: v.optional(v.string()),
+    cardType: v.optional(v.union(v.literal('word'), v.literal('sentence'), v.literal('audio_sentence'))),
+    sourceTitle: v.string(),
+    sourceUrl: v.string(),
+    ankiNoteId: v.optional(v.number()),
+    ankiSentAt: v.optional(v.number()),
+    createdAt: v.number(),
+  }).index('by_user_created', ['userId', 'createdAt']),
+
   rateLimitBuckets: defineTable({
     key: v.string(),
     windowStartMs: v.number(),

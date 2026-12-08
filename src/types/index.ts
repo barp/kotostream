@@ -393,4 +393,26 @@ export type ExtensionMessage =
       entries: Array<{ word: string; status: WordStatus; reading?: string }>;
     }
   | { type: 'VOCAB_INVALIDATE_CACHE' }
-  | { type: 'VOCAB_UPDATED' };
+  | { type: 'VOCAB_UPDATED' }
+  | { type: 'CARDS_GET_LIST'; forceRefresh?: boolean }
+  | { type: 'CARDS_GET_COUNT' }
+  | {
+      type: 'CARDS_CREATE';
+      card: {
+        word: string;
+        surfaceWord?: string;
+        reading: string;
+        meaning: string;
+        sentence: string;
+        translation?: string;
+        notes?: string;
+        cardType?: CardType;
+        sourceTitle: string;
+        sourceUrl: string;
+        ankiNoteId?: number;
+        ankiSentAt?: number;
+      };
+    }
+  | { type: 'CARDS_MARK_ANKI_SENT'; cardId: string; ankiNoteId?: number }
+  | { type: 'CARDS_DELETE'; cardId: string }
+  | { type: 'CARDS_UPDATED' };

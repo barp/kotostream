@@ -170,7 +170,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         } catch (err) {
           onNotice(
             'error',
-            `Saved locally (Anki export failed: ${err instanceof Error ? err.message : 'unavailable'})`
+            `Saved to history (Anki export failed: ${err instanceof Error ? err.message : 'unavailable'})`
           );
         }
       } else {

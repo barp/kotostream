@@ -3,16 +3,13 @@ import {
   addMinedCard,
   bulkImportVocabEntries,
   deleteMinedCard,
-  getCardMedia,
+  getMinedCardCount,
   getMinedCards,
   getVocabMap,
-  hydrateMinedCard,
-  markAllCardsSentToAnki,
   markCardSentToAnki,
   setWordStatus,
-  updateMinedCard,
 } from '../src/core/storage';
-import type { VocabEntry } from '../src/types';
+import type { MinedCard, VocabEntry } from '../src/types';
 
 type FakeChromeOptions = {
   signedIn?: boolean;
@@ -140,9 +137,57 @@ describe('backend-only vocabulary storage (no local copy)', () => {
   });
 });
 
-describe('mined card media decoupling', () => {
-  it('stores heavy audio/screenshot blobs under per-card keys and hydrates on demand', async () => {
-    const store = installFakeChrome();
+describe('backend-only mined cards history (no local copy or media persistence)', () => {
+  it('routes card creation, listing, Anki marking, and deletion through BE without persisting local blobs', async () => {
+    const backendCards: MinedCard[] = [];
+    let nextId = 1;
+    const store = installFakeChrome({
+      signedIn: true,
+      sendMessage: async (msg: unknown) => {
+        const m = msg as {
+          type: string;
+          card?: Omit<MinedCard, 'id' | 'createdAt'>;
+          cardId?: string;
+          ankiNoteId?: number;
+        };
+        if (m.type === 'CARDS_CREATE' && m.card) {
+          // Verify heavy media blobs are NOT sent to the backend
+          expect((m.card as MinedCard).audioBase64).toBeUndefined();
+          expect((m.card as MinedCard).screenshotDataUrl).toBeUndefined();
+          const created: MinedCard = {
+            ...m.card,
+            id: `be_card_${nextId++}`,
+            createdAt: Date.now(),
+          };
+          backendCards.unshift(created);
+          return { ok: true, card: created };
+        }
+        if (m.type === 'CARDS_GET_LIST') {
+          return { ok: true, cards: [...backendCards] };
+        }
+        if (m.type === 'CARDS_GET_COUNT') {
+          return { ok: true, count: backendCards.length };
+        }
+        if (m.type === 'CARDS_MARK_ANKI_SENT' && m.cardId) {
+          const target = backendCards.find((c) => c.id === m.cardId);
+          if (target) {
+            target.ankiNoteId = m.ankiNoteId;
+            target.ankiSentAt = Date.now();
+          }
+          return { ok: true };
+        }
+        if (m.type === 'CARDS_DELETE' && m.cardId) {
+          const idx = backendCards.findIndex((c) => c.id === m.cardId);
+          if (idx >= 0) backendCards.splice(idx, 1);
+          return { ok: true, deleted: true };
+        }
+        if (m.type === 'VOCAB_SET_STATUS') {
+          return { ok: true, entry: { word: '約束', reading: 'やくそく', meaning: 'promise', status: 'learning', encounters: 1, firstSeenAt: Date.now(), updatedAt: Date.now() } };
+        }
+        return { ok: false };
+      },
+    });
+
     const created = await addMinedCard({
       word: '約束',
       surfaceWord: '約束',
@@ -157,66 +202,30 @@ describe('mined card media decoupling', () => {
       screenshotFormat: 'webp',
     });
 
-    // Returned card is immediately hydrated for direct Anki export
+    // Returned card keeps transient media in memory for immediate Anki export at mine time
     expect(created.audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
     expect(created.screenshotDataUrl).toBe('data:image/webp;base64,FULL_SHOT');
-    expect(created.hasAudio).toBe(true);
-    expect(created.hasScreenshot).toBe(true);
 
-    // Index array in kotostream_cards stays lightweight without base64 blobs
+    // Stored BE history stays lightweight without media blobs
     const listed = await getMinedCards();
     expect(listed).toHaveLength(1);
     expect(listed[0].audioBase64).toBeUndefined();
     expect(listed[0].screenshotDataUrl).toBeUndefined();
-    expect(listed[0].hasAudio).toBe(true);
-    expect(listed[0].hasScreenshot).toBe(true);
+    expect(await getMinedCardCount()).toBe(1);
 
-    // Per-card media key holds exact untouched audio and screenshot
-    const media = await getCardMedia(created.id);
-    expect(media.audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
-    expect(media.screenshotDataUrl).toBe('data:image/webp;base64,FULL_SHOT');
-
-    // Hydration restores full blobs on demand
-    const hydrated = await hydrateMinedCard(listed[0]);
-    expect(hydrated.audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
-    expect(hydrated.screenshotDataUrl).toBe('data:image/webp;base64,FULL_SHOT');
-
-    // Updating ankiNoteId keeps media decoupled and intact
-    await updateMinedCard({ ...listed[0], ankiNoteId: 999 });
-    const afterUpdate = await getMinedCards();
-    expect(afterUpdate[0].ankiNoteId).toBe(999);
-    expect(afterUpdate[0].audioBase64).toBeUndefined();
-    expect((await getCardMedia(created.id)).audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
-
-    // Marking a card as sent to Anki persists both ankiNoteId and ankiSentAt without touching media
-    const marked = await markCardSentToAnki(created.id, 123456789);
-    expect(marked?.ankiNoteId).toBe(123456789);
-    expect(typeof marked?.ankiSentAt).toBe('number');
+    // Mark as sent to Anki
+    await markCardSentToAnki(created.id, 123456789);
     const afterMark = await getMinedCards();
     expect(afterMark[0].ankiNoteId).toBe(123456789);
     expect(typeof afterMark[0].ankiSentAt).toBe('number');
-    expect((await getCardMedia(created.id)).audioBase64).toBe('UklGR_FULL_48KHZ_STEREO_WAV');
 
-    // Bulk-marking all unsent cards marks only cards that were not yet sent
-    const unsent = await addMinedCard({
-      word: '希望',
-      reading: 'きぼう',
-      meaning: 'hope',
-      sentence: '希望を持つ。',
-      sourceTitle: 'Prime Video',
-      sourceUrl: 'https://www.primevideo.com/detail/test',
-    });
-    const markedCount = await markAllCardsSentToAnki();
-    expect(markedCount).toBe(1);
-    const afterBulk = await getMinedCards();
-    const unsentAfter = afterBulk.find((c) => c.id === unsent.id);
-    expect(typeof unsentAfter?.ankiSentAt).toBe('number');
-    expect(await markAllCardsSentToAnki()).toBe(0);
-
-    // Deleting the card cleans up both the index entry and its media key
+    // Delete card from BE history
     await deleteMinedCard(created.id);
-    await deleteMinedCard(unsent.id);
     expect(await getMinedCards()).toHaveLength(0);
+    expect(await getMinedCardCount()).toBe(0);
+
+    // Critical invariant: no local card or media keys in chrome.storage.local
+    expect(store.has('kotostream_cards')).toBe(false);
     expect(store.has(`kotostream_card_media_${created.id}`)).toBe(false);
   });
 });
