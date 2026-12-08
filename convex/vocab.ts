@@ -1,3 +1,4 @@
+import { paginationOptsValidator } from 'convex/server';
 import { ConvexError, v } from 'convex/values';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { wordStatusValidator } from './schema';
@@ -31,7 +32,37 @@ async function requireSyncCapableUser(ctx: QueryCtx | MutationCtx) {
 }
 
 /**
- * Reactive vocabulary list for real-time cross-device sync.
+ * Paginated vocabulary list for syncing large wordlists (10k+ words) safely within Convex limits.
+ */
+export const listPage = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_token', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique();
+    if (!user) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    if (!getPlanLimits(getEffectivePlan(user)).cloudVocabSync) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    return ctx.db
+      .query('vocabEntries')
+      .withIndex('by_user', (q) => q.eq('userId', user._id))
+      .paginate(args.paginationOpts);
+  },
+});
+
+/**
+ * Bounded vocabulary list for lightweight callers. Use `listPage` for full syncs.
  */
 export const list = query({
   args: {},
@@ -52,7 +83,7 @@ export const list = query({
     return ctx.db
       .query('vocabEntries')
       .withIndex('by_user', (q) => q.eq('userId', user._id))
-      .collect();
+      .take(2000);
   },
 });
 

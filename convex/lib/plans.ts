@@ -19,7 +19,7 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     sttSecondsPerMonth: 300, // 5 minutes / month
     translateRequestsPerMinute: 10,
     sttRequestsPerMinute: 10,
-    cloudVocabSync: false,
+    cloudVocabSync: true,
     defaultTranslationModel: DEFAULT_TRANSLATION_MODEL,
     defaultSttModel: 'openai/whisper-large-v3-turbo',
   },

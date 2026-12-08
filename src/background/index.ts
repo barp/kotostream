@@ -1,6 +1,7 @@
-import type { CaptureState, DictionaryEntry, ExtensionMessage, SubtitleLine } from '../types';
+import type { CaptureState, DictionaryEntry, ExtensionMessage, SubtitleLine, VocabEntry, WordStatus } from '../types';
 import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '../core/storage';
 import { getStoredConvexAuth } from '../core/convex-auth';
+import { bulkSyncCloudVocab, fetchCloudVocabMap, upsertCloudVocabEntry } from '../core/cloud-vocab';
 import { lookupLocal, lookupOnJisho } from '../core/dictionary';
 import { invokeAnkiConnect } from '../core/anki';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
@@ -10,6 +11,11 @@ import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
 
 // Pre-warm MeCab IPADIC dictionary in background so tokenization is instant (<1ms)
 void getMeCabTokenizer().catch(() => {});
+
+// Purge any legacy local vocabulary copy — vocabulary lives in Convex Cloud (cached in memory only)
+if (chrome.storage?.local?.remove) {
+  void chrome.storage.local.remove('kotostream_vocab').catch(() => {});
+}
 
 function syncActionBadge(enabled: boolean) {
   if (!chrome.action) return;
@@ -51,8 +57,55 @@ async function syncEnabledAcrossTabs(enabled: boolean) {
 
 void getSettings().then((s) => syncActionBadge(s.enabled));
 
+let cloudVocabCache: Record<string, VocabEntry> | null = null;
+let cloudVocabLoadPromise: Promise<Record<string, VocabEntry> | null> | null = null;
+
+async function broadcastVocabUpdated() {
+  const msg: ExtensionMessage = { type: 'VOCAB_UPDATED' };
+  chrome.runtime.sendMessage(msg).catch(() => {});
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab.id || !tab.url || !/^https?:\/\//i.test(tab.url)) continue;
+      chrome.tabs.sendMessage(tab.id, msg).catch(() => {});
+    }
+  } catch {
+    // Ignore tab query errors
+  }
+}
+
+async function getCloudVocabCached(forceRefresh = false): Promise<Record<string, VocabEntry> | null> {
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    cloudVocabCache = null;
+    return null;
+  }
+  if (!forceRefresh && cloudVocabCache !== null) {
+    return cloudVocabCache;
+  }
+  if (!forceRefresh && cloudVocabLoadPromise) {
+    return cloudVocabLoadPromise;
+  }
+
+  cloudVocabLoadPromise = fetchCloudVocabMap()
+    .then((map) => {
+      cloudVocabCache = map;
+      return map;
+    })
+    .finally(() => {
+      cloudVocabLoadPromise = null;
+    });
+
+  return cloudVocabLoadPromise;
+}
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local' || !changes.kotostream_settings) return;
+  if (areaName !== 'local') return;
+  if (changes.kotostream_convex_auth) {
+    cloudVocabCache = null;
+    void broadcastVocabUpdated();
+  }
+  if (!changes.kotostream_settings) return;
   void getSettings().then((s) => {
     syncActionBadge(s.enabled);
     void syncEnabledAcrossTabs(s.enabled);
@@ -997,6 +1050,105 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
         const hash = message.tab ? `#${message.tab}` : '';
         const url = chrome.runtime.getURL(`src/dashboard/index.html${hash}`);
         await chrome.tabs.create({ url });
+        return { ok: true };
+      }
+
+      case 'VOCAB_GET_MAP': {
+        try {
+          const vocabMap = await getCloudVocabCached(Boolean(message.forceRefresh));
+          return { ok: true, vocabMap: vocabMap ?? {}, source: 'cloud' as const };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'VOCAB_SET_STATUS': {
+        try {
+          const currentMap = await getCloudVocabCached(false);
+          if (currentMap === null) {
+            return { ok: false, notSignedIn: true };
+          }
+          const word = message.word.trim();
+          const now = Date.now();
+          const existing = currentMap[word];
+          const entry: VocabEntry = {
+            word,
+            reading: message.meta?.reading ?? existing?.reading ?? '',
+            meaning: message.meta?.meaning ?? existing?.meaning ?? '',
+            status: message.status,
+            encounters: (existing?.encounters ?? 0) + 1,
+            firstSeenAt: existing?.firstSeenAt ?? now,
+            updatedAt: now,
+          };
+          await upsertCloudVocabEntry(entry);
+          currentMap[word] = entry;
+          void broadcastVocabUpdated();
+          return { ok: true, entry };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'VOCAB_BULK_IMPORT': {
+        try {
+          const currentMap = await getCloudVocabCached(false);
+          if (currentMap === null) {
+            return { ok: false, notSignedIn: true };
+          }
+          const now = Date.now();
+          let added = 0;
+          let updated = 0;
+          const toSync: VocabEntry[] = [];
+
+          for (const raw of message.entries) {
+            const word = raw.word.trim();
+            if (!word || raw.status === 'unknown') continue;
+            const existing = currentMap[word];
+            const readingChanged =
+              !existing?.reading && typeof raw.reading === 'string' && raw.reading.trim().length > 0;
+            const statusChanged = !existing || existing.status !== raw.status;
+            if (!existing) {
+              added++;
+            } else if (statusChanged || readingChanged) {
+              updated++;
+            }
+            if (!statusChanged && !readingChanged) continue;
+
+            const nextEntry: VocabEntry = {
+              word,
+              reading: existing?.reading || (raw.reading ?? '').trim(),
+              meaning: existing?.meaning ?? '',
+              status: raw.status as WordStatus,
+              encounters: existing?.encounters ?? 1,
+              firstSeenAt: existing?.firstSeenAt ?? now,
+              updatedAt: now,
+            };
+            toSync.push(nextEntry);
+          }
+
+          if (toSync.length > 0) {
+            await bulkSyncCloudVocab(toSync);
+            for (const entry of toSync) {
+              currentMap[entry.word] = entry;
+            }
+            void broadcastVocabUpdated();
+          }
+
+          return { ok: true, added, updated, persisted: true };
+        } catch (err) {
+          return {
+            ok: false,
+            added: 0,
+            updated: 0,
+            persisted: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'VOCAB_INVALIDATE_CACHE': {
+        cloudVocabCache = null;
+        void broadcastVocabUpdated();
         return { ok: true };
       }
 

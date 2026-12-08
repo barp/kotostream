@@ -9,35 +9,32 @@ import {
   hydrateMinedCard,
   markAllCardsSentToAnki,
   markCardSentToAnki,
+  setWordStatus,
   updateMinedCard,
 } from '../src/core/storage';
-
-/**
- * Regression suite for the Migaku import write path: a quota-exceeded rejection used to be
- * swallowed, producing a fake "Imported 11,000 words" toast while chrome.storage kept the
- * old vocab map. bulkImportVocabEntries must now verify the write and report persisted:false.
- */
+import type { VocabEntry } from '../src/types';
 
 type FakeChromeOptions = {
-  /** When set, chrome.storage.local.set rejects with this error for every write. */
-  failSet?: () => Error;
-  /** When true, set() resolves but stores nothing (simulates a silently-dropped write). */
-  dropWrites?: boolean;
+  signedIn?: boolean;
+  sendMessage?: (message: unknown) => Promise<unknown>;
 };
 
 function installFakeChrome(opts: FakeChromeOptions = {}): Map<string, unknown> {
   const store = new Map<string, unknown>();
+  if (opts.signedIn) {
+    store.set('kotostream_convex_auth', { sessionToken: 'test-session-token' });
+  }
   const g = globalThis as { chrome?: unknown };
   g.chrome = {
-    runtime: { id: 'test-extension' },
+    runtime: {
+      id: 'test-extension',
+      sendMessage: opts.sendMessage,
+    },
     storage: {
       local: {
         get: async (key: string) => ({ [key]: store.get(key) }),
         set: async (items: Record<string, unknown>) => {
-          if (opts.failSet) throw opts.failSet();
-          if (!opts.dropWrites) {
-            for (const [k, v] of Object.entries(items)) store.set(k, v);
-          }
+          for (const [k, v] of Object.entries(items)) store.set(k, v);
         },
         remove: async (keys: string | string[]) => {
           const list = Array.isArray(keys) ? keys : [keys];
@@ -55,65 +52,91 @@ afterEach(() => {
   (globalThis as { chrome?: unknown }).chrome = originalChrome;
 });
 
-describe('bulkImportVocabEntries — verified persistence', () => {
-  it('persists entries and verifies the write landed', async () => {
-    installFakeChrome();
+describe('backend-only vocabulary storage (no local copy)', () => {
+  it('returns empty map and refuses writes when signed out without creating a local copy', async () => {
+    const store = installFakeChrome({ signedIn: false });
+    expect(await getVocabMap()).toEqual({});
+
+    const importRes = await bulkImportVocabEntries([{ word: '食べる', status: 'known', reading: 'たべる' }]);
+    expect(importRes.persisted).toBe(false);
+    expect(importRes.error).toContain('Sign in');
+
+    await expect(setWordStatus('食べる', 'known')).rejects.toThrow(/Sign in/);
+    expect(store.has('kotostream_vocab')).toBe(false);
+  });
+
+  it('routes reads, single updates, and bulk imports through the background BE cache with zero local persistence', async () => {
+    const backendCache: Record<string, VocabEntry> = {};
+    const store = installFakeChrome({
+      signedIn: true,
+      sendMessage: async (msg: unknown) => {
+        const m = msg as {
+          type: string;
+          word?: string;
+          status?: VocabEntry['status'];
+          meta?: { reading?: string; meaning?: string };
+          entries?: Array<{ word: string; status: VocabEntry['status']; reading?: string }>;
+        };
+        if (m.type === 'VOCAB_GET_MAP') {
+          return { ok: true, vocabMap: { ...backendCache }, source: 'cloud' };
+        }
+        if (m.type === 'VOCAB_SET_STATUS' && m.word && m.status) {
+          const now = Date.now();
+          const entry: VocabEntry = {
+            word: m.word,
+            reading: m.meta?.reading ?? '',
+            meaning: m.meta?.meaning ?? '',
+            status: m.status,
+            encounters: 1,
+            firstSeenAt: now,
+            updatedAt: now,
+          };
+          backendCache[m.word] = entry;
+          return { ok: true, entry };
+        }
+        if (m.type === 'VOCAB_BULK_IMPORT' && m.entries) {
+          let added = 0;
+          let updated = 0;
+          const now = Date.now();
+          for (const e of m.entries) {
+            if (e.status === 'unknown') continue;
+            const existed = Boolean(backendCache[e.word]);
+            backendCache[e.word] = {
+              word: e.word,
+              reading: backendCache[e.word]?.reading || e.reading || '',
+              meaning: '',
+              status: e.status,
+              encounters: 1,
+              firstSeenAt: now,
+              updatedAt: now,
+            };
+            if (existed) updated++;
+            else added++;
+          }
+          return { ok: true, added, updated, persisted: true };
+        }
+        return { ok: false };
+      },
+    });
+
     const res = await bulkImportVocabEntries([
       { word: '食べる', status: 'known', reading: 'たべる' },
       { word: 'うん', status: 'ignored' },
-      { word: '行く', status: 'learning', reading: 'いく' },
+      { word: '未読', status: 'unknown' },
     ]);
-    expect(res.persisted).toBe(true);
-    expect(res.added).toBe(3);
-    expect(res.updated).toBe(0);
+    expect(res).toEqual({ added: 2, updated: 0, persisted: true, error: undefined });
+
+    const single = await setWordStatus('行く', 'learning', { reading: 'いく' });
+    expect(single).toMatchObject({ word: '行く', status: 'learning', reading: 'いく' });
 
     const map = await getVocabMap();
     expect(map['食べる']).toMatchObject({ status: 'known', reading: 'たべる' });
     expect(map['うん']).toMatchObject({ status: 'ignored' });
     expect(map['行く']).toMatchObject({ status: 'learning', reading: 'いく' });
-  });
-
-  it('counts updates without clobbering existing metadata', async () => {
-    installFakeChrome();
-    await bulkImportVocabEntries([{ word: '既存', status: 'learning', reading: 'きそん' }]);
-    const res = await bulkImportVocabEntries([{ word: '既存', status: 'known' }]);
-    expect(res.persisted).toBe(true);
-    expect(res.added).toBe(0);
-    expect(res.updated).toBe(1);
-    const map = await getVocabMap();
-    expect(map['既存']).toMatchObject({ status: 'known', reading: 'きそん' });
-  });
-
-  it('skips unknown-status entries entirely', async () => {
-    installFakeChrome();
-    const res = await bulkImportVocabEntries([
-      { word: '食べる', status: 'known' },
-      { word: '未読', status: 'unknown' },
-    ]);
-    expect(res.persisted).toBe(true);
-    expect(res.added).toBe(1);
-    const map = await getVocabMap();
     expect(map['未読']).toBeUndefined();
-  });
 
-  it('reports failure instead of fake success when the write is rejected (quota exceeded)', async () => {
-    installFakeChrome({
-      failSet: () => new Error('This extension exceeded its quota for storage.local'),
-    });
-    const res = await bulkImportVocabEntries([{ word: '食べる', status: 'known' }]);
-    expect(res.persisted).toBe(false);
-    expect(res.added).toBe(0);
-    expect(res.updated).toBe(0);
-    expect(res.error).toContain('quota');
-    expect(res.error).toContain('unlimitedStorage');
-  });
-
-  it('detects a silently-dropped write via the read-back verification', async () => {
-    installFakeChrome({ dropWrites: true });
-    const res = await bulkImportVocabEntries([{ word: '食べる', status: 'known' }]);
-    expect(res.persisted).toBe(false);
-    expect(res.added).toBe(0);
-    expect(res.error).toBeTruthy();
+    // Critical invariant: no persistent local copy in chrome.storage.local
+    expect(store.has('kotostream_vocab')).toBe(false);
   });
 });
 

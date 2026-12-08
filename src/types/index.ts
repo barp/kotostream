@@ -379,4 +379,17 @@ export type ExtensionMessage =
   | { type: 'APPLY_SUBTITLE_TRACK'; track: SavedSubtitleTrack }
   | { type: 'SET_ENABLED'; enabled: boolean }
   | { type: 'BATCH_TRANSCRIBE_CHUNK'; audioBase64: string; mimeType: string; chunkOffsetSec: number }
-  | { type: 'OPEN_DASHBOARD'; tab?: 'vocab' | 'subtitles' | 'settings' | 'playground' };
+  | { type: 'OPEN_DASHBOARD'; tab?: 'vocab' | 'subtitles' | 'settings' | 'playground' }
+  | { type: 'VOCAB_GET_MAP'; forceRefresh?: boolean }
+  | {
+      type: 'VOCAB_SET_STATUS';
+      word: string;
+      status: WordStatus;
+      meta?: { reading?: string; meaning?: string };
+    }
+  | {
+      type: 'VOCAB_BULK_IMPORT';
+      entries: Array<{ word: string; status: WordStatus; reading?: string }>;
+    }
+  | { type: 'VOCAB_INVALIDATE_CACHE' }
+  | { type: 'VOCAB_UPDATED' };

@@ -2,15 +2,16 @@ import {
   DEFAULT_SETTINGS,
   type AppSettings,
   type DictionaryEntry,
+  type ExtensionMessage,
   type MinedCard,
   type SavedSubtitleTrack,
   type VocabEntry,
   type WordStatus,
 } from '../types';
+import { getStoredConvexAuth } from './convex-auth';
 
 const STORAGE_KEYS = {
   SETTINGS: 'kotostream_settings',
-  VOCAB: 'kotostream_vocab',
   CARDS: 'kotostream_cards',
   DICT_CACHE: 'kotostream_dict_cache',
   SUBTITLE_LIBRARY: 'kotostream_subtitle_library',
@@ -61,15 +62,6 @@ async function storageRemove(keys: string | string[]): Promise<void> {
   }
 }
 
-/**
- * Like storageSet but SURFACES write failures (quota, context invalidated, …).
- * Use for critical bulk writes where a silent failure would report fake success.
- */
-async function storageSetStrict(items: Record<string, unknown>): Promise<void> {
-  if (!hasChromeStorage()) return; // test/non-extension environments: nothing to persist
-  await chrome.storage.local.set(items);
-}
-
 export async function getSettings(): Promise<AppSettings> {
   const saved = await storageGet<Partial<AppSettings>>(STORAGE_KEYS.SETTINGS, {});
   const hasApiKey = Boolean(saved.stt?.apiKey?.trim());
@@ -106,30 +98,74 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   await storageSet({ [STORAGE_KEYS.SETTINGS]: settings });
 }
 
-export async function getVocabMap(): Promise<Record<string, VocabEntry>> {
-  return storageGet<Record<string, VocabEntry>>(STORAGE_KEYS.VOCAB, {});
+function hasChromeRuntimeMessaging(): boolean {
+  return (
+    typeof chrome !== 'undefined' &&
+    Boolean(chrome.runtime?.id) &&
+    typeof chrome.runtime.sendMessage === 'function'
+  );
 }
 
+export async function invalidateCloudVocabCache(): Promise<void> {
+  if (!hasChromeRuntimeMessaging()) return;
+  try {
+    await chrome.runtime.sendMessage({ type: 'VOCAB_INVALIDATE_CACHE' } satisfies ExtensionMessage);
+  } catch {
+    // Ignore when background worker is unavailable
+  }
+}
+
+/**
+ * Reads vocabulary exclusively from the Convex backend (cached in background memory only).
+ * Never reads or writes a persistent local copy in chrome.storage.local.
+ */
+export async function getVocabMap(forceRefresh = false): Promise<Record<string, VocabEntry>> {
+  if (!hasChromeRuntimeMessaging()) return {};
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return {};
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'VOCAB_GET_MAP',
+      forceRefresh,
+    } satisfies ExtensionMessage)) as
+      | { ok: boolean; vocabMap?: Record<string, VocabEntry> | null; source?: 'cloud' | 'local' }
+      | undefined;
+    if (res?.ok && res.vocabMap) {
+      return res.vocabMap;
+    }
+  } catch {
+    // Background worker unavailable
+  }
+  return {};
+}
+
+/**
+ * Updates a word's status directly in the Convex backend (and updates the in-memory cache).
+ */
 export async function setWordStatus(
   word: string,
   status: WordStatus,
   meta?: { reading?: string; meaning?: string }
 ): Promise<VocabEntry> {
-  const vocab = await getVocabMap();
-  const now = Date.now();
-  const existing = vocab[word];
-  const entry: VocabEntry = {
+  if (!hasChromeRuntimeMessaging()) {
+    throw new Error('Sign in to KotoStream Cloud to update vocabulary.');
+  }
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    throw new Error('Sign in to KotoStream Cloud to update vocabulary.');
+  }
+  const res = (await chrome.runtime.sendMessage({
+    type: 'VOCAB_SET_STATUS',
     word,
-    reading: meta?.reading ?? existing?.reading ?? '',
-    meaning: meta?.meaning ?? existing?.meaning ?? '',
     status,
-    encounters: (existing?.encounters ?? 0) + 1,
-    firstSeenAt: existing?.firstSeenAt ?? now,
-    updatedAt: now,
-  };
-  vocab[word] = entry;
-  await storageSet({ [STORAGE_KEYS.VOCAB]: vocab });
-  return entry;
+    meta,
+  } satisfies ExtensionMessage)) as
+    | { ok: boolean; entry?: VocabEntry; notSignedIn?: boolean; error?: string }
+    | undefined;
+  if (res?.ok && res.entry) {
+    return res.entry;
+  }
+  throw new Error(res?.error || 'Failed to save word status to Convex Cloud.');
 }
 
 export async function bulkImportKnownWords(words: string[]): Promise<number> {
@@ -146,13 +182,8 @@ export interface BulkVocabEntry {
 }
 
 /**
- * Merges a Migaku export (known / learning / ignored words) into the vocab tracker.
- * Existing entries keep their reading, meaning, encounters, and firstSeenAt — only the status
- * changes (the import wins, since the exported list is the source of truth).
- *
- * The write is VERIFIED: `persisted: true` only when chrome.storage.local actually holds the
- * merged map afterwards (a quota-exceeded rejection previously caused a fake "Imported 11k"
- * toast while nothing was saved!). Callers MUST check `persisted` before reporting success.
+ * Uploads vocabulary entries (e.g. Migaku imports) directly to the Convex backend.
+ * Never persists a local copy in chrome.storage.local.
  */
 export async function bulkImportVocabEntries(entries: BulkVocabEntry[]): Promise<{
   added: number;
@@ -160,66 +191,59 @@ export async function bulkImportVocabEntries(entries: BulkVocabEntry[]): Promise
   persisted: boolean;
   error?: string;
 }> {
-  const vocab = await getVocabMap();
-  const now = Date.now();
-  let added = 0;
-  let updated = 0;
-
-  for (const { word: rawWord, status, reading } of entries) {
-    const word = rawWord.trim();
-    if (!word || status === 'unknown') continue; // 'unknown' is KotoStream's default state
-    const existing = vocab[word];
-    const readingChanged =
-      !existing?.reading && typeof reading === 'string' && reading.trim().length > 0;
-    const statusChanged = !existing || existing.status !== status;
-    if (!existing) {
-      added++;
-    } else if (statusChanged || readingChanged) {
-      updated++;
-    }
-    if (!statusChanged && !readingChanged) continue;
-
-    vocab[word] = {
-      word,
-      reading: existing?.reading || (reading ?? '').trim(),
-      meaning: existing?.meaning ?? '',
-      status,
-      encounters: existing?.encounters ?? 1,
-      firstSeenAt: existing?.firstSeenAt ?? now,
-      updatedAt: now,
-    };
-  }
-
-  if (!hasChromeStorage()) {
-    // Non-extension environment (tests): report the merge result, nothing to persist
-    return { added, updated, persisted: true };
-  }
-
-  try {
-    await storageSetStrict({ [STORAGE_KEYS.VOCAB]: vocab });
-    // Read back and verify the write actually landed (quota / context failures can otherwise
-    // go unnoticed because callers compute counts from the in-memory merge)
-    const readBack = await storageGet<Record<string, VocabEntry>>(STORAGE_KEYS.VOCAB, {});
-    if (Object.keys(readBack).length < Object.keys(vocab).length) {
-      return {
-        added: 0,
-        updated: 0,
-        persisted: false,
-        error:
-          'storage write did not persist (quota). Reload the extension in chrome://extensions to activate the unlimitedStorage permission, refresh this page, and import again.',
-      };
-    }
-  } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err);
+  if (!hasChromeRuntimeMessaging()) {
     return {
       added: 0,
       updated: 0,
       persisted: false,
-      error: `${raw}. If this mentions a quota, reload the extension in chrome://extensions (activates unlimitedStorage), refresh this page, and import again.`,
+      error: 'Sign in to KotoStream Cloud to import vocabulary.',
     };
   }
-
-  return { added, updated, persisted: true };
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    return {
+      added: 0,
+      updated: 0,
+      persisted: false,
+      error: 'Sign in to KotoStream Cloud to import vocabulary.',
+    };
+  }
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'VOCAB_BULK_IMPORT',
+      entries,
+    } satisfies ExtensionMessage)) as
+      | {
+          ok: boolean;
+          added?: number;
+          updated?: number;
+          persisted?: boolean;
+          notSignedIn?: boolean;
+          error?: string;
+        }
+      | undefined;
+    if (!res || res.notSignedIn) {
+      return {
+        added: 0,
+        updated: 0,
+        persisted: false,
+        error: 'Sign in to KotoStream Cloud to import vocabulary.',
+      };
+    }
+    return {
+      added: res.added ?? 0,
+      updated: res.updated ?? 0,
+      persisted: Boolean(res.persisted),
+      error: res.error,
+    };
+  } catch (err) {
+    return {
+      added: 0,
+      updated: 0,
+      persisted: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function cardMediaKey(cardId: string): string {
@@ -289,11 +313,15 @@ export async function addMinedCard(
   cards.unshift(stripCardMedia(card));
   await storageSet({ [STORAGE_KEYS.CARDS]: cards });
 
-  // Also ensure the word is marked as learning in vocab tracker
-  await setWordStatus(card.word, 'learning', {
-    reading: card.reading,
-    meaning: card.meaning,
-  });
+  // Also ensure the word is marked as learning in Convex Cloud vocab tracker (best-effort if signed out)
+  try {
+    await setWordStatus(card.word, 'learning', {
+      reading: card.reading,
+      meaning: card.meaning,
+    });
+  } catch {
+    // Ignore when signed out or offline
+  }
 
   return card;
 }

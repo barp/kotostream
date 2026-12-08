@@ -193,11 +193,15 @@ async function init() {
       stopVideoPrescan(Boolean(message.rewindToStart));
       sendResponse({ ok: true });
       return false;
+    } else if (message.type === 'VOCAB_UPDATED') {
+      void getVocabMap().then((v) => overlay.updateVocabMap(v));
+      sendResponse({ ok: true });
+      return false;
     }
     return false;
   });
 
-  // Live-sync settings & vocab changes from popup/dashboard
+  // Live-sync settings changes from popup/dashboard
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
     if (changes.kotostream_settings) {
@@ -208,9 +212,6 @@ async function init() {
           tryMount();
         }
       });
-    }
-    if (changes.kotostream_vocab) {
-      void getVocabMap().then((v) => overlay.updateVocabMap(v));
     }
   });
 }

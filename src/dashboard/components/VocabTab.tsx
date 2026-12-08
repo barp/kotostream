@@ -6,10 +6,12 @@ import {
   getCardMedia,
   getVocabMap,
   hydrateMinedCard,
+  invalidateCloudVocabCache,
   markAllCardsSentToAnki,
   markCardSentToAnki,
   setWordStatus,
 } from '../../core/storage';
+import { getStoredConvexAuth } from '../../core/convex-auth';
 import { exportCardsToTsv, exportCardToAnki, testAnkiConnection } from '../../core/anki';
 import {
   type ImportableStatus,
@@ -66,6 +68,19 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   const [vocabSearch, setVocabSearch] = useState('');
   const [vocabFilter, setVocabFilter] = useState<'all' | WordStatus>('all');
   const [vocabPage, setVocabPage] = useState(1);
+
+  // Cloud vocab status
+  const [cloudSignedIn, setCloudSignedIn] = useState(false);
+  const [refreshingCloud, setRefreshingCloud] = useState(false);
+
+  const refreshCloudSyncStatus = async () => {
+    const auth = await getStoredConvexAuth();
+    setCloudSignedIn(Boolean(auth?.sessionToken));
+  };
+
+  useEffect(() => {
+    void refreshCloudSyncStatus();
+  }, [vocabMap]);
 
   // Migaku import state
   const [migakuPaste, setMigakuPaste] = useState('');
@@ -375,6 +390,21 @@ export const VocabTab: React.FC<VocabTabProps> = ({
       await onReload();
     } catch {
       onNotice('error', `Failed to update status for “${word}”.`);
+    }
+  };
+
+  const handleRefreshCloudVocab = async () => {
+    if (refreshingCloud) return;
+    setRefreshingCloud(true);
+    try {
+      await invalidateCloudVocabCache();
+      await onReload();
+      await refreshCloudSyncStatus();
+      onNotice('success', 'Refreshed vocabulary from Convex Cloud.');
+    } catch (err) {
+      onNotice('error', err instanceof Error ? err.message : 'Failed to refresh cloud vocabulary.');
+    } finally {
+      setRefreshingCloud(false);
     }
   };
 
@@ -852,10 +882,40 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 
       {/* Tracked Vocabulary Panel */}
       <div className="panel">
-        <h2>
-          Tracked Vocabulary ({vocabSearch.trim() || vocabFilter !== 'all' ? `${filteredVocab.length} / ${vocabEntries.length}` : vocabEntries.length})
-        </h2>
-        <p className="panel-desc">Words marked as Known or Ignored won&apos;t be underlined in subtitles.</p>
+        <div className="row between mb-sm">
+          <div>
+            <h2>
+              Tracked Vocabulary ({vocabSearch.trim() || vocabFilter !== 'all' ? `${filteredVocab.length} / ${vocabEntries.length}` : vocabEntries.length})
+            </h2>
+            <p className="panel-desc no-margin">Words marked as Known or Ignored won&apos;t be underlined in subtitles.</p>
+          </div>
+          {cloudSignedIn && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={refreshingCloud}
+              onClick={() => void handleRefreshCloudVocab()}
+              title="Re-fetch your vocabulary list from Convex Cloud"
+            >
+              {refreshingCloud ? 'Refreshing…' : 'Refresh from Cloud'}
+            </button>
+          )}
+        </div>
+
+        <div
+          className="row between pending-import-bar mb-md"
+          style={{ flexWrap: 'wrap', gap: '10px', marginTop: '10px' }}
+        >
+          {cloudSignedIn ? (
+            <span>
+              <CheckIcon size={13} /> Synced with <strong>Convex Cloud</strong> ({vocabEntries.length.toLocaleString()} word{vocabEntries.length === 1 ? '' : 's'}) · Cached in memory only (no local copy).
+            </span>
+          ) : (
+            <span>
+              Sign in under <strong>Settings &amp; Anki</strong> to load and sync your vocabulary from Convex Cloud.
+            </span>
+          )}
+        </div>
 
         <div className="row mb-md">
           <input

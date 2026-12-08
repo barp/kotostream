@@ -168,7 +168,7 @@ export const Dashboard: React.FC = () => {
       if (areaName !== 'local') return;
       if (
         changes.kotostream_cards ||
-        changes.kotostream_vocab ||
+        changes.kotostream_convex_auth ||
         changes.kotostream_subtitle_library ||
         changes.kotostream_settings
       ) {
@@ -177,6 +177,17 @@ export const Dashboard: React.FC = () => {
     };
     chrome.storage.onChanged.addListener(onChanged);
     return () => chrome.storage.onChanged.removeListener(onChanged);
+  }, [reloadAll]);
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
+    const onMessage = (message: { type?: string }) => {
+      if (message?.type === 'VOCAB_UPDATED') {
+        void reloadAll();
+      }
+    };
+    chrome.runtime.onMessage.addListener(onMessage);
+    return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, [reloadAll]);
 
   return (
