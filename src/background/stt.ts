@@ -98,7 +98,6 @@ export async function transcribeAudioChunk(
       audioBase64,
       mimeType,
       durationSec: Math.max(1, Math.round((settings.chunkDurationMs || 2200) / 1000)),
-      model: settings.model.trim() || 'openai/whisper-large-v3-turbo',
       contextPrompt: settings.contextPrompt.trim() || undefined,
       previousTranscript: options?.previousTranscript,
       rms: options?.rms,
@@ -341,7 +340,6 @@ export async function transcribeBatchChunkWithTimestamps(
       mimeType,
       chunkOffsetSec,
       durationSec: Math.max(1, Math.round(options?.durationSec ?? 30)),
-      model: settings.model.trim() || 'openai/whisper-large-v3-turbo',
       showTitle: options?.showTitle?.trim() || undefined,
       contextPrompt: settings.contextPrompt.trim() || undefined,
     });

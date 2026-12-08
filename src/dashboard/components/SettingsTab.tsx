@@ -30,12 +30,6 @@ const MIGAKU_FIELD_LABELS: Array<{ key: keyof AnkiFieldMapping; label: string; p
   { key: 'source', label: 'Source / Show Title', placeholder: '(optional)' },
 ];
 
-const STT_MODEL_PRESETS = [
-  { id: 'openai/whisper-large-v3-turbo', label: 'Whisper v3 Turbo (Groq · Fastest)' },
-  { id: 'microsoft/mai-transcribe-2', label: 'MAI-Transcribe 2 (2-Speaker)' },
-  { id: 'elevenlabs/scribe-v2', label: 'Scribe v2 (Diarized)' },
-  { id: 'openai/whisper-large-v3', label: 'Whisper v3 (Groq)' },
-];
 
 interface SettingsTabProps {
   savedSettings: AppSettings;
@@ -333,29 +327,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               >
                 {showJimakuKey ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
               </button>
-            </div>
-          </div>
-
-          <div className="field field-span-2">
-            <label htmlFor="ks-set-stt-model">OpenRouter Model</label>
-            <input
-              id="ks-set-stt-model"
-              type="text"
-              value={draft.stt.model}
-              onChange={(e) => setDraft((s) => ({ ...s, stt: { ...s.stt, model: e.target.value } }))}
-            />
-            <div className="row tight mt-sm">
-              {STT_MODEL_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-pressed={draft.stt.model === preset.id}
-                  className={`btn btn-sm ${draft.stt.model === preset.id ? 'btn-primary' : ''}`}
-                  onClick={() => setDraft((s) => ({ ...s, stt: { ...s.stt, model: preset.id } }))}
-                >
-                  {preset.label}
-                </button>
-              ))}
             </div>
           </div>
 

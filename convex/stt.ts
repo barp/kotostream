@@ -8,7 +8,7 @@ import {
   parseDiarizedLlmResponse,
   type SpeakerSegment,
 } from './lib/aiHelpers';
-import { resolveSttModel } from './lib/plans';
+import { DEFAULT_STT_MODEL, resolveConfiguredSttModel } from './lib/plans';
 
 /** Cap base64 payload (~10 MB raw audio) to stay safely inside Convex argument limits */
 const MAX_AUDIO_BASE64_CHARS = 14_000_000;
@@ -223,7 +223,6 @@ export const transcribeChunk = action({
     audioBase64: v.string(),
     mimeType: v.string(),
     durationSec: v.number(),
-    model: v.optional(v.string()),
     contextPrompt: v.optional(v.string()),
     previousTranscript: v.optional(v.string()),
     rms: v.optional(v.number()),
@@ -247,7 +246,7 @@ export const transcribeChunk = action({
     const startedAt = Date.now();
     try {
       const apiKey = requireOpenRouterKey();
-      const model = resolveSttModel(args.model, quota.effectivePlan);
+      const model = resolveConfiguredSttModel(process.env.STT_MODEL);
       const format = normalizeAudioFormat(args.mimeType);
 
       const result = isDedicatedSttModel(model)
@@ -311,7 +310,6 @@ export const transcribeBatchChunk = action({
     mimeType: v.string(),
     chunkOffsetSec: v.number(),
     durationSec: v.number(),
-    model: v.optional(v.string()),
     showTitle: v.optional(v.string()),
     contextPrompt: v.optional(v.string()),
   },
@@ -333,8 +331,8 @@ export const transcribeBatchChunk = action({
 
     try {
       const apiKey = requireOpenRouterKey();
-      const resolved = resolveSttModel(args.model, quota.effectivePlan);
-      const model = isDedicatedSttModel(resolved) ? resolved : 'openai/whisper-large-v3-turbo';
+      const resolved = resolveConfiguredSttModel(process.env.STT_MODEL);
+      const model = isDedicatedSttModel(resolved) ? resolved : DEFAULT_STT_MODEL;
       const format = normalizeAudioFormat(args.mimeType);
 
       const promptParts = [args.showTitle?.trim(), args.contextPrompt?.trim()].filter(Boolean);

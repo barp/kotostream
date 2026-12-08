@@ -12,6 +12,7 @@ export interface PlanLimits {
 }
 
 export const DEFAULT_TRANSLATION_MODEL = 'openai/gpt-4.1-mini';
+export const DEFAULT_STT_MODEL = 'openai/whisper-large-v3-turbo';
 
 export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
   free: {
@@ -21,7 +22,7 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     sttRequestsPerMinute: 10,
     cloudVocabSync: true,
     defaultTranslationModel: DEFAULT_TRANSLATION_MODEL,
-    defaultSttModel: 'openai/whisper-large-v3-turbo',
+    defaultSttModel: DEFAULT_STT_MODEL,
   },
   pro: {
     translationsPerMonth: 5_000,
@@ -30,7 +31,7 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     sttRequestsPerMinute: 45,
     cloudVocabSync: true,
     defaultTranslationModel: DEFAULT_TRANSLATION_MODEL,
-    defaultSttModel: 'openai/whisper-large-v3-turbo',
+    defaultSttModel: DEFAULT_STT_MODEL,
   },
   unlimited: {
     translationsPerMonth: 25_000,
@@ -39,17 +40,9 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     sttRequestsPerMinute: 90,
     cloudVocabSync: true,
     defaultTranslationModel: DEFAULT_TRANSLATION_MODEL,
-    defaultSttModel: 'openai/whisper-large-v3-turbo',
+    defaultSttModel: DEFAULT_STT_MODEL,
   },
 };
-
-export const ALLOWED_STT_MODELS = new Set([
-  'openai/whisper-large-v3-turbo',
-  'openai/whisper-large-v3',
-  'microsoft/mai-transcribe-2',
-  'elevenlabs/scribe-v2',
-  'google/gemini-3.8-flash',
-]);
 
 /**
  * Returns the UTC YYYY-MM period key for a given timestamp.
@@ -100,10 +93,7 @@ export function resolveConfiguredTranslationModel(envModel?: string): string {
   return trimmed || DEFAULT_TRANSLATION_MODEL;
 }
 
-export function resolveSttModel(requested: string | undefined, plan: PlanId): string {
-  const trimmed = requested?.trim();
-  if (trimmed && ALLOWED_STT_MODELS.has(trimmed)) {
-    return trimmed;
-  }
-  return PLAN_LIMITS[plan].defaultSttModel;
+export function resolveConfiguredSttModel(envModel?: string): string {
+  const trimmed = envModel?.trim();
+  return trimmed || DEFAULT_STT_MODEL;
 }

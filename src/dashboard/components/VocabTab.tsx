@@ -447,7 +447,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     try {
       const res = await bulkImportVocabEntries(pending.entries);
       if (!res.persisted) {
-        setMigakuFeedback('error', `Could not save the import: ${res.error ?? 'storage write failed.'}`);
+        setMigakuFeedback('error', `Could not save the import: ${res.error ?? 'cloud sync failed.'}`);
         return;
       }
       const { added, updated } = res;

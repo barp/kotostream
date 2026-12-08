@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_STT_MODEL,
   DEFAULT_TRANSLATION_MODEL,
   getEffectivePlan,
   getPeriodKey,
-  getPlanLimits,
+  resolveConfiguredSttModel,
   resolveConfiguredTranslationModel,
-  resolveSttModel,
 } from '../convex/lib/plans';
 import {
   buildTranslationUserPrompt,
@@ -37,12 +37,13 @@ describe('Convex plans & quota helpers', () => {
     expect(getEffectivePlan({ plan: 'pro', subscriptionStatus: 'past_due', currentPeriodEnd: future }, now)).toBe('free');
   });
 
-  it('resolves backend translation model from env or default and enforces STT allowlist', () => {
+  it('resolves backend translation and STT models from env or hardcoded defaults', () => {
     expect(resolveConfiguredTranslationModel(undefined)).toBe(DEFAULT_TRANSLATION_MODEL);
     expect(resolveConfiguredTranslationModel('   ')).toBe(DEFAULT_TRANSLATION_MODEL);
     expect(resolveConfiguredTranslationModel('google/gemini-3.5-flash')).toBe('google/gemini-3.5-flash');
-    expect(resolveSttModel('elevenlabs/scribe-v2', 'pro')).toBe('elevenlabs/scribe-v2');
-    expect(resolveSttModel('malicious/unknown-model', 'free')).toBe(getPlanLimits('free').defaultSttModel);
+    expect(resolveConfiguredSttModel(undefined)).toBe(DEFAULT_STT_MODEL);
+    expect(resolveConfiguredSttModel('   ')).toBe(DEFAULT_STT_MODEL);
+    expect(resolveConfiguredSttModel('elevenlabs/scribe-v2')).toBe('elevenlabs/scribe-v2');
   });
 });
 
