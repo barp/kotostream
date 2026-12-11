@@ -19,6 +19,7 @@ import { invokeAnkiConnect } from '../core/anki';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
 import { translateJapaneseSentence } from './translate';
 import { downloadJimakuSubtitle, listJimakuFiles, searchJimakuEntries } from './jimaku';
+import { isAllowedNetflixSubtitleUrl } from '../core/netflix-subtitles';
 import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
 
 // Pre-warm MeCab IPADIC dictionary in background so tokenization is instant (<1ms)
@@ -1066,6 +1067,22 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       case 'JIMAKU_DOWNLOAD': {
         try {
           const text = await downloadJimakuSubtitle(message.url);
+          return { text };
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'NETFLIX_FETCH_SUBTITLE': {
+        try {
+          if (!isAllowedNetflixSubtitleUrl(message.url)) {
+            return { error: 'Blocked non-Netflix subtitle URL' };
+          }
+          const res = await fetch(message.url);
+          if (!res.ok) {
+            return { error: `Failed to fetch Netflix subtitles (HTTP ${res.status})` };
+          }
+          const text = await res.text();
           return { text };
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };

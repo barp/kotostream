@@ -25,11 +25,13 @@ import {
   findSubtitleTrackForUrl,
   getSubtitleLibrary,
   markCardSentToAnki,
+  normalizeVideoUrlKey,
   saveSettings,
   saveSubtitleTrack,
   setWordStatus,
   updateSubtitleTrackOffset,
 } from '../../core/storage';
+import type { NetflixSubtitleTrackInfo } from '../../core/netflix-subtitles';
 import { exportCardToAnki } from '../../core/anki';
 import { captureCleanVideoScreenshot } from '../screenshot';
 import type { SiteAdapter } from '../adapters/base';
@@ -67,6 +69,11 @@ export class OverlayManager {
   private activeTrackName: string | null = null;
   private subtitleOffsetSec = 0;
   private lastAutoLoadedUrl = '';
+  private lastNormalizedUrlKey = '';
+  private userTrackOverrideUrlKey: string | null = null;
+  private availableNativeTracks: NetflixSubtitleTrackInfo[] = [];
+  private onSelectNativeTrack: ((track: NetflixSubtitleTrackInfo) => Promise<void>) | null = null;
+  private onTrackStateChanged: (() => void) | null = null;
   private sidebarMode: 'browser' | 'library' = 'browser';
   private browserActiveIds: Set<string> = new Set();
   private browserWindowRange: { start: number; end: number } | null = null;
@@ -650,6 +657,16 @@ export class OverlayManager {
         void safeSendMessage({ type: 'OPEN_DASHBOARD', tab: 'subtitles' });
         return;
       }
+      const nativeTrackBtn = target.closest<HTMLElement>('[data-native-track-idx]');
+      if (nativeTrackBtn?.dataset.nativeTrackIdx !== undefined) {
+        const idx = Number(nativeTrackBtn.dataset.nativeTrackIdx);
+        const nativeTrack = this.availableNativeTracks[idx];
+        if (nativeTrack && this.onSelectNativeTrack) {
+          this.setSidebarOpen(false);
+          void this.onSelectNativeTrack(nativeTrack);
+        }
+        return;
+      }
       const trackItem = target.closest<HTMLElement>('[data-track-id]');
       if (trackItem?.dataset.trackId) {
         void this.loadSavedTrackById(trackItem.dataset.trackId);
@@ -816,6 +833,12 @@ export class OverlayManager {
 
     if (this.lastAutoLoadedUrl !== window.location.href) {
       this.lastAutoLoadedUrl = window.location.href;
+      const nextUrlKey = normalizeVideoUrlKey(window.location.href);
+      if (this.lastNormalizedUrlKey && this.lastNormalizedUrlKey !== nextUrlKey) {
+        this.userTrackOverrideUrlKey = null;
+        this.clearLoadedTrack();
+      }
+      this.lastNormalizedUrlKey = nextUrlKey;
       void this.tryAutoLoadSavedTrack();
     }
   }
@@ -860,15 +883,105 @@ export class OverlayManager {
     }
     document.querySelectorAll('#kotostream-overlay-host').forEach((el) => el.remove());
     this.mountedContainer = null;
+    this.onTrackStateChanged?.();
+  }
+
+  public setNativeTrackHandlers(handlers: {
+    onSelectNativeTrack?: (track: NetflixSubtitleTrackInfo) => Promise<void>;
+    onTrackStateChanged?: () => void;
+  }) {
+    this.onSelectNativeTrack = handlers.onSelectNativeTrack ?? null;
+    this.onTrackStateChanged = handlers.onTrackStateChanged ?? null;
+  }
+
+  public setAvailableNativeTracks(tracks: NetflixSubtitleTrackInfo[]) {
+    this.availableNativeTracks = tracks;
+    if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'library') {
+      void this.renderLibrarySidebar();
+    }
+  }
+
+  public hasFullTrackLoaded(): boolean {
+    return this.loadedFileSubtitles.length > 0;
+  }
+
+  public hasUserTrackOverrideForCurrentUrl(): boolean {
+    return this.userTrackOverrideUrlKey === normalizeVideoUrlKey(window.location.href);
+  }
+
+  public clearLoadedTrack() {
+    this.activeTrackId = null;
+    this.activeTrackName = null;
+    this.subtitleOffsetSec = 0;
+    this.loadedFileSubtitles = [];
+    this.subtitleHistory = [];
+    this.currentSubtitle = null;
+    this.committedSubtitle = null;
+    this.activeCuesForCurrentSub = [];
+    this.browserActiveIds = new Set();
+    this.browserLinesCache = null;
+    this.browserWindowRange = null;
+    this.browserWindowCenterIdx = null;
+    this.syncGroupEl.classList.remove('ks-visible');
+    this.subtitleBoxEl.classList.add('ks-empty');
+    this.subtitleBoxEl.innerHTML = '';
+    this.updateCaptureButtonAppearance();
+    if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
+      this.renderSubtitleBrowser();
+    }
+    this.onTrackStateChanged?.();
+  }
+
+  public setNativeDomSubtitle(text: string | null) {
+    if (!this.settings.enabled || this.loadedFileSubtitles.length > 0) return;
+    if (!text) {
+      if (this.currentSubtitle?.id.startsWith('netflix-dom-')) {
+        this.currentSubtitle = null;
+        this.committedSubtitle = null;
+        this.activeCuesForCurrentSub = [];
+        if (!this.popoverEl.classList.contains('ks-open')) {
+          this.activeRowRange = null;
+        }
+        this.subtitleBoxEl.classList.add('ks-empty');
+        this.subtitleBoxEl.innerHTML = '';
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const line: SubtitleLine = {
+      id: `netflix-dom-${now}`,
+      text,
+      timestampMs: now,
+      videoTimeSec: this.video?.currentTime,
+      source: 'demo',
+    };
+    this.activeCuesForCurrentSub = [line];
+    this.setSubtitle(line, false);
+
+    if (this.subtitleHistory[0]?.text !== text) {
+      this.subtitleHistory.unshift(line);
+      if (this.subtitleHistory.length > 300) {
+        this.subtitleHistory.pop();
+      }
+      this.browserLinesCache = null;
+      if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
+        this.renderSubtitleBrowser();
+      }
+    }
   }
 
   private async tryAutoLoadSavedTrack() {
     if (!this.settings.enabled) return;
+    const requestUrlKey = normalizeVideoUrlKey(window.location.href);
     const match = await findSubtitleTrackForUrl(window.location.href);
     if (!this.settings.enabled) return;
+    if (normalizeVideoUrlKey(window.location.href) !== requestUrlKey) return;
     if (match && match.cues.length > 0) {
       this.applyLoadedTrack(match);
       this.showToast(`Auto-loaded subtitles: ${match.fileName} (${match.cues.length} lines)`);
+    } else {
+      this.onTrackStateChanged?.();
     }
   }
 
@@ -877,6 +990,12 @@ export class OverlayManager {
   }
 
   public applyLoadedTrack(track: SavedSubtitleTrack) {
+    const currentUrlKey = normalizeVideoUrlKey(window.location.href);
+    if (track.source !== 'netflix') {
+      this.userTrackOverrideUrlKey = currentUrlKey;
+    } else {
+      this.userTrackOverrideUrlKey = null;
+    }
     this.activeTrackId = track.id;
     this.activeTrackName = track.fileName;
     this.subtitleOffsetSec = track.offsetSec || 0;
@@ -896,8 +1015,11 @@ export class OverlayManager {
     this.syncFileSubtitleToVideo();
     if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
       this.renderSubtitleBrowser();
+    } else if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'library') {
+      void this.renderLibrarySidebar();
     }
     window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
+    this.onTrackStateChanged?.();
   }
 
   private async loadSavedTrackById(trackId: string) {
@@ -2689,14 +2811,33 @@ export class OverlayManager {
       return;
     }
 
-    if (lib.length === 0) {
+    if (lib.length === 0 && this.availableNativeTracks.length === 0) {
       this.sidebarListEl.removeAttribute('role');
       this.sidebarListEl.innerHTML = `<div class="ks-sidebar-empty">No saved subtitle tracks yet. Search Jimaku.cc or import/pre-generate an .srt file in the Dashboard!</div>`;
       return;
     }
 
     this.sidebarListEl.setAttribute('role', 'list');
-    this.sidebarListEl.innerHTML = lib
+    const nativeItemsHtml = this.availableNativeTracks
+      .map((nt, idx) => {
+        const expectedId = `netflix:${nt.movieId || 'current'}:${nt.trackId}`;
+        const isCurrent = this.activeTrackId === expectedId;
+        const badge = nt.isClosedCaptions ? 'Netflix · CC' : 'Netflix Native';
+        return `
+          <div role="listitem">
+            <button type="button" class="ks-history-item ks-lib-item-btn ${isCurrent ? 'ks-lib-current' : ''}" data-native-track-idx="${idx}" aria-pressed="${isCurrent}">
+              <div class="ks-history-meta">
+                <span>${escapeHtml(badge)} · ${escapeHtml(nt.format.toUpperCase())}</span>
+                <span>${isCurrent ? 'Active' : 'Built-in'}</span>
+              </div>
+              <div class="ks-history-text ks-lib-item-title">${escapeHtml(nt.displayName)}</div>
+              <div class="ks-lib-item-file">${escapeHtml(this.adapter.getMediaTitle())}</div>
+            </button>
+          </div>`;
+      })
+      .join('');
+
+    const savedItemsHtml = lib
       .map((track) => {
         const isCurrent = track.id === this.activeTrackId;
         const sourceLabel =
@@ -2704,7 +2845,9 @@ export class OverlayManager {
             ? 'AI Pre-Scan'
             : track.source === 'file'
               ? 'Local File'
-              : 'Jimaku';
+              : track.source === 'netflix'
+                ? 'Netflix'
+                : 'Jimaku';
         return `
           <div role="listitem">
             <button type="button" class="ks-history-item ks-lib-item-btn ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}" aria-pressed="${isCurrent}">
@@ -2718,6 +2861,8 @@ export class OverlayManager {
           </div>`;
       })
       .join('');
+
+    this.sidebarListEl.innerHTML = `${nativeItemsHtml}${savedItemsHtml}`;
   }
 
   public hideToast() {

@@ -5,6 +5,7 @@ import {
   findSubtitleAtTime,
   formatSubtitlesToSrt,
   parseSubtitleFile,
+  parseTtmlSubtitle,
 } from '../src/core/subtitle-parser';
 import { normalizeVideoUrlKey } from '../src/core/storage';
 
@@ -53,16 +54,60 @@ describe('subtitle-parser & library helpers', () => {
     expect(findCueIndexNearTime([], 5)).toBe(0); // empty transcript is safe
   });
 
-  it('parses WebVTT files', () => {
+  it('parses WebVTT files and strips ruby rt/rp furigana tags', () => {
     const vtt = `WEBVTT
 
 00:01.000 --> 00:03.500
-日本語の字幕テスト
+<ruby>日本語<rp>(</rp><rt>にほんご</rt><rp>)</rp></ruby>の字幕テスト
 `;
     const cues = parseSubtitleFile(vtt);
     expect(cues).toHaveLength(1);
     expect(cues[0].videoTimeSec).toBe(1);
     expect(cues[0].endTimeSec).toBe(3.5);
+    expect(cues[0].text).toBe('日本語の字幕テスト');
+  });
+
+  it('parses Netflix TTML/DFXP XML subtitles with tick timestamps and strips TTML2 ruby text', () => {
+    const ttml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttp="http://www.w3.org/ns/ttml#parameter"
+    xmlns:tts="http://www.w3.org/ns/ttml#styling"
+    ttp:tickRate="10000000"
+    xml:lang="ja">
+  <head>
+    <styling>
+      <style xml:id="style.default"/>
+      <style xml:id="style.ruby" tts:ruby="container"/>
+      <style xml:id="style.rubyBase" tts:ruby="base"/>
+      <style xml:id="style.rubyText" tts:ruby="text"/>
+      <style xml:id="style.rubyTextChild" style="style.rubyText"/>
+    </styling>
+  </head>
+  <body>
+    <div>
+      <p begin="15000000t" end="42000000t" xml:id="subtitle0">
+        <span style="style.ruby"><span style="style.rubyBase">漢字</span><span style="style.rubyText">かんじ</span></span>を読む<br/>次の<span style="style.rubyTextChild">よみ</span>行 &amp; テスト
+      </p>
+      <p begin="00:00:05.000" dur="2.5s" xml:id="subtitle1">
+        <span tts:ruby="base">明日</span><span tts:ruby="text">あした</span>また会おう
+      </p>
+    </div>
+  </body>
+</tt>`;
+
+    const cues = parseSubtitleFile(ttml);
+    expect(cues).toHaveLength(2);
+    expect(cues[0].videoTimeSec).toBeCloseTo(1.5, 3);
+    expect(cues[0].endTimeSec).toBeCloseTo(4.2, 3);
+    expect(cues[0].text).toBe('漢字を読む\n次の行 & テスト');
+    expect(cues[0].source).toBe('file');
+
+    expect(cues[1].videoTimeSec).toBeCloseTo(5.0, 3);
+    expect(cues[1].endTimeSec).toBeCloseTo(7.5, 3);
+    expect(cues[1].text).toBe('明日また会おう');
+
+    // Direct parseTtmlSubtitle call produces identical results
+    expect(parseTtmlSubtitle(ttml)).toHaveLength(2);
   });
 
   it('parses ASS files and returns both overlapping speaker cues at the same timestamp', () => {

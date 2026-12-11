@@ -678,7 +678,9 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
                           ? 'AI Pre-Scan'
                           : track.source === 'file'
                             ? 'Local File'
-                            : 'Jimaku'}
+                            : track.source === 'netflix'
+                              ? 'Netflix'
+                              : 'Jimaku'}
                       </span>
                     </td>
                     <td className="tabular-cell">{track.cues.length}</td>

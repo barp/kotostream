@@ -8,6 +8,7 @@ import { genericAdapter } from './adapters/generic';
 import type { SiteAdapter } from './adapters/base';
 import { OverlayManager } from './overlay/OverlayManager';
 import { startVideoPrescan, stopVideoPrescan } from './prescan';
+import { NetflixSubtitleController } from './netflix-subtitles-loader';
 
 const ADAPTERS: SiteAdapter[] = [
   primeVideoAdapter,
@@ -33,6 +34,7 @@ async function init() {
   const [settings, vocabMap] = await Promise.all([getSettings(), getVocabMap()]);
   let isEnabled = settings.enabled;
   const overlay = new OverlayManager(adapter, settings, vocabMap);
+  let netflixSubs: NetflixSubtitleController | null = null;
 
   const tryMount = () => {
     if (!isEnabled) return;
@@ -46,7 +48,52 @@ async function init() {
     if (adapter.id === 'prime') {
       adapter.getMediaTitle();
     }
+    if (netflixSubs) {
+      netflixSubs.syncUrl(window.location.href);
+    }
   };
+
+  if (adapter.id === 'netflix') {
+    netflixSubs = new NetflixSubtitleController({
+      getMediaTitle: () => adapter.getMediaTitle(),
+      isEnabled: () => isEnabled,
+      hasFullTrackLoaded: () => overlay.hasFullTrackLoaded(),
+      hasUserTrackOverride: () => overlay.hasUserTrackOverrideForCurrentUrl(),
+      onAutoLoadTrack: (track) => {
+        if (!isEnabled) return;
+        tryMount();
+        overlay.applyLoadedTrack(track);
+        overlay.showToast(`Loaded ${track.fileName} (${track.cues.length} lines)`);
+      },
+      onAvailableTracksChanged: (tracks) => {
+        overlay.setAvailableNativeTracks(tracks);
+      },
+      onDomSubtitle: (text) => {
+        if (!isEnabled) return;
+        if (text) tryMount();
+        overlay.setNativeDomSubtitle(text);
+      },
+    });
+
+    overlay.setNativeTrackHandlers({
+      onSelectNativeTrack: async (trackInfo) => {
+        if (!netflixSubs) return;
+        const loaded = await netflixSubs.loadTrack(trackInfo);
+        if (loaded) {
+          overlay.applyLoadedTrack(loaded);
+          overlay.showToast(`Loaded ${loaded.fileName} (${loaded.cues.length} lines)`);
+        } else {
+          overlay.showToast(`Could not load ${trackInfo.displayName}`);
+        }
+      },
+      onTrackStateChanged: () => {
+        netflixSubs?.refreshState();
+      },
+    });
+
+    netflixSubs.start();
+    window.addEventListener('popstate', () => netflixSubs?.syncUrl(window.location.href));
+  }
 
   tryMount();
 
@@ -146,6 +193,7 @@ async function init() {
         if (isEnabled) {
           tryMount();
         }
+        netflixSubs?.refreshState();
       });
       sendResponse({ ok: true });
       return false;
@@ -211,6 +259,7 @@ async function init() {
         if (isEnabled) {
           tryMount();
         }
+        netflixSubs?.refreshState();
       });
     }
   });

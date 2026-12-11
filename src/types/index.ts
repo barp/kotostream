@@ -98,7 +98,7 @@ export interface SavedSubtitleTrack {
   urlKey?: string;
   /** Timing sync offset in seconds (positive delays subtitles, negative advances them) */
   offsetSec: number;
-  source: 'jimaku' | 'file' | 'generated';
+  source: 'jimaku' | 'file' | 'generated' | 'netflix';
   cues: SubtitleLine[];
   createdAt: number;
   updatedAt: number;
@@ -377,6 +377,7 @@ export type ExtensionMessage =
   | { type: 'JIMAKU_SEARCH'; query: string }
   | { type: 'JIMAKU_LIST_FILES'; entryId: number; episode?: number }
   | { type: 'JIMAKU_DOWNLOAD'; url: string }
+  | { type: 'NETFLIX_FETCH_SUBTITLE'; url: string }
   | { type: 'GET_PAGE_MEDIA_INFO' }
   | { type: 'APPLY_SUBTITLE_TRACK'; track: SavedSubtitleTrack }
   | { type: 'SET_ENABLED'; enabled: boolean }

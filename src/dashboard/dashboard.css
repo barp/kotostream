@@ -1170,6 +1170,7 @@ select.input-base,
 .pill.source-jimaku { background: rgba(116, 123, 255, 0.2); color: #c7d2fe; border: 1px solid rgba(148, 155, 255, 0.28); }
 .pill.source-file { background: rgba(56, 189, 248, 0.16); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.28); }
 .pill.source-generated { background: rgba(168, 85, 247, 0.2); color: #e9d5ff; border: 1px solid rgba(192, 132, 252, 0.3); }
+.pill.source-netflix { background: rgba(239, 68, 68, 0.18); color: #fecaca; border: 1px solid rgba(248, 113, 113, 0.32); }
 
 /* Collapsible Advanced Settings Disclosure */
 .advanced-section {

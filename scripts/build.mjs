@@ -152,6 +152,28 @@ async function runBuild() {
     },
   });
 
+  // 2b. Build MAIN-world Netflix subtitle bridge as a self-contained IIFE bundle
+  await build({
+    root: rootDir,
+    configFile: false,
+    build: {
+      outDir: distDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      lib: {
+        entry: path.join(rootDir, 'src/content/netflix-bridge.ts'),
+        name: 'KotoStreamNetflixBridge',
+        formats: ['iife'],
+        fileName: () => 'netflix-bridge.js',
+      },
+      rollupOptions: {
+        output: {
+          extend: true,
+        },
+      },
+    },
+  });
+
   // 3. Generate PNG icons
   const iconsDir = path.join(distDir, 'icons');
   fs.mkdirSync(iconsDir, { recursive: true });
