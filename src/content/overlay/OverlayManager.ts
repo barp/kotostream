@@ -818,7 +818,7 @@ export class OverlayManager {
     video.removeEventListener('play', this.handleVideoStateSync);
     video.removeEventListener('playing', this.handleVideoStateSync);
     video.removeEventListener('pause', this.handleVideoStateSync);
-    video.removeEventListener('waiting', this.handleVideoStateSync);
+    video.removeEventListener('waiting', this.handleVideoWaiting);
     video.removeEventListener('seeked', this.handleVideoSeeked);
     video.removeEventListener('ratechange', this.handleVideoStateSync);
 
@@ -826,7 +826,7 @@ export class OverlayManager {
     video.addEventListener('play', this.handleVideoStateSync);
     video.addEventListener('playing', this.handleVideoStateSync);
     video.addEventListener('pause', this.handleVideoStateSync);
-    video.addEventListener('waiting', this.handleVideoStateSync);
+    video.addEventListener('waiting', this.handleVideoWaiting);
     video.addEventListener('seeked', this.handleVideoSeeked);
     video.addEventListener('ratechange', this.handleVideoStateSync);
     void this.emitVideoTimeSync(true);
@@ -873,7 +873,7 @@ export class OverlayManager {
       this.video.removeEventListener('play', this.handleVideoStateSync);
       this.video.removeEventListener('playing', this.handleVideoStateSync);
       this.video.removeEventListener('pause', this.handleVideoStateSync);
-      this.video.removeEventListener('waiting', this.handleVideoStateSync);
+      this.video.removeEventListener('waiting', this.handleVideoWaiting);
       this.video.removeEventListener('seeked', this.handleVideoSeeked);
       this.video.removeEventListener('ratechange', this.handleVideoStateSync);
     }
@@ -1051,7 +1051,11 @@ export class OverlayManager {
     return `${sign}${sec.toFixed(1)}s`;
   }
 
-  private async emitVideoTimeSync(force = false, seeked = false): Promise<void> {
+  private async emitVideoTimeSync(
+    force = false,
+    seeked = false,
+    playingOverride?: boolean
+  ): Promise<void> {
     if (!this.video) return;
     const isBuffering =
       this.captureState.status === 'buffering' ||
@@ -1064,10 +1068,15 @@ export class OverlayManager {
     if (!force && now - this.lastVideoSyncSentAt < minIntervalMs) return;
     this.lastVideoSyncSentAt = now;
 
+    const playing =
+      playingOverride !== undefined
+        ? playingOverride
+        : !this.video.paused && !this.video.ended && this.video.readyState >= 3;
+
     await safeSendMessage({
       type: 'VIDEO_TIME_SYNC',
       currentTimeSec: this.video.currentTime,
-      playing: !this.video.paused && !this.video.ended && this.video.readyState >= 2,
+      playing,
       playbackRate: this.video.playbackRate || 1,
       sentAtMs: now,
       seeked,
@@ -1076,6 +1085,10 @@ export class OverlayManager {
 
   private handleVideoStateSync = () => {
     void this.emitVideoTimeSync(true, false);
+  };
+
+  private handleVideoWaiting = () => {
+    void this.emitVideoTimeSync(true, false, false);
   };
 
   private handleVideoSeeked = () => {

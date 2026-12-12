@@ -30,8 +30,21 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+let sharedPreviewAudioCtx: AudioContext | null = null;
 let activeAudioStopper: (() => void) | null = null;
 let activeAudioSeq = 0;
+
+function getPreviewAudioContext(): AudioContext {
+  if (sharedPreviewAudioCtx && sharedPreviewAudioCtx.state !== 'closed') {
+    return sharedPreviewAudioCtx;
+  }
+  try {
+    sharedPreviewAudioCtx = new AudioContext({ latencyHint: 'playback' });
+  } catch {
+    sharedPreviewAudioCtx = new AudioContext();
+  }
+  return sharedPreviewAudioCtx;
+}
 
 export function stopActiveBase64Audio(): void {
   activeAudioSeq++;
@@ -43,8 +56,9 @@ export function stopActiveBase64Audio(): void {
 }
 
 /**
- * Plays a base64 audio clip using Web Audio API (immune to Amazon Prime / Netflix media-src CSP!).
- * Stops any previously playing preview clip so rapid clicks never stack audio.
+ * Plays a base64 audio clip using a shared Web Audio API context (immune to Amazon Prime / Netflix
+ * media-src CSP!) with smooth fade-in and fade-out gain ramps so starting, stopping, or rapidly
+ * re-clicking preview clips never pops or leaks hardware audio streams.
  */
 export async function playBase64Audio(
   base64: string,
@@ -55,39 +69,79 @@ export async function playBase64Audio(
   const seq = ++activeAudioSeq;
 
   try {
-    const ctx = new AudioContext();
+    const ctx = getPreviewAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
     const arrayBuffer = base64ToArrayBuffer(base64);
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
     if (seq !== activeAudioSeq) {
-      void ctx.close().catch(() => {});
       onEnded?.();
       return;
     }
+
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(ctx.destination);
+    const gainNode = ctx.createGain();
+    const now = ctx.currentTime;
+    gainNode.gain.setValueAtTime(0, now);
+    gainNode.gain.linearRampToValueAtTime(1, now + 0.004);
 
-    let stopped = false;
+    source.connect(gainNode);
+    gainNode.connect(ctx.destination);
+
+    let finished = false;
+    let cleaned = false;
+    const cleanupNodes = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        source.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+
     const finish = () => {
-      if (stopped) return;
-      stopped = true;
+      if (finished) return;
+      finished = true;
       if (activeAudioStopper === stop) activeAudioStopper = null;
-      void ctx.close().catch(() => {});
+      cleanupNodes();
       onEnded?.();
     };
+
     const stop = () => {
-      if (stopped) return;
+      if (finished) return;
+      finished = true;
+      if (activeAudioStopper === stop) activeAudioStopper = null;
+      // Keep onended bound to cleanupNodes so nodes disconnect AFTER the 12ms fade actually finishes
+      source.onended = cleanupNodes;
       try {
-        source.stop();
+        const t = ctx.currentTime;
+        if (typeof gainNode.gain.cancelAndHoldAtTime === 'function') {
+          gainNode.gain.cancelAndHoldAtTime(t);
+        } else {
+          const cur = gainNode.gain.value;
+          gainNode.gain.cancelScheduledValues(t);
+          gainNode.gain.setValueAtTime(cur, t);
+        }
+        gainNode.gain.linearRampToValueAtTime(0, t + 0.012);
+        source.stop(t + 0.015);
+        window.setTimeout(cleanupNodes, 250);
       } catch {
-        // ignore if already stopped
+        cleanupNodes();
       }
-      finish();
+      onEnded?.();
     };
 
     activeAudioStopper = stop;
     source.onended = finish;
-    source.start(0);
+    source.start(now);
   } catch {
     if (seq !== activeAudioSeq) {
       onEnded?.();

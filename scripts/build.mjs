@@ -174,6 +174,22 @@ async function runBuild() {
     },
   });
 
+  // 2c. Build real-time AudioWorklet processor as an ES module for audioWorklet.addModule()
+  await build({
+    root: rootDir,
+    configFile: false,
+    build: {
+      outDir: distDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      lib: {
+        entry: path.join(rootDir, 'src/offscreen/capture-worklet.ts'),
+        formats: ['es'],
+        fileName: () => 'capture-worklet.js',
+      },
+    },
+  });
+
   // 3. Generate PNG icons
   const iconsDir = path.join(distDir, 'icons');
   fs.mkdirSync(iconsDir, { recursive: true });

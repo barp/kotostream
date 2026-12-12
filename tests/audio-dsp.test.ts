@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ContiguousMediaClock,
   TARGET_SAMPLE_RATE,
   TimestampedAudioRing,
   encodeWav,
   interleaveStereoToInt16,
+  masterSentenceAudioPcm,
   resampleTo16k,
 } from '../src/core/audio-dsp';
 
@@ -281,5 +283,271 @@ describe('TimestampedAudioRing exact sentence extraction', () => {
     expect(sliced).not.toBeNull();
     const durSec = sliced!.length / TARGET_SAMPLE_RATE;
     expect(durSec).toBeGreaterThanOrEqual(0.2);
+  });
+});
+
+describe('zero-pop ContiguousMediaClock, ring continuity, and studio mastering', () => {
+  it('eliminates periodic jitter popping on a continuous 48 kHz stereo sine wave under aggressive +/-25ms clock jitter', () => {
+    const sampleRate = 48000;
+    const chunkFrames = 1024;
+    const ring = new TimestampedAudioRing(60, sampleRate, 2);
+    const clock = new ContiguousMediaClock();
+
+    const freq = 440;
+    const amp = 0.5;
+    const totalChunks = 150; // ~3.2s of audio starting at media t=10.0s
+    const baseWallMs = 1_700_000_000_000;
+    let sampleCursor = 0;
+
+    // Alternating +/-25ms wall-clock & VIDEO_TIME_SYNC jitter (which previously chopped ~200-1000 samples every frame!)
+    const jitterPatternMs = [0, 22, -19, 14, -24, 18, -12, 25, -21, 9];
+
+    for (let c = 0; c < totalChunks; c++) {
+      const left = new Float32Array(chunkFrames);
+      const right = new Float32Array(chunkFrames);
+      for (let i = 0; i < chunkFrames; i++) {
+        const s = Math.sin((2 * Math.PI * freq * (sampleCursor + i)) / sampleRate) * amp;
+        left[i] = s;
+        right[i] = s * 0.8;
+      }
+      sampleCursor += chunkFrames;
+
+      const trueElapsedSec = sampleCursor / sampleRate;
+      const jitterMs = jitterPatternMs[c % jitterPatternMs.length];
+      const noisyNowMs = baseWallMs + trueElapsedSec * 1000 + jitterMs;
+      const syncMediaTime = 10.0 + trueElapsedSec + ((c % 3) - 1) * 0.015;
+
+      const tick = clock.advance(chunkFrames, sampleRate, noisyNowMs, 0.075, {
+        received: true,
+        timeSec: syncMediaTime,
+        wallMs: noisyNowMs,
+        playing: true,
+        playbackRate: 1,
+      });
+
+      if (tick.startNewSegment) ring.startNewSegment();
+      ring.push(interleaveStereoToInt16(left, right), tick.startSec, tick.endSec, {
+        contiguous: tick.contiguous,
+      });
+    }
+
+    const detailed = ring.sliceByTimeRangeDetailed(10.5, 12.5, 0.2, 0.2);
+    expect(detailed).not.toBeNull();
+    expect(detailed!.spliceOffsets).toEqual([]);
+
+    // Theoretical max adjacent sample delta for 440 Hz @ 48 kHz amp 0.5 is 16384 * 2*pi*440/48000 = ~944.
+    // Even ONE dropped/chopped sample causes a sharp discontinuity pop (> 3000-20000).
+    let maxLeftDelta = 0;
+    let maxRightDelta = 0;
+    const pcm = detailed!.samples;
+    for (let i = 2; i < pcm.length; i += 2) {
+      const dl = Math.abs(pcm[i] - pcm[i - 2]);
+      const dr = Math.abs(pcm[i + 1] - pcm[i - 1]);
+      if (dl > maxLeftDelta) maxLeftDelta = dl;
+      if (dr > maxRightDelta) maxRightDelta = dr;
+    }
+
+    expect(maxLeftDelta).toBeLessThan(1050);
+    expect(maxRightDelta).toBeLessThan(850);
+  });
+
+  it('detects mid-sentence pause/resume splice points and smooths the step discontinuity cleanly', () => {
+    const sampleRate = 48000;
+    const ring = new TimestampedAudioRing(60, sampleRate, 2);
+    const halfFrames = sampleRate; // 1.0s
+
+    // Pre-pause [10.0, 11.0]: ends near +0.65
+    const left1 = new Float32Array(halfFrames).fill(0.65);
+    const right1 = new Float32Array(halfFrames).fill(0.65);
+    // Add slight AC carrier so it's not pure DC (DC blocker preserves AC)
+    for (let i = 0; i < halfFrames; i++) {
+      const v = Math.sin((2 * Math.PI * 300 * i) / sampleRate) * 0.6;
+      left1[i] = v;
+      right1[i] = v;
+    }
+    // Force boundary sample right at +0.65 -> -0.65 step jump across pause/resume
+    const left2 = new Float32Array(halfFrames);
+    const right2 = new Float32Array(halfFrames);
+    for (let i = 0; i < halfFrames; i++) {
+      // Opposite phase sine starting at -0.65 (huge discontinuity at splice!)
+      const v = -Math.cos((2 * Math.PI * 300 * i) / sampleRate) * 0.65;
+      left2[i] = v;
+      right2[i] = v;
+    }
+    // End of part 1 near +0.65 (at phase pi/2)
+    for (let i = 0; i < halfFrames; i++) {
+      const v = Math.cos((2 * Math.PI * 300 * (halfFrames - 1 - i)) / sampleRate) * 0.65;
+      left1[i] = v;
+      right1[i] = v;
+    }
+
+    ring.push(interleaveStereoToInt16(left1, right1), 10.0, 11.0, { contiguous: false });
+    ring.push(interleaveStereoToInt16(left2, right2), 11.0, 12.0, { contiguous: false });
+
+    const detailed = ring.sliceByTimeRangeDetailed(10.0, 12.0, 0.0, 0.0);
+    expect(detailed).not.toBeNull();
+    expect(detailed!.spliceOffsets.length).toBe(1);
+
+    const spliceIdx = detailed!.spliceOffsets[0];
+    const rawStep = Math.abs(detailed!.samples[spliceIdx * 2] - detailed!.samples[(spliceIdx - 1) * 2]);
+    expect(rawStep).toBeGreaterThan(30000); // Massive raw pop before mastering
+
+    const mastered = masterSentenceAudioPcm(detailed!.samples, sampleRate, 2, {
+      spliceOffsets: detailed!.spliceOffsets,
+      normalize: false,
+      declick: false,
+    });
+
+    const masteredStep = Math.abs(mastered[spliceIdx * 2] - mastered[(spliceIdx - 1) * 2]);
+    expect(masteredStep).toBeLessThan(1500); // Step pop completely eliminated!
+  });
+
+  it('removes DC offset, erases isolated digital glitch clicks, and guarantees zero-amplitude Hann fades at edges', () => {
+    const sampleRate = 48000;
+    const frames = sampleRate; // 1.0s
+    const left = new Float32Array(frames);
+    const right = new Float32Array(frames);
+
+    for (let i = 0; i < frames; i++) {
+      // 350 Hz tone + huge +0.30 DC offset
+      const s = Math.sin((2 * Math.PI * 350 * i) / sampleRate) * 0.35 + 0.3;
+      left[i] = s;
+      right[i] = s;
+    }
+    // Inject isolated 1-sample and 2-sample digital glitch clicks
+    left[20000] = -0.95;
+    right[20000] = -0.95;
+    left[30000] = 0.98;
+    left[30001] = 0.96;
+
+    const raw = interleaveStereoToInt16(left, right);
+    const mastered = masterSentenceAudioPcm(raw, sampleRate, 2, { normalize: false });
+
+    // Edges must be exact 0 (zero boundary click)
+    expect(mastered[0]).toBe(0);
+    expect(mastered[1]).toBe(0);
+    expect(mastered[mastered.length - 2]).toBe(0);
+    expect(mastered[mastered.length - 1]).toBe(0);
+
+    // DC mean must be stripped to near zero
+    let sumL = 0;
+    for (let i = 0; i < mastered.length; i += 2) sumL += mastered[i];
+    expect(Math.abs(sumL / frames)).toBeLessThan(80);
+
+    // Both injected digital clicks must be repaired smoothly
+    expect(Math.abs(mastered[20000 * 2] - mastered[19999 * 2])).toBeLessThan(1500);
+    expect(Math.abs(mastered[30000 * 2] - mastered[29999 * 2])).toBeLessThan(1500);
+  });
+
+  it('conservatively levels quiet dialogue without amplifying silence or clipping loud peaks', () => {
+    const sampleRate = 48000;
+    const frames = sampleRate;
+
+    // Quiet dialogue (~ -26 dBFS)
+    const quiet = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      quiet[i] = Math.sin((2 * Math.PI * 300 * i) / sampleRate) * 0.05;
+    }
+    const quietMastered = masterSentenceAudioPcm(interleaveStereoToInt16(quiet, quiet), sampleRate, 2);
+    let quietPeak = 0;
+    for (let i = 0; i < quietMastered.length; i++) {
+      const a = Math.abs(quietMastered[i]);
+      if (a > quietPeak) quietPeak = a;
+    }
+    // Should be boosted (~2.5x max) from ~1638 up to ~4096, never clipped
+    expect(quietPeak).toBeGreaterThan(3200);
+    expect(quietPeak).toBeLessThan(5500);
+
+    // Near-silent noise floor (~0.001) must NOT be amplified
+    const noise = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      noise[i] = Math.sin((2 * Math.PI * 300 * i) / sampleRate) * 0.001;
+    }
+    const noiseMastered = masterSentenceAudioPcm(interleaveStereoToInt16(noise, noise), sampleRate, 2);
+    let noisePeak = 0;
+    for (let i = 0; i < noiseMastered.length; i++) {
+      const a = Math.abs(noiseMastered[i]);
+      if (a > noisePeak) noisePeak = a;
+    }
+    expect(noisePeak).toBeLessThan(60);
+  });
+
+  it('anti-aliases above-Nyquist frequencies cleanly during 48 kHz -> 16 kHz Lanczos-3 downsampling', () => {
+    // 14 kHz tone is above 8 kHz Nyquist for 16 kHz output; a proper anti-aliased resampler
+    // must strongly attenuate it instead of folding it down into an audible 2 kHz whine.
+    const srcRate = 48000;
+    const input = new Float32Array(srcRate);
+    for (let i = 0; i < srcRate; i++) {
+      input[i] = Math.sin((2 * Math.PI * 14000 * i) / srcRate) * 0.8;
+    }
+    const down = resampleTo16k([input], srcRate);
+    let sumSq = 0;
+    for (let i = 200; i < down.length - 200; i++) {
+      const s = down[i] / 32768;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / (down.length - 400));
+    expect(rms).toBeLessThan(0.03); // > 25 dB attenuation of aliased energy
+  });
+
+  it('ContiguousMediaClock starts a new segment on large unannounced seeks (> 650ms)', () => {
+    const clock = new ContiguousMediaClock();
+    const baseMs = 100000;
+
+    const t1 = clock.advance(1024, 48000, baseMs, 0.06, {
+      received: true,
+      timeSec: 10.0,
+      wallMs: baseMs,
+      playing: true,
+      playbackRate: 1,
+    });
+    expect(t1.startNewSegment).toBe(false);
+
+    const t2 = clock.advance(1024, 48000, baseMs + 21, 0.06, {
+      received: true,
+      timeSec: 10.021,
+      wallMs: baseMs + 21,
+      playing: true,
+      playbackRate: 1,
+    });
+    expect(t2.contiguous).toBe(true);
+    expect(t2.startNewSegment).toBe(false);
+
+    // Sudden jump to 45.0s without explicit seeked event
+    const t3 = clock.advance(1024, 48000, baseMs + 43, 0.06, {
+      received: true,
+      timeSec: 45.0,
+      wallMs: baseMs + 43,
+      playing: true,
+      playbackRate: 1,
+    });
+    expect(t3.contiguous).toBe(false);
+    expect(t3.startNewSegment).toBe(true);
+  });
+
+  it('records a splice offset even when a post-pause skipped frame leaves the next contiguous frame within 1ms of cursorSec', () => {
+    const sampleRate = 48000;
+    const ring = new TimestampedAudioRing(60, sampleRate, 2);
+    const frameCount = Math.round(sampleRate * 0.5); // 0.5s chunks
+
+    const mkTone = (val: number) =>
+      interleaveStereoToInt16(new Float32Array(frameCount).fill(val), new Float32Array(frameCount).fill(val));
+
+    // Pre-pause run ending at 11.000s
+    ring.push(mkTone(0.5), 10.0, 10.5, { contiguous: false });
+    ring.push(mkTone(0.5), 10.5, 11.0, { contiguous: true });
+
+    // Resumed run starts at 10.501s (skipped because endSec <= 11.000),
+    // followed by a contiguous chunk starting at 11.0005s (within 0.5ms of cursorSec!)
+    ring.push(mkTone(-0.5), 10.5, 11.0, { contiguous: false });
+    ring.push(mkTone(-0.5), 11.0005, 11.5005, { contiguous: true });
+    ring.push(mkTone(-0.5), 11.5005, 12.0005, { contiguous: true });
+
+    const detailed = ring.sliceByTimeRangeDetailed(10.0, 12.0, 0.0, 0.0);
+    expect(detailed).not.toBeNull();
+    // Must detect the non-contiguous splice between pre-pause frame #1 and post-pause frame #3!
+    expect(detailed!.spliceOffsets.length).toBe(1);
+    expect(detailed!.spliceOffsets[0]).toBeGreaterThan(sampleRate * 0.8);
+    expect(detailed!.spliceOffsets[0]).toBeLessThan(sampleRate * 1.2);
   });
 });

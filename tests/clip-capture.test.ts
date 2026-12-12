@@ -315,4 +315,115 @@ describe('ClipCaptureController', () => {
     expect(playCalledWhileSeeking).toBe(false);
     expect(res?.audioBase64).toBe('KEYFRAME_SNAPPED_WAV');
   });
+
+  it('temporarily captures at full volume when video is muted or quiet, then restores original mute/volume', async () => {
+    const video = new FakeVideo() as FakeVideo & { muted: boolean; volume: number };
+    video.setTimeRaw(40.0);
+    video.paused = true;
+    video.muted = true;
+    video.volume = 0.2;
+
+    let observedMutedDuringPlay: boolean | null = null;
+    let observedVolumeDuringPlay: number | null = null;
+
+    video.onSeek = (target) => {
+      video.setTimeRaw(target);
+      video.seeking = false;
+      queueMicrotask(() => video.dispatch('seeked'));
+    };
+
+    video.onPlay = () => {
+      observedMutedDuringPlay = video.muted;
+      observedVolumeDuringPlay = video.volume;
+      setTimeout(() => {
+        video.setTimeRaw(13.5);
+        video.dispatch('timeupdate');
+      }, 10);
+    };
+
+    let reqs = 0;
+    sendMessageMock.mockImplementation(async (msg: ExtensionMessage) => {
+      if (msg.type === 'REQUEST_RECENT_AUDIO') {
+        reqs++;
+        if (reqs === 1) {
+          return {
+            coverage: { hasStart: false, hasEnd: false, coveredStartSec: null, coveredEndSec: null },
+          };
+        }
+        return {
+          audioBase64: 'FULL_SNR_WAV',
+          mimeType: 'audio/wav',
+          durationSec: 3.1,
+          coverage: { hasStart: true, hasEnd: true, coveredStartSec: 9.6, coveredEndSec: 13.4 },
+        };
+      }
+      return { ok: true };
+    });
+
+    const { host } = makeHost(video);
+    const controller = new ClipCaptureController(host);
+
+    const res = await controller.fetchSentenceAudio(
+      { startTimeSec: 10.0, endTimeSec: 13.0, durationMs: 3600 },
+      false
+    );
+
+    expect(res?.audioBase64).toBe('FULL_SNR_WAV');
+    expect(observedMutedDuringPlay).toBe(false);
+    expect(observedVolumeDuringPlay).toBe(1);
+    expect(video.muted).toBe(true);
+    expect(video.volume).toBeCloseTo(0.2, 4);
+  });
+
+  it('does not unmute video when offscreen fails to confirm speaker muting', async () => {
+    const video = new FakeVideo() as FakeVideo & { muted: boolean; volume: number };
+    video.setTimeRaw(40.0);
+    video.paused = true;
+    video.muted = true;
+    video.volume = 0.1;
+
+    let observedMutedDuringPlay: boolean | null = null;
+    video.onSeek = (target) => {
+      video.setTimeRaw(target);
+      video.seeking = false;
+      queueMicrotask(() => video.dispatch('seeked'));
+    };
+    video.onPlay = () => {
+      observedMutedDuringPlay = video.muted;
+      setTimeout(() => {
+        video.setTimeRaw(13.5);
+        video.dispatch('timeupdate');
+      }, 10);
+    };
+
+    let reqs = 0;
+    sendMessageMock.mockImplementation(async (msg: ExtensionMessage) => {
+      if (msg.type === 'SET_CLIP_CAPTURE_MODE') {
+        return { ok: false, muted: false };
+      }
+      if (msg.type === 'REQUEST_RECENT_AUDIO') {
+        reqs++;
+        if (reqs === 1) {
+          return {
+            coverage: { hasStart: false, hasEnd: false, coveredStartSec: null, coveredEndSec: null },
+          };
+        }
+        return {
+          audioBase64: 'SAFE_MUTED_WAV',
+          mimeType: 'audio/wav',
+          durationSec: 3.1,
+          coverage: { hasStart: true, hasEnd: true, coveredStartSec: 9.6, coveredEndSec: 13.4 },
+        };
+      }
+      return { ok: true };
+    });
+
+    const { host } = makeHost(video);
+    const controller = new ClipCaptureController(host);
+
+    await controller.fetchSentenceAudio({ startTimeSec: 10.0, endTimeSec: 13.0, durationMs: 3600 }, false);
+    expect(observedMutedDuringPlay).toBe(true);
+    expect(video.muted).toBe(true);
+    expect(video.volume).toBeCloseTo(0.1, 4);
+  });
 });

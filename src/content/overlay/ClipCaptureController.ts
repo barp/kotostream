@@ -59,6 +59,19 @@ export class ClipCaptureController {
     this.host = host;
   }
 
+  private async awaitMatchingInflight(
+    requestKey: string
+  ): Promise<SentenceAudioResult | undefined> {
+    while (this.activeCapturePromise) {
+      const prevKey = this.activeCaptureKey;
+      const inflight = await this.activeCapturePromise;
+      if (prevKey === requestKey && inflight?.audioBase64) {
+        return inflight;
+      }
+    }
+    return undefined;
+  }
+
   public async fetchSentenceAudio(
     range: AudioRangeRequest,
     showProgressToast = true
@@ -83,15 +96,10 @@ export class ClipCaptureController {
       ? `${rawStart.toFixed(2)}:${effectiveEndSec.toFixed(2)}`
       : `recent:${range.durationMs}`;
 
-    // If a capture is already running (e.g. user clicked Play Audio then immediately clicked Mine Card),
-    // wait for it to finish and reuse it rather than returning empty audio.
-    if (this.activeCapturePromise) {
-      const prevKey = this.activeCaptureKey;
-      const inflight = await this.activeCapturePromise;
-      if (prevKey === requestKey && inflight?.audioBase64) {
-        return inflight;
-      }
-    }
+    // Serialize concurrent callers (e.g. clicking Play Audio then immediately Mine Card)
+    // using a helper loop so two requests can never both slip past the check during the IPC await.
+    const reusedBefore = await this.awaitMatchingInflight(requestKey);
+    if (reusedBefore) return reusedBefore;
 
     const initial = await safeSendMessage<RecentAudioResp>({
       type: 'REQUEST_RECENT_AUDIO',
@@ -99,6 +107,10 @@ export class ClipCaptureController {
       startTimeSec: rangeKnown ? rawStart : undefined,
       endTimeSec: rangeKnown ? effectiveEndSec : undefined,
     });
+
+    // Re-check in case a sibling caller started a capture while REQUEST_RECENT_AUDIO was in flight
+    const reusedAfter = await this.awaitMatchingInflight(requestKey);
+    if (reusedAfter) return reusedAfter;
 
     const captureState = this.host.getCaptureState();
     const isBuffering =
@@ -299,6 +311,10 @@ export class ClipCaptureController {
     const savedTime = video.currentTime;
     const savedRate = video.playbackRate || 1;
     const savedPreservesPitch = video.preservesPitch ?? true;
+    const hasVolumeProps =
+      typeof video.muted === 'boolean' && typeof video.volume === 'number';
+    const savedMuted = hasVolumeProps ? video.muted : false;
+    const savedVolume = hasVolumeProps ? video.volume : 1;
 
     const maxDuration =
       Number.isFinite(video.duration) && video.duration > 0 ? video.duration : endTimeSec + 0.45;
@@ -320,13 +336,29 @@ export class ClipCaptureController {
     let result: RecentAudioResp | undefined;
 
     try {
-      await safeSendMessage({
+      const muteResp = await safeSendMessage<{ ok?: boolean; muted?: boolean }>({
         type: 'SET_CLIP_CAPTURE_MODE',
         active: true,
         playbackRate: 1,
         unpitched: false,
         startNewSegment: false,
       });
+
+      const speakerMuteConfirmed = muteResp?.ok === true && muteResp?.muted !== false;
+
+      // Allow offscreen speaker passthrough ramp (18ms) + playback hardware quantum to hit exact 0
+      await new Promise<void>((r) => setTimeout(r, 45));
+
+      // Only unmute/boost very quiet or muted videos when offscreen confirmed speaker muting,
+      // preventing any risk of blasting speakers or triggering site volume OSD unnecessarily.
+      if (speakerMuteConfirmed && hasVolumeProps && (savedMuted || savedVolume < 0.25)) {
+        try {
+          video.muted = false;
+          video.volume = 1;
+        } catch {
+          // ignore
+        }
+      }
 
       const firstNeedSeek = !canContinueWithoutSeek;
       const attempt1 = await this.playAndCollectRange(
@@ -359,21 +391,49 @@ export class ClipCaptureController {
         result = attempt1?.audioBase64 ? attempt1 : undefined;
       }
     } finally {
+      // Guarantee video is paused before restoring volume/seek/speakers even if capture aborted mid-play
+      if (wasPaused && !video.paused) {
+        try {
+          video.pause();
+        } catch {
+          // ignore
+        }
+      }
+
       try {
         video.playbackRate = savedRate;
         video.preservesPitch = savedPreservesPitch;
+        if (hasVolumeProps) {
+          video.muted = savedMuted;
+          video.volume = savedVolume;
+        }
       } catch {
         // ignore
       }
 
       const movedPlayhead = Math.abs(video.currentTime - savedTime) > 0.05;
       if (movedPlayhead) {
-        try {
-          video.currentTime = savedTime;
-        } catch {
-          // ignore
-        }
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            video.removeEventListener('seeked', finish);
+            globalThis.clearTimeout(timer);
+            resolve();
+          };
+          video.addEventListener('seeked', finish, { once: true });
+          const timer = globalThis.setTimeout(finish, 220);
+          try {
+            video.currentTime = savedTime;
+          } catch {
+            finish();
+          }
+        });
       }
+
+      // Brief settle so any seek decoder flush finishes silently before speaker passthrough ramps back in
+      await new Promise<void>((r) => setTimeout(r, 35));
 
       await safeSendMessage({
         type: 'SET_CLIP_CAPTURE_MODE',

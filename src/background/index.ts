@@ -993,19 +993,22 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
         const tabId = sender.tab?.id;
         if (tabId !== undefined && activeCaptureTabId === tabId) {
           try {
-            await chrome.runtime.sendMessage({
+            const res = (await chrome.runtime.sendMessage({
               type: 'OFFSCREEN_SET_CLIP_CAPTURE_MODE',
               tabId,
               active: message.active,
               playbackRate: message.playbackRate,
               unpitched: message.unpitched,
               startNewSegment: message.startNewSegment,
-            } satisfies ExtensionMessage);
+            } satisfies ExtensionMessage)) as { ok?: boolean } | undefined;
+            if (res?.ok) {
+              return { ok: true, muted: Boolean(message.active) };
+            }
           } catch {
-            // ignore
+            // Offscreen failed to acknowledge mute state
           }
         }
-        return { ok: true };
+        return { ok: false, muted: false };
       }
 
       case 'REQUEST_RECENT_AUDIO': {

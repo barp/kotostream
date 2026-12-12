@@ -1,25 +1,31 @@
 import type { ExtensionMessage, SttSettings } from '../types';
 import {
   type AudioRangeCoverage,
+  ContiguousMediaClock,
   TARGET_SAMPLE_RATE,
   TimestampedAudioRing,
   encodeWav,
   interleaveStereoToInt16,
+  masterSentenceAudioPcm,
   resampleTo16k,
   trimSilencePcm,
   uint8ToBase64,
 } from '../core/audio-dsp';
 
 const RING_BUFFER_SECONDS = 60;
-const AUDIO_PIPELINE_LATENCY_SEC = 0.08;
+const DEFAULT_PIPELINE_LATENCY_SEC = 0.075;
+const GAIN_RAMP_SEC = 0.018;
 const PRESCAN_CHUNK_EPISODE_SEC = 30;
 const PRESCAN_MIN_RMS = 0.0018;
 
 let mediaStream: MediaStream | null = null;
 let audioContext: AudioContext | null = null;
+let sourceNode: MediaStreamAudioSourceNode | null = null;
+let workletNode: AudioWorkletNode | null = null;
 let processorNode: ScriptProcessorNode | null = null;
 let passthroughGain: GainNode | null = null;
 let muteGain: GainNode | null = null;
+let captureSessionId = 0;
 
 let currentTabId: number | null = null;
 let currentSettings: SttSettings | null = null;
@@ -28,6 +34,8 @@ let isCapturing = false;
 
 // 60-second timestamped native-rate stereo PCM ring buffer for studio-quality Migaku-style sentence audio mining
 let audioRing = new TimestampedAudioRing(RING_BUFFER_SECONDS, 48000, 2);
+const mediaClock = new ContiguousMediaClock();
+
 let videoSyncReceived = false;
 let videoSyncTimeSec = 0;
 let videoSyncWallMs = 0;
@@ -66,20 +74,53 @@ function resetVideoSyncState() {
   videoPausedAtWallMs = 0;
   consecutiveSilentFrames = 0;
   clipCaptureActive = false;
+  mediaClock.reset();
+}
+
+function getPipelineLatencySec(): number {
+  if (!audioContext) return DEFAULT_PIPELINE_LATENCY_SEC;
+  const base =
+    typeof audioContext.baseLatency === 'number' && Number.isFinite(audioContext.baseLatency)
+      ? audioContext.baseLatency
+      : 0;
+  // AudioWorkletNode taps upstream of destination (never traverses DAC/Bluetooth outputLatency).
+  // Combine measured Web Audio render latency with worklet chunk (~21ms) + tabCapture overhead (~18ms).
+  const measured = base + 0.04;
+  return Math.max(0.035, Math.min(0.18, base > 0 ? measured : DEFAULT_PIPELINE_LATENCY_SEC));
 }
 
 /**
- * Slices exact sentence audio from the 60-second timestamped ring buffer.
- * - When `startTimeSec` & `endTimeSec` are provided (e.g. from .srt/.ass/Jimaku/AI pre-scan cues),
- *   extracts the exact episode window `[startTimeSec - 0.25s, endTimeSec + 0.25s]` so audio always
- *   starts at the very beginning of the sentence—even if the user paused for 10+ seconds or slightly
- *   after the line ended.
- * - Reports `coverage` (`hasStart`, `hasEnd`) so the overlay can silently capture any missing tail/start
- *   if the user paused mid-sentence before listening to the end!
- * - IMPORTANT: when the ring does NOT cover the requested window (e.g. the user seeked back to a line
- *   that hasn't re-played yet), NO audio is returned — never "recent speech" audio, which would put a
- *   completely different sentence on the card. The content script re-captures the missing audio instead.
- * - Without cue timestamps (live STT), falls back to scanning the buffer for the most recent speech.
+ * Click-free speaker passthrough gain transition using Web Audio automation.
+ * Reads/holds the current automated value BEFORE cancelling scheduled events so rapid mute/unmute
+ * toggles never snap back to a stale pre-ramp value.
+ */
+function setPassthroughVolume(targetGain: number, immediate = false) {
+  if (!passthroughGain || !audioContext) return;
+  const now = audioContext.currentTime;
+  const param = passthroughGain.gain;
+  try {
+    if (immediate) {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(targetGain, now);
+      return;
+    }
+    if (typeof param.cancelAndHoldAtTime === 'function') {
+      param.cancelAndHoldAtTime(now);
+    } else {
+      const currentVal = param.value;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(currentVal, now);
+    }
+    param.linearRampToValueAtTime(targetGain, now + GAIN_RAMP_SEC);
+  } catch {
+    param.value = targetGain;
+  }
+}
+
+/**
+ * Slices exact sentence audio from the 60-second timestamped ring buffer and applies the
+ * studio mastering pass (DC removal, splice smoothing, surgical de-clicking, conservative
+ * dialogue leveling, and raised-cosine click-free fades) before WAV encoding.
  */
 function sliceRecentAudioWav(
   requestedDurationMs = 4500,
@@ -98,32 +139,44 @@ function sliceRecentAudioWav(
     Number.isFinite(endTimeSec) &&
     endTimeSec > startTimeSec;
 
-  let sliced: Int16Array | null = null;
+  let rawSliced: Int16Array | null = null;
+  let spliceOffsets: number[] = [];
   let coverage: AudioRangeCoverage | undefined;
 
   if (hasRange) {
     coverage = audioRing.getCoverage(startTimeSec, endTimeSec, 0.2);
-    sliced = audioRing.sliceByTimeRange(startTimeSec, endTimeSec, 0.25, 0.25);
-    if (!sliced) {
+    const detailed = audioRing.sliceByTimeRangeDetailed(startTimeSec, endTimeSec, 0.25, 0.25);
+    if (!detailed) {
       // Exact window unavailable in the ring — return the coverage report only so the
       // overlay silently re-captures this cue instead of attaching unrelated audio.
       return { coverage };
     }
+    rawSliced = detailed.samples;
+    spliceOffsets = detailed.spliceOffsets;
   } else {
-    sliced = audioRing.sliceRecent(requestedDurationMs);
+    rawSliced = audioRing.sliceRecent(requestedDurationMs);
   }
 
   const samplesPerSec = audioRing.sampleRate * audioRing.numChannels;
   const minDurationSec = hasRange ? 0.1 : 0.25;
-  if (!sliced || sliced.length < samplesPerSec * minDurationSec) {
+  if (!rawSliced || rawSliced.length < samplesPerSec * minDurationSec) {
     return { coverage };
   }
 
-  const wavBytes = encodeWav(sliced, audioRing.sampleRate, audioRing.numChannels);
+  const mastered = masterSentenceAudioPcm(rawSliced, audioRing.sampleRate, audioRing.numChannels, {
+    spliceOffsets,
+    fadeInMs: 12,
+    fadeOutMs: 18,
+    removeDc: true,
+    declick: true,
+    normalize: true,
+  });
+
+  const wavBytes = encodeWav(mastered, audioRing.sampleRate, audioRing.numChannels);
   return {
     audioBase64: uint8ToBase64(wavBytes),
     mimeType: 'audio/wav',
-    durationSec: Math.round((sliced.length / samplesPerSec) * 10) / 10,
+    durationSec: Math.round((mastered.length / samplesPerSec) * 10) / 10,
     coverage,
   };
 }
@@ -175,7 +228,7 @@ function flushPrescanChunk(overrideEndSec?: number) {
     return;
   }
 
-  // Restore 1x speed & original pitch by resampling from (sampleRate / playbackRate) -> 16 kHz!
+  // Restore 1x speed & original pitch by Lanczos-3 resampling from (sampleRate / playbackRate) -> 16 kHz
   const pcm16 = resampleTo16k(capturedBuffers, nominalEffectiveRate);
   if (pcm16.length < TARGET_SAMPLE_RATE * 0.3) return;
 
@@ -237,6 +290,218 @@ function flushChunkForLiveStt() {
     .catch(() => {});
 }
 
+function handleCapturedAudioBlock(
+  stereoFrame: Int16Array,
+  mono: Float32Array,
+  frameCount: number,
+  rms: number,
+  discontinuous = false
+) {
+  if (!isCapturing || !currentSettings || !audioContext) return;
+
+  if (discontinuous) {
+    mediaClock.onPauseTailFinished();
+  }
+
+  // High-speed silent episode pre-scan mode
+  if (captureMode === 'prescan') {
+    if (!prescanPlaying) return;
+
+    if (prescanChunkStartSec === null) {
+      prescanChunkStartSec = prescanLastVideoTimeSec;
+    }
+
+    prescanBuffers.push(mono);
+    prescanSampleCount += mono.length;
+    if (rms > prescanPeakRms) prescanPeakRms = rms;
+
+    const effectiveRate = audioContext.sampleRate / Math.max(1, prescanPlaybackRate);
+    const accumulatedEpisodeSec = prescanSampleCount / effectiveRate;
+
+    if (accumulatedEpisodeSec >= PRESCAN_CHUNK_EPISODE_SEC) {
+      flushPrescanChunk();
+    }
+    return;
+  }
+
+  // Normal mode: feed the 60-second timestamped PCM ring buffer for exact sentence audio mining.
+  // Never overwrite the buffer with dead silence while the video is paused (e.g. while reading a dictionary popup).
+  const nowMs = Date.now();
+  const isDigitalSilence = rms < 0.00035;
+  if (isDigitalSilence) {
+    consecutiveSilentFrames++;
+  } else {
+    consecutiveSilentFrames = 0;
+  }
+
+  const pipelineLatencySec = getPipelineLatencySec();
+  const latencyMediaSec = pipelineLatencySec * videoSyncPlaybackRate;
+  const pausedElapsedSec =
+    videoSyncReceived && !videoSyncPlaying
+      ? Math.max(0, (nowMs - videoSyncWallMs) / 1000) * videoSyncPlaybackRate
+      : 0;
+  const silentThresholdFrames = frameCount <= 1024 ? 6 : 3;
+  const pausedTailFinished =
+    videoSyncReceived &&
+    !videoSyncPlaying &&
+    (nowMs - videoPausedAtWallMs > 240 ||
+      pausedElapsedSec > latencyMediaSec + 0.06 ||
+      consecutiveSilentFrames >= silentThresholdFrames);
+  const stalledSilence =
+    videoSyncReceived &&
+    videoSyncPlaying &&
+    nowMs - videoSyncWallMs > 2200 &&
+    consecutiveSilentFrames >= silentThresholdFrames * 2;
+  const untimestampedLongSilence = !videoSyncReceived && consecutiveSilentFrames > silentThresholdFrames * 5;
+
+  if (pausedTailFinished || stalledSilence || untimestampedLongSilence) {
+    mediaClock.onPauseTailFinished();
+  } else {
+    const tick = mediaClock.advance(
+      frameCount,
+      audioContext.sampleRate,
+      nowMs,
+      pipelineLatencySec,
+      videoSyncReceived
+        ? {
+            received: true,
+            timeSec: videoSyncTimeSec,
+            wallMs: videoSyncWallMs,
+            playing: videoSyncPlaying,
+            playbackRate: videoSyncPlaybackRate,
+          }
+        : null
+    );
+    if (tick.startNewSegment) {
+      audioRing.startNewSegment();
+    }
+    audioRing.push(stereoFrame, tick.startSec, tick.endSec, { contiguous: tick.contiguous });
+  }
+
+  if (captureMode !== 'live_stt') return;
+
+  pcmBuffers.push(mono);
+
+  const now = Date.now();
+  const elapsed = now - chunkStartedAt;
+  const threshold = Math.min(0.02, Math.max(0.001, currentSettings.vadThreshold));
+
+  if (rms >= threshold) {
+    if (!speechDetectedInChunk) {
+      chunkFirstSpeechAt = now;
+    }
+    speechDetectedInChunk = true;
+    lastSpeechSeenAt = now;
+    if (rms > peakRmsInChunk) peakRmsInChunk = rms;
+    silenceSince = null;
+  } else if (silenceSince === null) {
+    silenceSince = now;
+  }
+
+  const silenceDuration = silenceSince ? now - silenceSince : 0;
+
+  const shouldSplitOnPause =
+    speechDetectedInChunk &&
+    elapsed >= 650 &&
+    silenceDuration >= currentSettings.silenceSplitMs;
+
+  const shouldSplitOnMaxDuration = elapsed >= currentSettings.chunkDurationMs;
+
+  if (shouldSplitOnPause || shouldSplitOnMaxDuration) {
+    flushChunkForLiveStt();
+  }
+}
+
+async function attachCaptureNode(
+  ctx: AudioContext,
+  src: MediaStreamAudioSourceNode,
+  mute: GainNode,
+  sessionId: number
+): Promise<boolean> {
+  if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    try {
+      const workletUrl = chrome.runtime.getURL('capture-worklet.js');
+      await ctx.audioWorklet.addModule(workletUrl);
+      if (sessionId !== captureSessionId) return false;
+
+      const node = new AudioWorkletNode(ctx, 'kotostream-capture-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 2,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'speakers',
+      });
+
+      node.port.onmessage = (event: MessageEvent) => {
+        if (sessionId !== captureSessionId || !isCapturing) return;
+        const data = event.data as
+          | {
+              type?: string;
+              stereoBuf?: ArrayBuffer;
+              monoBuf?: ArrayBuffer;
+              frameCount?: number;
+              rms?: number;
+              discontinuous?: boolean;
+            }
+          | undefined;
+        if (!data || data.type !== 'chunk' || !data.stereoBuf || !data.monoBuf) return;
+        handleCapturedAudioBlock(
+          new Int16Array(data.stereoBuf),
+          new Float32Array(data.monoBuf),
+          data.frameCount ?? 1024,
+          data.rms ?? 0,
+          Boolean(data.discontinuous)
+        );
+      };
+
+      src.connect(node);
+      node.connect(mute);
+      workletNode = node;
+      return true;
+    } catch (err) {
+      if (sessionId !== captureSessionId) return false;
+      console.warn('[KotoStream] AudioWorklet failed, falling back to ScriptProcessorNode:', err);
+      // Fall through cleanly to ScriptProcessorNode fallback
+    }
+  }
+
+  // Fallback for environments without AudioWorklet: use larger 4096-sample buffer to minimize dropouts
+  const proc = ctx.createScriptProcessor(4096, 2, 2);
+  proc.channelCount = 2;
+  proc.channelCountMode = 'explicit';
+  proc.channelInterpretation = 'speakers';
+  proc.onaudioprocess = (event) => {
+    if (sessionId !== captureSessionId || !isCapturing) return;
+    const left = event.inputBuffer.getChannelData(0);
+    const right = event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : null;
+    const len = left.length;
+    const mono = new Float32Array(len);
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const sample = right ? (left[i] + right[i]) * 0.5 : left[i];
+      mono[i] = sample;
+      sumSq += sample * sample;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    const stereoFrame = interleaveStereoToInt16(left, right ?? left);
+    handleCapturedAudioBlock(stereoFrame, mono, len, rms);
+  };
+
+  src.connect(proc);
+  proc.connect(mute);
+  processorNode = proc;
+  return true;
+}
+
+async function resumeContextSafely(ctx: AudioContext, timeoutMs = 1500): Promise<void> {
+  if (ctx.state !== 'suspended') return;
+  await Promise.race([
+    ctx.resume().catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 async function startCapture(
   streamId: string,
   tabId: number,
@@ -245,177 +510,129 @@ async function startCapture(
   playbackRate = 4
 ) {
   stopCapture();
+  const mySessionId = ++captureSessionId;
 
   currentTabId = tabId;
   currentSettings = settings;
   captureMode = mode;
+  resetChunkState();
+  resetPrescanState(playbackRate);
+  resetVideoSyncState();
 
+  // Explicitly disable WebRTC mic DSP (AEC/AGC/NS/HPF) via `optional` so Chromium never
+  // alters clean digital tab audio and never rejects the single-use tabCapture streamId.
   const constraints = {
     audio: {
       mandatory: {
         chromeMediaSource: 'tab',
         chromeMediaSourceId: streamId,
       },
+      optional: [
+        { echoCancellation: false },
+        { autoGainControl: false },
+        { noiseSuppression: false },
+        { googEchoCancellation: false },
+        { googAutoGainControl: false },
+        { googNoiseSuppression: false },
+        { googHighpassFilter: false },
+      ],
     },
     video: false,
   } as unknown as MediaStreamConstraints;
 
-  mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (mySessionId !== captureSessionId) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    mediaStream = stream;
 
-  // If Chrome externally terminates the tab capture stream, reset cleanly and notify background
-  for (const track of mediaStream.getAudioTracks()) {
-    track.addEventListener('ended', () => {
-      if (!isCapturing || currentTabId !== tabId) return;
-      stopCapture();
-      chrome.runtime
-        .sendMessage({ type: 'OFFSCREEN_CAPTURE_ENDED', tabId } satisfies ExtensionMessage)
-        .catch(() => {});
-    });
-  }
+    // Only call applyConstraints if Chrome actually left any mic DSP enabled (avoids startup glitches)
+    for (const track of mediaStream.getAudioTracks()) {
+      const trackSettings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+      if (
+        trackSettings.echoCancellation === true ||
+        trackSettings.autoGainControl === true ||
+        trackSettings.noiseSuppression === true
+      ) {
+        await track
+          .applyConstraints({
+            echoCancellation: false,
+            autoGainControl: false,
+            noiseSuppression: false,
+          })
+          .catch(() => {});
+        if (mySessionId !== captureSessionId) return;
+      }
 
-  audioContext = new AudioContext();
-  if (audioContext.state === 'suspended') {
-    await audioContext.resume();
-  }
-
-  const source = audioContext.createMediaStreamSource(mediaStream);
-
-  // Speaker passthrough gain:
-  // - 0 during silent high-speed episode pre-scan (user hears NOTHING while it scans!)
-  // - 1 during normal watching / buffer_only mode (user hears video normally)
-  passthroughGain = audioContext.createGain();
-  passthroughGain.gain.value = mode === 'prescan' ? 0 : 1;
-  source.connect(passthroughGain);
-  passthroughGain.connect(audioContext.destination);
-
-  processorNode = audioContext.createScriptProcessor(2048, 2, 1);
-  muteGain = audioContext.createGain();
-  muteGain.gain.value = 0;
-
-  resetChunkState();
-  resetPrescanState(playbackRate);
-  resetVideoSyncState();
-  audioRing = new TimestampedAudioRing(RING_BUFFER_SECONDS, audioContext.sampleRate, 2);
-  isCapturing = true;
-
-  processorNode.onaudioprocess = (event) => {
-    if (!isCapturing || !currentSettings || !audioContext) return;
-
-    const left = event.inputBuffer.getChannelData(0);
-    const right = event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : null;
-
-    const mono = new Float32Array(left.length);
-    let sumSq = 0;
-    for (let i = 0; i < left.length; i++) {
-      const sample = right ? (left[i] + right[i]) * 0.5 : left[i];
-      mono[i] = sample;
-      sumSq += sample * sample;
+      track.addEventListener('ended', () => {
+        if (!isCapturing || currentTabId !== tabId || mySessionId !== captureSessionId) return;
+        stopCapture();
+        chrome.runtime
+          .sendMessage({ type: 'OFFSCREEN_CAPTURE_ENDED', tabId } satisfies ExtensionMessage)
+          .catch(() => {});
+      });
     }
 
-    const rms = Math.sqrt(sumSq / left.length);
+    // Use 'playback' latencyHint for generous hardware buffering (eliminates PipeWire/ALSA/CoreAudio/WASAPI
+    // underrun crackles & pops that occur with default 'interactive' low-latency buffers).
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioContext({ latencyHint: 'playback' });
+    } catch {
+      ctx = new AudioContext();
+    }
+    audioContext = ctx;
 
-    // High-speed silent episode pre-scan mode
-    if (captureMode === 'prescan') {
-      if (!prescanPlaying) return;
-
-      if (prescanChunkStartSec === null) {
-        prescanChunkStartSec = prescanLastVideoTimeSec;
+    // Auto-recover if OS audio device changes (e.g. Bluetooth / HDMI switch) suspend the context
+    ctx.addEventListener('statechange', () => {
+      if (mySessionId === captureSessionId && isCapturing && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
       }
+    });
 
-      prescanBuffers.push(mono);
-      prescanSampleCount += mono.length;
-      if (rms > prescanPeakRms) prescanPeakRms = rms;
-
-      const effectiveRate = audioContext.sampleRate / Math.max(1, prescanPlaybackRate);
-      const accumulatedEpisodeSec = prescanSampleCount / effectiveRate;
-
-      if (accumulatedEpisodeSec >= PRESCAN_CHUNK_EPISODE_SEC) {
-        flushPrescanChunk();
-      }
+    await resumeContextSafely(ctx);
+    if (mySessionId !== captureSessionId) {
+      void ctx.close().catch(() => {});
       return;
     }
 
-    // Normal mode: feed the 60-second timestamped PCM ring buffer for exact sentence audio mining.
-    // Never overwrite the buffer with dead silence while the video is paused (e.g. while reading a dictionary popup)!
-    const nowMs = Date.now();
-    const isDigitalSilence = rms < 0.0004;
-    if (isDigitalSilence) {
-      consecutiveSilentFrames++;
-    } else {
-      consecutiveSilentFrames = 0;
+    const src = ctx.createMediaStreamSource(mediaStream);
+    sourceNode = src;
+
+    // Speaker passthrough gain:
+    // Starts at 0 and smoothly ramps to 1 (or stays 0 in prescan/clipCapture) to guarantee zero startup pop.
+    const passGain = ctx.createGain();
+    passGain.channelCount = 2;
+    passGain.channelCountMode = 'explicit';
+    passGain.channelInterpretation = 'speakers';
+    passGain.gain.setValueAtTime(0, ctx.currentTime);
+    passthroughGain = passGain;
+    src.connect(passGain);
+    passGain.connect(ctx.destination);
+
+    const mGain = ctx.createGain();
+    mGain.gain.setValueAtTime(0, ctx.currentTime);
+    muteGain = mGain;
+    mGain.connect(ctx.destination);
+
+    audioRing = new TimestampedAudioRing(RING_BUFFER_SECONDS, ctx.sampleRate, 2);
+    isCapturing = true;
+
+    const attached = await attachCaptureNode(ctx, src, mGain, mySessionId);
+    if (!attached || mySessionId !== captureSessionId) return;
+
+    // Check LIVE captureMode & clipCaptureActive (they may have changed during async startup)
+    if (captureMode !== 'prescan' && !clipCaptureActive) {
+      setPassthroughVolume(1);
     }
-
-    const latencyMediaSec = AUDIO_PIPELINE_LATENCY_SEC * videoSyncPlaybackRate;
-    const pausedElapsedSec =
-      videoSyncReceived && !videoSyncPlaying
-        ? Math.max(0, (nowMs - videoSyncWallMs) / 1000) * videoSyncPlaybackRate
-        : 0;
-    const pausedTailFinished =
-      videoSyncReceived &&
-      !videoSyncPlaying &&
-      (nowMs - videoPausedAtWallMs > 220 ||
-        pausedElapsedSec > latencyMediaSec + 0.05 ||
-        consecutiveSilentFrames >= 3);
-    const stalledSilence =
-      videoSyncReceived &&
-      videoSyncPlaying &&
-      nowMs - videoSyncWallMs > 2000 &&
-      consecutiveSilentFrames >= 5;
-    const untimestampedLongSilence = !videoSyncReceived && consecutiveSilentFrames > 15;
-
-    if (!pausedTailFinished && !stalledSilence && !untimestampedLongSilence) {
-      // Store native sample-rate (e.g. 48 kHz) 16-bit Stereo PCM directly — zero downsampling, studio quality!
-      const stereoFrame = interleaveStereoToInt16(left, right ?? left);
-      if (videoSyncReceived) {
-        const elapsedSec = videoSyncPlaying
-          ? Math.max(0, (nowMs - videoSyncWallMs) / 1000) * videoSyncPlaybackRate
-          : Math.min(latencyMediaSec, pausedElapsedSec);
-        const frameEndSec = Math.max(0, videoSyncTimeSec + elapsedSec - latencyMediaSec);
-        const frameDurationSec = (left.length / audioContext.sampleRate) * videoSyncPlaybackRate;
-        const frameStartSec = Math.max(0, frameEndSec - frameDurationSec);
-        audioRing.push(stereoFrame, frameStartSec, frameEndSec);
-      } else {
-        audioRing.push(stereoFrame, null, null);
-      }
+  } catch (err) {
+    if (mySessionId === captureSessionId) {
+      stopCapture();
     }
-
-    if (captureMode !== 'live_stt') return;
-
-    pcmBuffers.push(mono);
-
-    const now = Date.now();
-    const elapsed = now - chunkStartedAt;
-    const threshold = Math.min(0.02, Math.max(0.001, currentSettings.vadThreshold));
-
-    if (rms >= threshold) {
-      if (!speechDetectedInChunk) {
-        chunkFirstSpeechAt = now;
-      }
-      speechDetectedInChunk = true;
-      lastSpeechSeenAt = now;
-      if (rms > peakRmsInChunk) peakRmsInChunk = rms;
-      silenceSince = null;
-    } else if (silenceSince === null) {
-      silenceSince = now;
-    }
-
-    const silenceDuration = silenceSince ? now - silenceSince : 0;
-
-    const shouldSplitOnPause =
-      speechDetectedInChunk &&
-      elapsed >= 650 &&
-      silenceDuration >= currentSettings.silenceSplitMs;
-
-    const shouldSplitOnMaxDuration = elapsed >= currentSettings.chunkDurationMs;
-
-    if (shouldSplitOnPause || shouldSplitOnMaxDuration) {
-      flushChunkForLiveStt();
-    }
-  };
-
-  source.connect(processorNode);
-  processorNode.connect(muteGain);
-  muteGain.connect(audioContext.destination);
+    throw err;
+  }
 }
 
 function setCaptureMode(mode: 'buffer_only' | 'prescan', playbackRate?: number) {
@@ -424,9 +641,7 @@ function setCaptureMode(mode: 'buffer_only' | 'prescan', playbackRate?: number) 
     flushPrescanChunk();
   }
   captureMode = mode;
-  if (passthroughGain) {
-    passthroughGain.gain.value = mode === 'prescan' ? 0 : 1;
-  }
+  setPassthroughVolume(mode === 'prescan' || clipCaptureActive ? 0 : 1);
   if (mode === 'prescan') {
     resetPrescanState(playbackRate ?? 4);
   } else {
@@ -436,8 +651,35 @@ function setCaptureMode(mode: 'buffer_only' | 'prescan', playbackRate?: number) 
   }
 }
 
+/**
+ * Smoothly ramps speaker passthrough to 0 before tearing down hardware audio nodes so
+ * explicitly stopping capture during playback never produces an audible disconnect pop.
+ */
+async function stopCaptureSmooth(): Promise<void> {
+  const sessionAtStop = captureSessionId;
+  if (passthroughGain && audioContext && audioContext.state === 'running') {
+    isCapturing = false;
+    setPassthroughVolume(0);
+    await new Promise<void>((r) => setTimeout(r, 25));
+    if (captureSessionId !== sessionAtStop) return;
+  }
+  stopCapture();
+}
+
 function stopCapture() {
+  captureSessionId++;
   isCapturing = false;
+
+  if (workletNode) {
+    try {
+      workletNode.port.postMessage({ type: 'stop' });
+      workletNode.port.onmessage = null;
+      workletNode.disconnect();
+    } catch {
+      // ignore
+    }
+    workletNode = null;
+  }
 
   if (processorNode) {
     processorNode.onaudioprocess = null;
@@ -449,8 +691,18 @@ function stopCapture() {
     processorNode = null;
   }
 
+  if (sourceNode) {
+    try {
+      sourceNode.disconnect();
+    } catch {
+      // ignore
+    }
+    sourceNode = null;
+  }
+
   if (passthroughGain) {
     try {
+      setPassthroughVolume(0, true);
       passthroughGain.disconnect();
     } catch {
       // ignore
@@ -533,9 +785,8 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
   }
 
   if (message.type === 'OFFSCREEN_STOP_AUDIO') {
-    stopCapture();
-    sendResponse({ ok: true });
-    return false;
+    void stopCaptureSmooth().then(() => sendResponse({ ok: true }));
+    return true;
   }
 
   if (message.type === 'OFFSCREEN_GET_STATE') {
@@ -559,14 +810,22 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
         void audioContext.resume().catch(() => {});
       }
       const wasPlaying = videoSyncPlaying;
+      const prevRate = videoSyncPlaybackRate;
+      const nextRate = Math.max(0.25, message.playbackRate || 1);
+
       videoSyncReceived = true;
       videoSyncTimeSec = Math.max(0, message.currentTimeSec);
       videoSyncWallMs = message.sentAtMs || Date.now();
       videoSyncPlaying = message.playing;
-      videoSyncPlaybackRate = Math.max(0.25, message.playbackRate || 1);
+      videoSyncPlaybackRate = nextRate;
+
       if (message.seeked) {
         audioRing.startNewSegment();
+        mediaClock.onSeek();
+      } else if (Math.abs(nextRate - prevRate) > 0.05) {
+        mediaClock.onRateChange();
       }
+
       if (wasPlaying && !message.playing) {
         videoPausedAtWallMs = Date.now();
       }
@@ -583,10 +842,9 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       clipCaptureActive = message.active;
       if (message.startNewSegment) {
         audioRing.startNewSegment();
+        mediaClock.onSeek();
       }
-      if (passthroughGain) {
-        passthroughGain.gain.value = captureMode === 'prescan' || clipCaptureActive ? 0 : 1;
-      }
+      setPassthroughVolume(captureMode === 'prescan' || clipCaptureActive ? 0 : 1);
     }
     sendResponse({ ok: true });
     return false;
