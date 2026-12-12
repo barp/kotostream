@@ -2,9 +2,11 @@ import type { ExtensionMessage, SavedSubtitleTrack } from '../types';
 import { getSettings, getVocabMap } from '../core/storage';
 import { parseMediaTitle } from '../core/title-parser';
 import { buildEpisodeProfile, extractMediaKeyFromUrl } from '../core/episode-profile';
+import { tokenizeForLanguage } from '../core/language-pack';
 import { primeVideoAdapter } from './adapters/prime';
 import { youtubeAdapter } from './adapters/youtube';
 import { netflixAdapter } from './adapters/netflix';
+import { crunchyrollAdapter } from './adapters/crunchyroll';
 import { genericAdapter } from './adapters/generic';
 import type { SiteAdapter } from './adapters/base';
 import { OverlayManager } from './overlay/OverlayManager';
@@ -16,6 +18,7 @@ const ADAPTERS: SiteAdapter[] = [
   primeVideoAdapter,
   youtubeAdapter,
   netflixAdapter,
+  crunchyrollAdapter,
   genericAdapter,
 ];
 
@@ -36,6 +39,7 @@ async function init() {
   const [settings, vocabMap] = await Promise.all([getSettings(), getVocabMap()]);
   let isEnabled = settings.enabled;
   let showBrowseRadar = settings.overlay.showBrowseRadar;
+  let targetLanguage = settings.targetLanguage ?? 'ja';
   const overlay = new OverlayManager(adapter, settings, vocabMap);
   const browseRadar = new BrowseRadarController();
   let netflixSubs: NetflixSubtitleController | null = null;
@@ -73,6 +77,10 @@ async function init() {
           title,
           platform,
           cues: track.cues,
+          tokenizeCue:
+            targetLanguage !== 'ja'
+              ? (text) => tokenizeForLanguage(text, targetLanguage)
+              : undefined,
         });
         if (profile.totalWords <= 0 || profile.cueCount <= 0) return;
         chrome.runtime
@@ -189,6 +197,13 @@ async function init() {
     setTimeout(tryMount, 80);
   });
 
+  if (adapter.id === 'youtube') {
+    window.addEventListener('yt-navigate-finish', () => {
+      if (!chrome.runtime?.id || !isEnabled) return;
+      setTimeout(tryMount, 80);
+    });
+  }
+
   // Also capture Prime Video's episode header whenever the user hovers over the player (throttled)
   if (adapter.id === 'prime') {
     let lastMetaScan = 0;
@@ -257,6 +272,7 @@ async function init() {
       void getSettings().then((s) => {
         const synced = { ...s, enabled: message.enabled };
         showBrowseRadar = synced.overlay.showBrowseRadar;
+        targetLanguage = synced.targetLanguage ?? 'ja';
         overlay.updateSettings(synced);
         browseRadar.setEnabled(isEnabled && showBrowseRadar);
         if (isEnabled) {
@@ -337,6 +353,7 @@ async function init() {
       void getSettings().then((s) => {
         isEnabled = s.enabled;
         showBrowseRadar = s.overlay.showBrowseRadar;
+        targetLanguage = s.targetLanguage ?? 'ja';
         overlay.updateSettings(s);
         browseRadar.setEnabled(isEnabled && showBrowseRadar);
         if (isEnabled) {

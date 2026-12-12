@@ -31,6 +31,7 @@
     "https://*.amazon.de/*",
     "https://*.youtube.com/*",
     "https://*.netflix.com/*",
+    "https://*.crunchyroll.com/*",
     "https://jisho.org/*",
     "https://translate.googleapis.com/*",
     "https://jimaku.cc/*",
@@ -78,9 +79,18 @@
         "https://*.amazon.co.uk/gp/video/*",
         "https://*.amazon.de/gp/video/*",
         "https://*.youtube.com/*",
-        "https://*.netflix.com/*"
+        "https://*.netflix.com/*",
+        "https://*.crunchyroll.com/*"
       ],
       "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://static.crunchyroll.com/*"
+      ],
+      "js": ["content.js"],
+      "all_frames": true,
       "run_at": "document_idle"
     }
   ],

@@ -39,7 +39,8 @@ function isKnownStreamingUrl(url?: string): boolean {
       host.includes('primevideo.com') ||
       (host.includes('amazon.') && u.pathname.includes('video')) ||
       (host.includes('youtube.com') && u.pathname.startsWith('/watch')) ||
-      host.includes('netflix.com')
+      host.includes('netflix.com') ||
+      host.includes('crunchyroll.com')
     );
   } catch {
     return false;
@@ -56,6 +57,7 @@ function detectSiteLabel(url?: string): string {
     }
     if (host.includes('youtube.com')) return 'YouTube';
     if (host.includes('netflix.com')) return 'Netflix';
+    if (host.includes('crunchyroll.com')) return 'Crunchyroll';
     return host.replace(/^www\./, '');
   } catch {
     return 'Browser Tab';
@@ -413,7 +415,7 @@ export const Popup: React.FC = () => {
       setSearchQuery(detectedShow);
       setEpisodeInput(detectedEp);
 
-      const ignoredTitles = new Set(['Amazon Prime Video', 'Prime Video', 'YouTube', 'Netflix', 'New Tab', '']);
+      const ignoredTitles = new Set(['Amazon Prime Video', 'Prime Video', 'YouTube', 'Netflix', 'Crunchyroll', 'New Tab', '']);
       const shouldAutoSearch = hasVideoPageInfo || isKnownStreamingUrl(targetUrl);
       if (!info?.activeTrackName && shouldAutoSearch && jimakuApiKey.trim() && !ignoredTitles.has(detectedShow)) {
         void runJimakuSearch(detectedShow, detectedEp);
@@ -1244,7 +1246,7 @@ export const Popup: React.FC = () => {
 
             {isRestrictedTab && (
               <div className="progress-hint mt-hint">
-                Open Prime Video, YouTube, or Netflix to capture sentence audio or pre-scan subtitles.
+                Open Prime Video, YouTube, Netflix, or Crunchyroll to capture sentence audio or pre-scan subtitles.
               </div>
             )}
 
@@ -1499,11 +1501,15 @@ export const Popup: React.FC = () => {
         </span>
         <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-          <kbd style={HOTKEY_KBD_STYLE}>X</kbd> Subtext Lens
+          <kbd style={HOTKEY_KBD_STYLE}>X</kbd> Subtext
         </span>
         <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-          <kbd style={HOTKEY_KBD_STYLE}>Alt+A</kbd> Arm Audio
+          <kbd style={HOTKEY_KBD_STYLE}>Alt+X</kbd> OCR
+        </span>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <kbd style={HOTKEY_KBD_STYLE}>Alt+A</kbd> Audio
         </span>
         <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>

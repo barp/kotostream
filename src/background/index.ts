@@ -7,6 +7,7 @@ import type {
   FlashbackMemory,
   MinedCard,
   RmsFrameSample,
+  SavedSubtitleTrack,
   SubtitleLine,
   VocabEntry,
   WordStatus,
@@ -15,6 +16,7 @@ import {
   getSettings,
   getDictCache,
   cacheDictEntry,
+  normalizeVideoUrlKey,
   saveSubtitleTrack,
   mergeVocabAnkiMetadata,
 } from '../core/storage';
@@ -69,12 +71,25 @@ import {
 import { estimateSubtitleOffset } from '../core/acoustic-sync';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
 import {
+  analyzeSceneOcr,
   analyzeSubtext,
   generateMonolingualGloss,
   translateJapaneseSentence,
 } from './translate';
 import { downloadJimakuSubtitle, listJimakuFiles, searchJimakuEntries } from './jimaku';
 import { isAllowedNetflixSubtitleUrl } from '../core/netflix-subtitles';
+import {
+  buildYouTubeJson3Url,
+  isAllowedYouTubeCaptionUrl,
+  parseYouTubeTimedText,
+} from '../core/youtube-subtitles';
+import {
+  isEligibleForKotoMesh,
+  lookupKotoMeshTranscript,
+  publishKotoMeshTranscript,
+  reportKotoMeshOffset,
+} from '../core/kotomesh';
+import { extractMediaKeyFromUrl } from '../core/episode-profile';
 import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
 
 // Pre-warm MeCab IPADIC dictionary in background so tokenization is instant (<1ms)
@@ -653,6 +668,57 @@ async function startTabCapture(
   if (!settings.enabled) {
     return { status: 'idle' };
   }
+
+  // Horizon 3: Instant 0ms KotoMesh cache hit before kicking off a slow 4x AI pre-scan ($0 STT cost)
+  if (mode === 'prescan' && settings.subtitles.shareKotoMesh !== false) {
+    try {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const tabUrl = tab?.url?.trim() || '';
+      if (tabUrl && /^https?:\/\//i.test(tabUrl)) {
+        const { mediaKey } = extractMediaKeyFromUrl(tabUrl);
+        if (mediaKey && mediaKey !== 'other:') {
+          const transcript = await lookupKotoMeshTranscript(
+            mediaKey,
+            settings.targetLanguage ?? 'ja'
+          );
+          if (transcript && transcript.cues.length >= 10) {
+            await chrome.scripting
+              .executeScript({
+                target: { tabId },
+                files: ['content.js'],
+              })
+              .catch(() => {});
+
+            const now = Date.now();
+            const resolvedTitle = transcript.title?.trim() || tab?.title?.trim() || 'KotoMesh Track';
+            const track: SavedSubtitleTrack = {
+              id: `kotomesh_${mediaKey}`,
+              source: 'kotomesh',
+              title: resolvedTitle,
+              fileName: `KotoMesh · ${resolvedTitle}`,
+              urlKey: normalizeVideoUrlKey(tabUrl),
+              offsetSec: Number.isFinite(transcript.avgOffsetSec) ? transcript.avgOffsetSec : 0,
+              cues: transcript.cues,
+              createdAt: transcript.updatedAt || now,
+              updatedAt: transcript.updatedAt || now,
+            };
+
+            await chrome.tabs
+              .sendMessage(tabId, {
+                type: 'APPLY_SUBTITLE_TRACK',
+                track,
+              } satisfies ExtensionMessage)
+              .catch(() => {});
+
+            return startTabCapture(tabId, 'buffer_only', playbackRate, silent);
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly to normal 4x AI prescan if KotoMesh lookup fails
+    }
+  }
+
   const convexAuth = await getStoredConvexAuth();
   const hasSttAuth = Boolean(convexAuth?.sessionToken || settings.stt.apiKey.trim());
   if ((mode === 'live_stt' || mode === 'prescan') && !hasSttAuth) {
@@ -1009,6 +1075,34 @@ async function maybeFinalizePrescanSession() {
         track: savedTrack,
       } satisfies ExtensionMessage)
       .catch(() => {});
+
+    // Horizon 3: Auto-publish completed AI pre-scan transcripts to KotoMesh (non-blocking)
+    if (deduped.length >= 3 && settings.subtitles.shareKotoMesh !== false) {
+      void (async () => {
+        try {
+          const tab = await chrome.tabs.get(session.tabId).catch(() => null);
+          const rawUrl = (tab?.url || session.url || '').trim();
+          if (!rawUrl) return;
+          const { mediaKey } = extractMediaKeyFromUrl(rawUrl);
+          if (!isEligibleForKotoMesh(mediaKey, 'generated')) return;
+          const lastCue = deduped[deduped.length - 1];
+          const durationSec =
+            session.durationSec > 0
+              ? session.durationSec
+              : Math.max(0, lastCue?.endTimeSec ?? lastCue?.videoTimeSec ?? 0);
+          await publishKotoMeshTranscript({
+            mediaKey,
+            language: settings.targetLanguage ?? 'ja',
+            title: tab?.title?.trim() || session.title?.trim() || 'AI Pre-Scan',
+            model: settings.stt.model?.trim() || 'whisper',
+            durationSec,
+            cues: deduped,
+          });
+        } catch {
+          // Non-blocking: never fail prescan finalization on KotoMesh publish errors
+        }
+      })();
+    }
 
     // Send Chrome desktop notification so the user knows subtitles are ready even from another tab!
     if (chrome.notifications?.create) {
@@ -2201,6 +2295,127 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
           return { ok: true, localOnly: true, audio };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'KOTOMESH_LOOKUP': {
+        try {
+          const settings = await getSettings();
+          const transcript = await lookupKotoMeshTranscript(
+            message.mediaKey,
+            message.language ?? settings.targetLanguage ?? 'ja'
+          );
+          return { ok: true, transcript };
+        } catch (err) {
+          return {
+            ok: false,
+            transcript: null,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'KOTOMESH_PUBLISH': {
+        try {
+          const settings = await getSettings();
+          if (settings.subtitles.shareKotoMesh === false) {
+            return { ok: true, published: false, cachedLocally: false };
+          }
+          const result = await publishKotoMeshTranscript({
+            mediaKey: message.mediaKey,
+            language: message.language ?? settings.targetLanguage ?? 'ja',
+            title: message.title,
+            model: message.model,
+            durationSec: message.durationSec,
+            cues: message.cues,
+          });
+          return { ok: true, ...result };
+        } catch (err) {
+          return {
+            ok: false,
+            published: false,
+            cachedLocally: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'KOTOMESH_REPORT_OFFSET': {
+        try {
+          const settings = await getSettings();
+          if (settings.subtitles.shareKotoMesh === false) {
+            return { ok: true, reported: false };
+          }
+          const reported = await reportKotoMeshOffset(
+            message.mediaKey,
+            message.offsetSec,
+            message.language ?? settings.targetLanguage ?? 'ja'
+          );
+          return { ok: true, reported };
+        } catch (err) {
+          return {
+            ok: false,
+            reported: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'ANALYZE_SCENE_OCR': {
+        try {
+          const settings = await getSettings();
+          const result = await analyzeSceneOcr(
+            {
+              screenshotDataUrl: message.screenshotDataUrl,
+              language: message.language ?? settings.targetLanguage ?? 'ja',
+              showTitle: message.showTitle,
+            },
+            settings
+          );
+          return { ok: true, result };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Scene OCR analysis failed',
+          };
+        }
+      }
+
+      case 'YOUTUBE_FETCH_CAPTION': {
+        try {
+          if (!isAllowedYouTubeCaptionUrl(message.url)) {
+            return { ok: false, error: 'Unsupported YouTube caption URL' };
+          }
+          const json3Url = buildYouTubeJson3Url(message.url);
+          let res = await fetch(json3Url);
+          let text = res.ok ? await res.text() : '';
+          let cues = text ? parseYouTubeTimedText(text) : [];
+
+          if ((!res.ok || cues.length === 0) && json3Url !== message.url) {
+            const fallbackRes = await fetch(message.url);
+            if (fallbackRes.ok) {
+              const fallbackText = await fallbackRes.text();
+              cues = parseYouTubeTimedText(fallbackText);
+              res = fallbackRes;
+            } else if (!res.ok) {
+              return {
+                ok: false,
+                error: `Failed to fetch YouTube captions (HTTP ${fallbackRes.status})`,
+              };
+            }
+          } else if (!res.ok) {
+            return {
+              ok: false,
+              error: `Failed to fetch YouTube captions (HTTP ${res.status})`,
+            };
+          }
+
+          return { ok: true, cues };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
         }
       }
 

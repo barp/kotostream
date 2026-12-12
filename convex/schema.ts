@@ -30,6 +30,12 @@ export const episodePlatformValidator = v.union(
   v.literal('other')
 );
 
+export const targetLanguageValidator = v.union(
+  v.literal('ja'),
+  v.literal('ko'),
+  v.literal('zh')
+);
+
 export default defineSchema({
   users: defineTable({
     tokenIdentifier: v.string(),
@@ -139,6 +145,27 @@ export default defineSchema({
   })
     .index('by_media_key', ['mediaKey'])
     .index('by_title_norm', ['titleNorm']),
+
+  communityTranscripts: defineTable({
+    mediaKey: v.string(),
+    language: targetLanguageValidator,
+    title: v.string(),
+    model: v.string(),
+    /** Strictly AI-generated STT tracks only (never DRM/platform TTML) */
+    source: v.literal('ai_stt'),
+    durationSec: v.number(),
+    cueCount: v.number(),
+    /** Compact JSON array of [startSec, endSec, text] tuples */
+    cuesJson: v.string(),
+    avgOffsetSec: v.number(),
+    offsetVoteCount: v.number(),
+    contributorCount: v.number(),
+    hitCount: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_media_key_lang', ['mediaKey', 'language'])
+    .index('by_updated', ['updatedAt']),
 
   rateLimitBuckets: defineTable({
     key: v.string(),

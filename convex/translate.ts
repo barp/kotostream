@@ -1,21 +1,27 @@
 import { ConvexError, v } from 'convex/values';
 import { api, internal } from './_generated/api';
 import { action } from './_generated/server';
+import { targetLanguageValidator } from './schema';
 import {
   buildMonolingualSystemPrompt,
   buildMonolingualUserPrompt,
+  buildSceneOcrSystemPrompt,
+  buildSceneOcrUserMessageContent,
   buildSubtextSystemPrompt,
   buildSubtextUserMessageContent,
   buildTranslationSystemPrompt,
   buildTranslationUserPrompt,
   cleanLlmTranslation,
   computeMonolingualCacheKey,
+  computeSceneOcrCacheKey,
   computeSubtextCacheKey,
   computeTranslationCacheKey,
   getKnownVocabBand,
   parseMonolingualGlossJson,
+  parseSceneOcrJson,
   parseSubtextJson,
   sanitizeScreenshotDataUrl,
+  type PixelRubyRegion,
 } from './lib/aiHelpers';
 import { resolveConfiguredTranslationModel } from './lib/plans';
 
@@ -48,6 +54,14 @@ export interface GenerateMonolingualGlossResult {
   glossJp: string;
   exampleJp?: string;
   knownBand?: string;
+  providerUsed: 'kotostream_cloud' | 'none';
+  model: string;
+  cached: boolean;
+  remaining?: number;
+}
+
+export interface AnalyzeSceneOcrResult {
+  regions: PixelRubyRegion[];
   providerUsed: 'kotostream_cloud' | 'none';
   model: string;
   cached: boolean;
@@ -530,6 +544,137 @@ export const generateMonolingualGloss = action({
       throw new ConvexError({
         code: 'UPSTREAM_ERROR',
         message: err instanceof Error ? err.message : 'Monolingual gloss request failed.',
+      });
+    }
+  },
+});
+
+export const analyzeSceneOcr = action({
+  args: {
+    screenshotDataUrl: v.string(),
+    language: v.optional(targetLanguageValidator),
+    showTitle: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<AnalyzeSceneOcrResult> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      throw new ConvexError({
+        code: 'UNAUTHORIZED',
+        message: 'Sign in to use KotoStream Cloud PixelRuby Scene OCR.',
+      });
+    }
+
+    const safeScreenshot = sanitizeScreenshotDataUrl(args.screenshotDataUrl);
+    if (!safeScreenshot) {
+      throw new ConvexError({
+        code: 'INVALID_INPUT',
+        message: 'A valid screenshot image data URL (webp/jpeg/png under 600KB) is required for Scene OCR.',
+      });
+    }
+
+    const language = args.language ?? 'ja';
+    const showTitle = args.showTitle?.trim().slice(0, MAX_SHOW_TITLE_CHARS) || undefined;
+    const model = resolveConfiguredTranslationModel(process.env.TRANSLATION_MODEL);
+
+    // 1. Check shared translationCache FIRST using `ocr:v1:` key BEFORE burning quota
+    const cacheKey = await computeSceneOcrCacheKey({
+      screenshotDataUrl: safeScreenshot,
+      language,
+      model,
+    });
+
+    const cachedDoc = await ctx.runQuery(internal.internal.getCachedTranslation, { cacheKey });
+    if (cachedDoc) {
+      const regions = parseSceneOcrJson(cachedDoc.translation);
+      await ctx.runMutation(internal.internal.touchCachedTranslation, { id: cachedDoc._id });
+      return {
+        regions,
+        providerUsed: 'kotostream_cloud',
+        model: cachedDoc.model,
+        cached: true,
+      };
+    }
+
+    // 2. Cache miss: enforce rate limit + monthly quota
+    const quota = await ctx.runMutation(internal.internal.consumeTranslationQuota, {
+      tokenIdentifier: identity.tokenIdentifier,
+      email: identity.email,
+      name: identity.name,
+    });
+
+    const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+    if (!apiKey) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'SERVER_MISCONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured on the Convex deployment.',
+      });
+    }
+
+    try {
+      const payload: Record<string, unknown> = {
+        model,
+        temperature: 0.1,
+        max_tokens: 1200,
+        messages: [
+          { role: 'system', content: buildSceneOcrSystemPrompt(language) },
+          {
+            role: 'user',
+            content: buildSceneOcrUserMessageContent(safeScreenshot, language, showTitle),
+          },
+        ],
+      };
+
+      if (model.includes('gemini-2.5-flash')) {
+        payload.reasoning = { effort: 'none' };
+      }
+
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'KotoStream Cloud',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`OpenRouter Scene OCR error (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = json.choices?.[0]?.message?.content ?? '';
+      const regions = parseSceneOcrJson(raw);
+
+      await ctx.runMutation(internal.internal.putCachedTranslation, {
+        cacheKey,
+        translation: JSON.stringify({ regions }),
+        model,
+        targetLang: language,
+      });
+
+      return {
+        regions,
+        providerUsed: 'kotostream_cloud',
+        model,
+        cached: false,
+        remaining: quota.remaining,
+      };
+    } catch (err) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'UPSTREAM_ERROR',
+        message: err instanceof Error ? err.message : 'Scene OCR request failed.',
       });
     }
   },

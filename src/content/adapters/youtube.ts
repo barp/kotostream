@@ -1,4 +1,29 @@
+import type { YouTubeCaptionTrackInfo } from '../../types';
+import { extractYouTubeCaptionTracksFromHtml } from '../../core/youtube-subtitles';
 import { selectPrimaryVideo, type SiteAdapter } from './base';
+
+/**
+ * Scans inline `<script>` elements in the current YouTube document for embedded
+ * `ytInitialPlayerResponse` captionTracks without using `eval` or leaving the
+ * isolated content-script world. Short-circuits as soon as tracks are found.
+ */
+export function detectYouTubeCaptionTracksInPage(): YouTubeCaptionTrackInfo[] {
+  if (typeof document === 'undefined' || !document.scripts) {
+    return [];
+  }
+
+  for (let i = 0; i < document.scripts.length; i++) {
+    const scriptText = document.scripts[i]?.textContent;
+    if (!scriptText || !scriptText.includes('captionTracks')) continue;
+
+    const tracks = extractYouTubeCaptionTracksFromHtml(scriptText);
+    if (tracks.length > 0) {
+      return tracks;
+    }
+  }
+
+  return [];
+}
 
 export const youtubeAdapter: SiteAdapter = {
   id: 'youtube',

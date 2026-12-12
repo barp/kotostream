@@ -1,18 +1,27 @@
-import type { AppSettings, MonolingualGloss, SubtextAnalysis } from '../types';
+import type {
+  AppSettings,
+  MonolingualGloss,
+  SceneOcrResult,
+  SubtextAnalysis,
+  TargetLanguage,
+} from '../types';
 import { api } from '../../convex/_generated/api';
 import {
   buildMonolingualSystemPrompt,
   buildMonolingualUserPrompt,
+  buildSceneOcrSystemPrompt,
+  buildSceneOcrUserMessageContent,
   buildSubtextSystemPrompt,
   buildSubtextUserMessageContent,
   getKnownVocabBand,
   parseMonolingualGlossJson,
+  parseSceneOcrJson,
   parseSubtextJson,
   sanitizeScreenshotDataUrl,
 } from '../../convex/lib/aiHelpers';
 import { getAuthenticatedConvexHttpClient, getStoredConvexAuth } from '../core/convex-auth';
 
-export { parseMonolingualGlossJson, parseSubtextJson };
+export { parseMonolingualGlossJson, parseSceneOcrJson, parseSubtextJson };
 
 export interface TranslationResult {
   translation: string;
@@ -36,6 +45,12 @@ export interface MonolingualGlossParams {
   sentence: string;
   knownSample?: string[];
   knownCount?: number;
+}
+
+export interface SceneOcrParams {
+  screenshotDataUrl: string;
+  language?: TargetLanguage;
+  showTitle?: string;
 }
 
 /**
@@ -438,6 +453,112 @@ async function generateMonolingualGlossWithOpenRouter(
     glossJp: parsed.glossJp,
     ...(parsed.exampleJp ? { exampleJp: parsed.exampleJp } : {}),
     knownBand: getKnownVocabBand(params.knownCount),
+    providerUsed: 'openrouter',
+    model: resolvedModel,
+    cached: false,
+  };
+}
+
+/**
+ * Runs PixelRuby Scene OCR on a paused video frame to locate burned-in signs,
+ * phone screens, telops, and manga bubbles with normalized 0..1000 bounding boxes.
+ * Prefers KotoStream Cloud (`translate:analyzeSceneOcr`) when signed in,
+ * falling back cleanly to direct BYOK OpenRouter multimodal when an API key is configured.
+ */
+export async function analyzeSceneOcr(
+  params: SceneOcrParams,
+  settings: AppSettings
+): Promise<SceneOcrResult> {
+  const safeScreenshot = sanitizeScreenshotDataUrl(params.screenshotDataUrl);
+  if (!safeScreenshot) {
+    throw new Error('A valid screenshot image data URL (webp/jpeg/png under 600KB) is required for Scene OCR.');
+  }
+
+  const language: TargetLanguage = params.language ?? settings.targetLanguage ?? 'ja';
+  const showTitle = params.showTitle?.trim() || undefined;
+  const openRouterApiKey = settings.stt.apiKey.trim();
+
+  // 1. Prefer KotoStream Cloud Convex action whenever signed in
+  const storedAuth = await getStoredConvexAuth();
+  if (storedAuth?.sessionToken) {
+    const convexClient = await getAuthenticatedConvexHttpClient();
+    if (convexClient) {
+      try {
+        const res = await convexClient.action(api.translate.analyzeSceneOcr, {
+          screenshotDataUrl: safeScreenshot,
+          language,
+          showTitle,
+        });
+        if (res && Array.isArray(res.regions)) {
+          return {
+            regions: res.regions,
+            providerUsed: res.providerUsed || 'kotostream_cloud',
+            model: res.model,
+            cached: res.cached,
+          };
+        }
+      } catch (err) {
+        if (!openRouterApiKey) {
+          throw err;
+        }
+        // Fall through to BYOK OpenRouter when user has their own API key configured
+      }
+    }
+  }
+
+  // 2. Fall back to direct BYOK OpenRouter multimodal vision call
+  if (settings.stt.provider === 'openrouter' && openRouterApiKey) {
+    const model = settings.anki.translationModel?.trim() || 'openai/gpt-4.1-mini';
+    return analyzeSceneOcrWithOpenRouter(openRouterApiKey, model, safeScreenshot, language, showTitle);
+  }
+
+  throw new Error(
+    'Sign in to KotoStream Cloud or configure an OpenRouter API key in Settings to use PixelRuby Scene OCR.'
+  );
+}
+
+async function analyzeSceneOcrWithOpenRouter(
+  apiKey: string,
+  model: string,
+  screenshotDataUrl: string,
+  language: TargetLanguage,
+  showTitle?: string
+): Promise<SceneOcrResult> {
+  const resolvedModel = model.trim() || 'openai/gpt-4.1-mini';
+  const payload: Record<string, unknown> = {
+    model: resolvedModel,
+    temperature: 0.1,
+    max_tokens: 1200,
+    messages: [
+      { role: 'system', content: buildSceneOcrSystemPrompt(language) },
+      { role: 'user', content: buildSceneOcrUserMessageContent(screenshotDataUrl, language, showTitle) },
+    ],
+  };
+
+  if (resolvedModel.includes('gemini-2.5-flash')) {
+    payload.reasoning = { effort: 'none' };
+  }
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': 'KotoStream',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    throw new Error(`OpenRouter Scene OCR error: ${res.status}`);
+  }
+
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const raw = json.choices?.[0]?.message?.content ?? '';
+  const regions = parseSceneOcrJson(raw);
+
+  return {
+    regions,
     providerUsed: 'openrouter',
     model: resolvedModel,
     cached: false,

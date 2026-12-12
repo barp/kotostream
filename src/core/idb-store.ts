@@ -1,17 +1,29 @@
-import type { EpisodeProfile, FlashbackMemory, PendingAnkiCard, VocabEntry } from '../types';
+import type {
+  EpisodeProfile,
+  FlashbackMemory,
+  KotoMeshTranscript,
+  PendingAnkiCard,
+  TargetLanguage,
+  VocabEntry,
+} from '../types';
 
 const DB_NAME = 'kotostream_local_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORE_VOCAB = 'vocab';
 const STORE_ANKI_OUTBOX = 'ankiOutbox';
 const STORE_SYNC_META = 'syncMeta';
 const STORE_FLASHBACKS = 'flashbacks';
 const STORE_EPISODE_PROFILES = 'episodeProfiles';
+const STORE_KOTOMESH_CACHE = 'kotomeshCache';
 
 interface SyncMetaRecord {
   key: string;
   value: unknown;
+}
+
+interface KotoMeshCacheRecord extends KotoMeshTranscript {
+  cacheKey: string;
 }
 
 // In-memory fallback stores used in Node/Vitest or environments where IndexedDB is unavailable.
@@ -20,6 +32,7 @@ const memOutbox = new Map<string, PendingAnkiCard>();
 const memMeta = new Map<string, unknown>();
 const memFlashbacks = new Map<string, FlashbackMemory>();
 const memEpisodeProfiles = new Map<string, EpisodeProfile>();
+const memKotoMesh = new Map<string, KotoMeshTranscript>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let idbDisabled = false;
@@ -84,6 +97,9 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!episodeProfileStore.indexNames.contains('by_title_norm')) {
           episodeProfileStore.createIndex('by_title_norm', 'titleNorm', { unique: false });
         }
+        if (!db.objectStoreNames.contains(STORE_KOTOMESH_CACHE)) {
+          db.createObjectStore(STORE_KOTOMESH_CACHE, { keyPath: 'cacheKey' });
+        }
       };
 
       request.onsuccess = () => {
@@ -142,6 +158,7 @@ export function resetMemoryIdbForTests(): void {
   memMeta.clear();
   memFlashbacks.clear();
   memEpisodeProfiles.clear();
+  memKotoMesh.clear();
   dbPromise = null;
   idbDisabled = false;
 }
@@ -593,5 +610,72 @@ export async function idbQueryEpisodeProfiles(
     return Array.from(byKey.values()).sort((a, b) => b.updatedAt - a.updatedAt);
   } catch {
     return queryMemory();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// KotoMesh Transcript Cache Store (v3)
+// ---------------------------------------------------------------------------
+
+function buildKotoMeshCacheKey(mediaKey: string, language: TargetLanguage = 'ja'): string {
+  return `${language}:${mediaKey.trim()}`;
+}
+
+function stripKotoMeshCacheKey(record: KotoMeshCacheRecord): KotoMeshTranscript {
+  const { cacheKey: _cacheKey, ...transcript } = record;
+  return transcript;
+}
+
+export async function idbGetKotoMeshTranscript(
+  mediaKey: string,
+  language: TargetLanguage = 'ja'
+): Promise<KotoMeshTranscript | null> {
+  const cleanKey = mediaKey.trim();
+  if (!cleanKey) return null;
+  const cacheKey = buildKotoMeshCacheKey(cleanKey, language);
+
+  const db = await openDb();
+  if (!db) {
+    const hit = memKotoMesh.get(cacheKey);
+    return hit ? cloneValue(hit) : null;
+  }
+
+  try {
+    const tx = db.transaction(STORE_KOTOMESH_CACHE, 'readonly');
+    const record = await requestToPromise<KotoMeshCacheRecord | undefined>(
+      tx.objectStore(STORE_KOTOMESH_CACHE).get(cacheKey)
+    );
+    return record ? stripKotoMeshCacheKey(record) : null;
+  } catch {
+    const hit = memKotoMesh.get(cacheKey);
+    return hit ? cloneValue(hit) : null;
+  }
+}
+
+export async function idbPutKotoMeshTranscript(transcript: KotoMeshTranscript): Promise<void> {
+  const cleanKey = transcript.mediaKey.trim();
+  if (!cleanKey) return;
+  const language: TargetLanguage = transcript.language ?? 'ja';
+  const cacheKey = buildKotoMeshCacheKey(cleanKey, language);
+
+  const normalized: KotoMeshTranscript = {
+    ...transcript,
+    mediaKey: cleanKey,
+    language,
+  };
+  const record: KotoMeshCacheRecord = { ...normalized, cacheKey };
+
+  const db = await openDb();
+  if (!db) {
+    memKotoMesh.set(cacheKey, cloneValue(normalized));
+    return;
+  }
+
+  try {
+    const tx = db.transaction(STORE_KOTOMESH_CACHE, 'readwrite');
+    tx.objectStore(STORE_KOTOMESH_CACHE).put(record);
+    await txDone(tx);
+  } catch {
+    memKotoMesh.set(cacheKey, cloneValue(normalized));
   }
 }

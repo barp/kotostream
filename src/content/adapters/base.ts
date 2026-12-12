@@ -1,5 +1,5 @@
 export interface SiteAdapter {
-  readonly id: 'prime' | 'youtube' | 'netflix' | 'generic';
+  readonly id: 'prime' | 'youtube' | 'netflix' | 'crunchyroll' | 'generic';
   readonly displayName: string;
   matches(url: URL): boolean;
   findVideo(): HTMLVideoElement | null;

@@ -15,6 +15,7 @@ import type * as crons from "../crons.js";
 import type * as episodeProfiles from "../episodeProfiles.js";
 import type * as http from "../http.js";
 import type * as internal_ from "../internal.js";
+import type * as kotomesh from "../kotomesh.js";
 import type * as lib_aiHelpers from "../lib/aiHelpers.js";
 import type * as lib_plans from "../lib/plans.js";
 import type * as lib_userStats from "../lib/userStats.js";
@@ -37,6 +38,7 @@ declare const fullApi: ApiFromModules<{
   episodeProfiles: typeof episodeProfiles;
   http: typeof http;
   internal: typeof internal_;
+  kotomesh: typeof kotomesh;
   "lib/aiHelpers": typeof lib_aiHelpers;
   "lib/plans": typeof lib_plans;
   "lib/userStats": typeof lib_userStats;

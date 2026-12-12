@@ -7,20 +7,28 @@ import type {
   DictionaryEntry,
   FlashbackMemory,
   FuriganaMode,
+  KotoMeshTranscript,
   MinedCard,
   MonolingualGloss,
+  PixelRubyRegion,
   PodcastEpisodeSummary,
   SavedSubtitleTrack,
+  SceneOcrResult,
   ScreenshotFormat,
   SubtitleLine,
   SubtextAnalysis,
+  TargetLanguage,
   Token,
   VocabEntry,
   WordStatus,
 } from '../../types';
 import { findCandidateCompounds, findVocabEntry, tokenizeJapanese } from '../../core/tokenizer';
+import { getLanguagePack, tokenizeForLanguage } from '../../core/language-pack';
 import { buildTokensFromMorphemes, type KuromojiMorpheme } from '../../core/mecab-tokenizer';
 import { analyzeCueDifficulty, type CueDifficulty } from '../../core/mwe';
+import { projectSceneOcrRegions, type ProjectedRubyBox } from '../../core/pixel-ruby';
+import { selectPreferredYouTubeTrack } from '../../core/youtube-subtitles';
+import { extractMediaKeyFromUrl } from '../../core/episode-profile';
 import { deconjugate } from '../../core/deconjugator';
 import { lookupLocal } from '../../core/dictionary';
 import { parseSubtitleFile, findActiveSubtitlesAtTime, findCueIndexNearTime } from '../../core/subtitle-parser';
@@ -42,8 +50,9 @@ import {
 } from '../../core/storage';
 import type { NetflixSubtitleTrackInfo } from '../../core/netflix-subtitles';
 import { exportCardToAnki } from '../../core/anki';
-import { captureCleanVideoScreenshot } from '../screenshot';
+import { captureCleanVideoScreenshot, computeRenderedVideoRect } from '../screenshot';
 import type { SiteAdapter } from '../adapters/base';
+import { detectYouTubeCaptionTracksInPage } from '../adapters/youtube';
 import { escapeHtml, formatSeconds, playBase64Audio, safeSendMessage, stopActiveBase64Audio } from './utils';
 import { ClipCaptureController } from './ClipCaptureController';
 import { CardCreatorModal, type CardDraft } from './CardCreatorModal';
@@ -128,6 +137,10 @@ export class OverlayManager {
   private lastRenderedRows: Array<{ text: string; tokens: Token[]; cue?: SubtitleLine }> = [];
   private subtextOpen = false;
   private subtextRequestSeq = 0;
+  private pixelRubyOpen = false;
+  private pixelRubyScanning = false;
+  private pixelRubyRequestSeq = 0;
+  private pixelRubyBoxes: ProjectedRubyBox[] = [];
   private lastSubtextState: {
     sentence: string;
     targetToken: Token | null;
@@ -150,6 +163,7 @@ export class OverlayManager {
   private cardModal!: CardCreatorModal;
 
   // DOM refs inside Shadow DOM
+  private pixelRubyLayerEl!: HTMLDivElement;
   private toolbarEl!: HTMLDivElement;
   private toolbarControlsEl!: HTMLSpanElement;
   private brandBtn!: HTMLButtonElement;
@@ -159,6 +173,7 @@ export class OverlayManager {
   private dotEl!: HTMLSpanElement;
   private toggleCaptureBtn!: HTMLButtonElement;
   private furiganaBtn!: HTMLButtonElement;
+  private pixelRubyBtn!: HTMLButtonElement;
   private syncGroupEl!: HTMLSpanElement;
   private syncLabelBtn!: HTMLButtonElement;
   private autoSyncBtn!: HTMLButtonElement;
@@ -206,6 +221,12 @@ export class OverlayManager {
     style.textContent = `${tokensCss}\n${overlayCss}`;
     this.shadow.appendChild(style);
 
+    // PixelRuby Scene OCR Layer (rendered beneath toolbar, popover & modals)
+    this.pixelRubyLayerEl = document.createElement('div');
+    this.pixelRubyLayerEl.className = 'ks-pixelruby-layer';
+    this.pixelRubyLayerEl.setAttribute('aria-label', 'PixelRuby Scene OCR overlay');
+    this.shadow.appendChild(this.pixelRubyLayerEl);
+
     // Toolbar
     this.toolbarEl = document.createElement('div');
     this.toolbarEl.className = 'ks-toolbar';
@@ -218,6 +239,7 @@ export class OverlayManager {
         <button type="button" class="ks-btn ks-btn-primary" data-action="toggle-capture" title="Silently pre-scan episode at 4x to generate Japanese subtitles">${OVERLAY_ICONS.sparkles} AI Pre-Scan</button>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
         <button type="button" class="ks-btn" data-action="toggle-furigana" title="Cycle Furigana mode (Alt+F)" aria-label="Furigana: Smart (Alt+F)"><span class="ks-btn-prefix">Furigana: </span><span class="ks-btn-prefix-short" aria-hidden="true">Furi: </span>Smart</button>
+        <button type="button" class="ks-btn ks-btn-pixelruby" data-action="toggle-pixelruby" title="PixelRuby Scene OCR (Alt+X)" aria-label="PixelRuby Scene OCR (Alt+X)" aria-pressed="false">${OVERLAY_ICONS.scan} OCR</button>
         <button type="button" class="ks-btn" data-action="toggle-library" title="Saved Subtitle Library &amp; Jimaku" aria-expanded="false">Library</button>
         <button type="button" class="ks-btn ks-btn-icon" data-action="load-file" title="Load .srt, .vtt, or .ass Japanese subtitles" aria-label="Load subtitle file">${OVERLAY_ICONS.upload}</button>
         <span class="ks-sync-group" role="group" aria-label="Subtitle timing sync">
@@ -244,6 +266,7 @@ export class OverlayManager {
     this.sidebarBtn = this.toolbarEl.querySelector('[data-action="toggle-sidebar"]')!;
     this.toggleCaptureBtn = this.toolbarEl.querySelector('[data-action="toggle-capture"]')!;
     this.furiganaBtn = this.toolbarEl.querySelector('[data-action="toggle-furigana"]')!;
+    this.pixelRubyBtn = this.toolbarEl.querySelector('[data-action="toggle-pixelruby"]')!;
     this.syncGroupEl = this.toolbarEl.querySelector('.ks-sync-group')!;
     this.syncLabelBtn = this.toolbarEl.querySelector('[data-action="sync-reset"]')!;
     this.autoSyncBtn = this.toolbarEl.querySelector('[data-action="sync-auto"]')!;
@@ -379,6 +402,12 @@ export class OverlayManager {
         this.closePopover(true);
         return;
       }
+      if (this.pixelRubyOpen || this.pixelRubyScanning) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.clearPixelRubyLayer();
+        return;
+      }
       if (this.sidebarEl.classList.contains('ks-open')) {
         e.preventDefault();
         e.stopPropagation();
@@ -471,6 +500,11 @@ export class OverlayManager {
         e.preventDefault();
         this.replayCurrentSubtitle();
         break;
+      case 'KeyX':
+        e.preventDefault();
+        e.stopPropagation();
+        void this.togglePixelRuby();
+        break;
       case 'BracketLeft':
         e.preventDefault();
         this.jumpRelativeCue(-1);
@@ -528,6 +562,8 @@ export class OverlayManager {
         this.sidebarEl.classList.contains('ks-open') ||
         this.popoverEl.classList.contains('ks-open') ||
         this.subtextOpen ||
+        this.pixelRubyOpen ||
+        this.pixelRubyScanning ||
         this.cardModal.isOpen ||
         this.toolbarEl.matches(':hover') ||
         this.toolbarEl.matches(':focus-within')
@@ -691,6 +727,7 @@ export class OverlayManager {
       this.subtextEl,
       this.sidebarEl,
       this.subtitleBoxEl,
+      this.pixelRubyLayerEl,
     ]) {
       surface.addEventListener('keydown', isolateHostPlayerKeys);
       surface.addEventListener('keyup', isolateHostPlayerKeys);
@@ -700,7 +737,12 @@ export class OverlayManager {
     this.shadow.addEventListener('click', (e) => {
       if (!this.popoverEl.classList.contains('ks-open')) return;
       const target = e.target as HTMLElement | null;
-      if (target && (this.popoverEl.contains(target) || target.closest('.ks-token.ks-word'))) {
+      if (
+        target &&
+        (this.popoverEl.contains(target) ||
+          target.closest('.ks-token.ks-word') ||
+          target.closest('.ks-pixelruby-token.ks-word'))
+      ) {
         return;
       }
       this.closePopover();
@@ -746,6 +788,9 @@ export class OverlayManager {
           break;
         case 'toggle-furigana':
           void this.cycleFuriganaMode();
+          break;
+        case 'toggle-pixelruby':
+          void this.togglePixelRuby();
           break;
         case 'toggle-library':
           if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'library') {
@@ -1085,6 +1130,7 @@ export class OverlayManager {
     this.cardModal.close(true);
     this.closePopover();
     this.closeSubtextLens();
+    this.clearPixelRubyLayer(false);
     this.setSidebarOpen(false);
     this.lastCueDifficulty = null;
     this.lastRenderedTokens = [];
@@ -1155,6 +1201,7 @@ export class OverlayManager {
     this.browserLinesCache = null;
     this.browserWindowRange = null;
     this.browserWindowCenterIdx = null;
+    this.clearPixelRubyLayer();
     this.syncGroupEl.classList.remove('ks-visible');
     this.subtitleBoxEl.classList.add('ks-empty');
     this.subtitleBoxEl.classList.remove('ks-line-known-faded');
@@ -1218,9 +1265,115 @@ export class OverlayManager {
     if (match && match.cues.length > 0) {
       this.applyLoadedTrack(match);
       this.showToast(`Auto-loaded subtitles: ${match.fileName} (${match.cues.length} lines)`);
-    } else {
-      this.onTrackStateChanged?.();
+      return;
     }
+
+    const targetLang = this.getTargetLanguage();
+
+    // 1. Instant 0ms YouTube Native Captions auto-load
+    if (this.adapter.id === 'youtube') {
+      try {
+        const ytTracks = detectYouTubeCaptionTracksInPage();
+        const preferred = selectPreferredYouTubeTrack(ytTracks, targetLang);
+        if (preferred) {
+          const ytRes = await safeSendMessage<{
+            ok?: boolean;
+            cues?: SubtitleLine[];
+            error?: string;
+          }>({
+            type: 'YOUTUBE_FETCH_CAPTION',
+            url: preferred.baseUrl,
+          });
+          if (!this.settings.enabled) return;
+          if (normalizeVideoUrlKey(window.location.href) !== requestUrlKey) return;
+          if (this.hasFullTrackLoaded()) return;
+
+          if (Array.isArray(ytRes?.cues) && ytRes.cues.length > 0) {
+            const now = Date.now();
+            const ytTrack: SavedSubtitleTrack = {
+              id: `youtube:${requestUrlKey}:${preferred.languageCode || targetLang}`,
+              title: this.adapter.getMediaTitle(),
+              fileName: `${preferred.name} (YouTube)`,
+              urlKey: requestUrlKey,
+              offsetSec: 0,
+              source: 'youtube',
+              cues: ytRes.cues,
+              createdAt: now,
+              updatedAt: now,
+            };
+            this.applyLoadedTrack(ytTrack);
+            this.showToast(`⚡ Loaded YouTube captions (${preferred.name})`);
+            return;
+          }
+        }
+      } catch {
+        // Non-blocking fallback to KotoMesh
+      }
+    }
+
+    // 2. KotoMesh community transcript lookup (when enabled)
+    if (this.settings.subtitles.shareKotoMesh !== false) {
+      try {
+        const { mediaKey } = extractMediaKeyFromUrl(window.location.href);
+        if (mediaKey && mediaKey !== 'other:') {
+          const meshRes = await safeSendMessage<{
+            ok?: boolean;
+            transcript?: KotoMeshTranscript | null;
+            cues?: SubtitleLine[];
+            title?: string;
+            avgOffsetSec?: number;
+            updatedAt?: number;
+          }>({
+            type: 'KOTOMESH_LOOKUP',
+            mediaKey,
+            language: targetLang,
+          });
+          if (!this.settings.enabled) return;
+          if (normalizeVideoUrlKey(window.location.href) !== requestUrlKey) return;
+          if (this.hasFullTrackLoaded()) return;
+
+          const transcript: KotoMeshTranscript | null =
+            meshRes?.transcript ??
+            (Array.isArray(meshRes?.cues) && meshRes.cues.length > 0
+              ? {
+                  mediaKey,
+                  language: targetLang,
+                  title: meshRes.title || this.adapter.getMediaTitle(),
+                  model: 'kotomesh',
+                  durationSec: 0,
+                  cues: meshRes.cues,
+                  avgOffsetSec: meshRes.avgOffsetSec ?? 0,
+                  offsetVoteCount: 0,
+                  contributorCount: 1,
+                  hitCount: 0,
+                  updatedAt: meshRes.updatedAt ?? Date.now(),
+                }
+              : null);
+
+          if (transcript && Array.isArray(transcript.cues) && transcript.cues.length > 0) {
+            const now = Date.now();
+            const meshTrack: SavedSubtitleTrack = {
+              id: `kotomesh:${mediaKey}:${transcript.language || targetLang}`,
+              title: transcript.title || this.adapter.getMediaTitle(),
+              fileName: `${transcript.title || this.adapter.getMediaTitle()} (KotoMesh)`,
+              urlKey: requestUrlKey,
+              offsetSec: transcript.avgOffsetSec || 0,
+              source: 'kotomesh',
+              cues: transcript.cues,
+              createdAt: now,
+              updatedAt: transcript.updatedAt || now,
+            };
+            this.applyLoadedTrack(meshTrack);
+            this.showToast(`🌐 Loaded KotoMesh subtitles (${transcript.cues.length} lines)`);
+            return;
+          }
+        }
+      } catch {
+        // Ignore network/lookup failures gracefully
+      }
+    }
+
+    this.onTrackStateChanged?.();
   }
 
   public getActiveTrackName(): string | null {
@@ -1229,7 +1382,7 @@ export class OverlayManager {
 
   public applyLoadedTrack(track: SavedSubtitleTrack) {
     const currentUrlKey = normalizeVideoUrlKey(window.location.href);
-    if (track.source !== 'netflix') {
+    if (track.source !== 'netflix' && track.source !== 'youtube' && track.source !== 'kotomesh') {
       this.userTrackOverrideUrlKey = currentUrlKey;
     } else {
       this.userTrackOverrideUrlKey = null;
@@ -1335,6 +1488,17 @@ export class OverlayManager {
           result.offsetSec,
           `⚡ Synced ${sign}${result.offsetSec.toFixed(2)}s (${confPct}% conf)`
         );
+        if (result.confidence >= 0.55 && this.settings.subtitles.shareKotoMesh !== false) {
+          const { mediaKey } = extractMediaKeyFromUrl(window.location.href);
+          if (mediaKey && mediaKey !== 'other:') {
+            void safeSendMessage({
+              type: 'KOTOMESH_REPORT_OFFSET',
+              mediaKey,
+              language: this.getTargetLanguage(),
+              offsetSec: result.offsetSec,
+            });
+          }
+        }
       } else if (result && result.confidence < 0.4) {
         const confPct = Math.round(result.confidence * 100);
         this.showToast(
@@ -1556,6 +1720,9 @@ export class OverlayManager {
   private handleVideoStateSync = () => {
     void this.emitVideoTimeSync(true, false);
     if (this.video && !this.video.paused && !this.video.ended) {
+      if (this.pixelRubyOpen || this.pixelRubyScanning) {
+        this.clearPixelRubyLayer();
+      }
       this.ensureAutomaticAudioArmed(this.video);
     }
   };
@@ -1565,6 +1732,9 @@ export class OverlayManager {
   };
 
   private handleVideoSeeked = () => {
+    if (this.pixelRubyOpen) {
+      this.clearPixelRubyLayer();
+    }
     this.directAudioBuffer.clearBuffer();
     void this.emitVideoTimeSync(true, !this.clipCapture.isCapturingClip);
   };
@@ -1607,7 +1777,7 @@ export class OverlayManager {
 
         const lastActive = activeCues[activeCues.length - 1];
         const idx = this.loadedFileSubtitles.findIndex((c) => c.id === lastActive.id);
-        if (idx >= 0) {
+        if (idx >= 0 && this.getTargetLanguage() === 'ja') {
           for (let k = 1; k <= 3; k++) {
             const upcoming = this.loadedFileSubtitles[idx + k];
             if (upcoming) {
@@ -1634,6 +1804,7 @@ export class OverlayManager {
 
   public updateSettings(settings: AppSettings) {
     const wasEnabled = this.settings.enabled;
+    const prevLang = this.getTargetLanguage();
     const prevFurigana = this.settings.overlay.furiganaMode;
     const prevHighlightUnknown = this.settings.overlay.highlightUnknown;
     const prevHighlightLearning = this.settings.overlay.highlightLearning;
@@ -1656,11 +1827,15 @@ export class OverlayManager {
       this.mount(this.video);
     }
     this.renderCurrentSubtitle();
+    if (this.pixelRubyOpen) {
+      this.renderPixelRubyBoxes();
+    }
 
     if (
       this.sidebarEl.classList.contains('ks-open') &&
       this.sidebarMode === 'browser' &&
-      (prevFurigana !== settings.overlay.furiganaMode ||
+      (prevLang !== this.getTargetLanguage() ||
+        prevFurigana !== settings.overlay.furiganaMode ||
         prevHighlightUnknown !== settings.overlay.highlightUnknown ||
         prevHighlightLearning !== settings.overlay.highlightLearning ||
         prevHighlightLeeches !== settings.overlay.highlightAnkiLeeches)
@@ -1673,6 +1848,9 @@ export class OverlayManager {
     this.vocabMap = vocabMap;
     this.renderCurrentSubtitle();
     this.refreshBrowserLineStatuses();
+    if (this.pixelRubyOpen) {
+      this.renderPixelRubyBoxes();
+    }
   }
 
   private applyOverlayStyles() {
@@ -1837,8 +2015,45 @@ export class OverlayManager {
     this.renderCurrentSubtitle();
   }
 
+  private getTargetLanguage(): TargetLanguage {
+    return this.settings.targetLanguage ?? 'ja';
+  }
+
+  private tokenizeLine(lineText: string): { tokens: Token[]; usedMeCab: boolean } {
+    const lang = this.getTargetLanguage();
+    if (lang !== 'ja') {
+      return {
+        tokens: tokenizeForLanguage(lineText, lang, this.vocabMap, this.readingCache),
+        usedMeCab: true,
+      };
+    }
+    const cachedMorphemes = this.morphemeCache.get(lineText);
+    if (cachedMorphemes) {
+      return {
+        tokens: buildTokensFromMorphemes(
+          cachedMorphemes,
+          this.vocabMap,
+          this.readingCache,
+          this.verifiedCompounds
+        ),
+        usedMeCab: true,
+      };
+    }
+    return {
+      tokens: tokenizeJapanese(
+        lineText,
+        this.vocabMap,
+        this.readingCache,
+        this.verifiedCompounds
+      ),
+      usedMeCab: false,
+    };
+  }
+
   private appendTokenText(span: HTMLElement, token: Token, furiganaMode: FuriganaMode) {
+    const pack = getLanguagePack(this.getTargetLanguage());
     const showFurigana =
+      pack.supportsFurigana &&
       token.hasKanji &&
       token.reading &&
       (furiganaMode === 'all' ||
@@ -1899,22 +2114,9 @@ export class OverlayManager {
         rowEl.classList.add(rowIdx === 0 ? 'ks-speaker-top' : 'ks-speaker-bottom');
       }
 
-      const cachedMorphemes = this.morphemeCache.get(lineText);
-      const tokens = cachedMorphemes
-        ? buildTokensFromMorphemes(
-            cachedMorphemes,
-            this.vocabMap,
-            this.readingCache,
-            this.verifiedCompounds
-          )
-        : tokenizeJapanese(
-            lineText,
-            this.vocabMap,
-            this.readingCache,
-            this.verifiedCompounds
-          );
+      const { tokens, usedMeCab } = this.tokenizeLine(lineText);
 
-      if (!cachedMorphemes) {
+      if (!usedMeCab) {
         this.requestMeCabTokenization(lineText, this.currentSubtitle?.id);
       }
       const rowDifficulty = analyzeCueDifficulty(tokens);
@@ -2048,6 +2250,7 @@ export class OverlayManager {
     renderedSubId?: string,
     browserPatch?: { cueId: string; container: HTMLElement }
   ) {
+    if (this.getTargetLanguage() !== 'ja') return;
     if (!lineText.trim() || this.morphemeCache.has(lineText) || this.pendingMorphemeRequests.has(lineText)) {
       return;
     }
@@ -2082,9 +2285,12 @@ export class OverlayManager {
   }
 
   private prefetchSubtitleWords(tokens: Token[]) {
-    const compoundCandidates = findCandidateCompounds(tokens)
-      .filter((c) => !this.checkedCompounds.has(c) && !this.verifiedCompounds.has(c))
-      .slice(0, 8);
+    const isJapanese = this.getTargetLanguage() === 'ja';
+    const compoundCandidates = isJapanese
+      ? findCandidateCompounds(tokens)
+          .filter((c) => !this.checkedCompounds.has(c) && !this.verifiedCompounds.has(c))
+          .slice(0, 8)
+      : [];
 
     if (compoundCandidates.length > 0) {
       const renderedSubId = this.currentSubtitle?.id;
@@ -2178,8 +2384,9 @@ export class OverlayManager {
       Math.min(rightBound - popWidth, tokenRect.left + tokenRect.width / 2 - popWidth / 2)
     );
 
-    const anchorTop = fromPanel ? tokenRect.top : Math.min(tokenRect.top, subRect.top);
-    const anchorBottom = fromPanel ? tokenRect.bottom : Math.max(tokenRect.bottom, subRect.bottom);
+    const isInSubtitleBar = !fromPanel && this.subtitleBoxEl.contains(anchorEl) && subRect.height > 0;
+    const anchorTop = isInSubtitleBar ? Math.min(tokenRect.top, subRect.top) : tokenRect.top;
+    const anchorBottom = isInSubtitleBar ? Math.max(tokenRect.bottom, subRect.bottom) : tokenRect.bottom;
     const spaceAbove = anchorTop - 64;
     const spaceBelow = window.innerHeight - anchorBottom - 24;
 
@@ -2332,7 +2539,9 @@ export class OverlayManager {
         ? this.sidebarListEl.querySelector<HTMLElement>(`.ks-history-item[data-sub-id="${CSS.escape(meta.cueId)}"]`) ??
           this.sidebarListEl
         : this.sidebarListEl
-      : this.subtitleBoxEl;
+      : meta.cueId?.startsWith('pixelruby-')
+        ? this.pixelRubyLayerEl
+        : this.subtitleBoxEl;
     const tokens = Array.from(scope.querySelectorAll<HTMLElement>('.ks-token.ks-word'));
     const match = tokens.find((t) => t.dataset.tokenSurface === meta.surface);
     return match ?? this.brandBtn;
@@ -2394,6 +2603,9 @@ export class OverlayManager {
     this.activePopoverStatus = status;
     this.renderCurrentSubtitle();
     this.refreshBrowserLineStatuses();
+    if (this.pixelRubyOpen) {
+      this.renderPixelRubyBoxes();
+    }
     if (
       this.popoverEl.classList.contains('ks-open') &&
       this.activeToken?.surface === token.surface
@@ -2430,7 +2642,13 @@ export class OverlayManager {
       .replace(/\n+/g, ' ')
       .trim();
     const lookupCandidates = Array.from(
-      new Set([word, token.baseForm, token.surface, ...(entry?.altForms ?? []), ...deconjugate(token.surface)])
+      new Set([
+        word,
+        token.baseForm,
+        token.surface,
+        ...(entry?.altForms ?? []),
+        ...(this.getTargetLanguage() === 'ja' ? deconjugate(token.surface) : []),
+      ])
     );
     const matchedVocab = findVocabEntry(lookupCandidates, reading || undefined, this.vocabMap);
     const currentStatus = matchedVocab?.entry.status ?? token.status;
@@ -3337,6 +3555,9 @@ export class OverlayManager {
       }
       this.renderCurrentSubtitle();
       this.refreshBrowserLineStatuses();
+      if (this.pixelRubyOpen) {
+        this.renderPixelRubyBoxes();
+      }
 
       // Persist word status locally-first (IndexedDB + Cloud if signed in) in parallel with Anki ghost-mine
       void setWordStatus(card.word, 'learning', {
@@ -3386,6 +3607,297 @@ export class OverlayManager {
     } finally {
       this.ghostMiningWords.delete(lockKey);
     }
+  }
+
+  private clearPixelRubyLayer(closeRelatedPopover = true) {
+    const isPixelRubyPopover =
+      this.popoverEl.classList.contains('ks-open') &&
+      (Boolean(this.popoverTriggerMeta?.cueId?.startsWith('pixelruby-')) ||
+        Boolean(this.popoverTriggerEl && this.pixelRubyLayerEl.contains(this.popoverTriggerEl)));
+
+    this.pixelRubyRequestSeq++;
+    this.pixelRubyOpen = false;
+    this.pixelRubyScanning = false;
+    this.pixelRubyBoxes = [];
+    this.pixelRubyLayerEl.classList.remove('ks-open');
+    this.pixelRubyLayerEl.innerHTML = '';
+
+    this.pixelRubyBtn.disabled = false;
+    this.pixelRubyBtn.classList.remove('ks-syncing', 'ks-btn-active');
+    this.pixelRubyBtn.setAttribute('aria-pressed', 'false');
+
+    if (closeRelatedPopover && isPixelRubyPopover) {
+      this.closePopover();
+    }
+    if (document.fullscreenElement) {
+      this.resetFullscreenIdleTimer();
+    }
+  }
+
+  private async togglePixelRuby() {
+    if (this.pixelRubyOpen || this.pixelRubyScanning) {
+      this.clearPixelRubyLayer();
+      return;
+    }
+
+    let video = this.video;
+    if (!video || !video.isConnected || video.getBoundingClientRect().width < 40) {
+      const fresh = this.adapter.findVideo();
+      if (fresh) {
+        video = fresh;
+        this.video = fresh;
+      }
+    }
+
+    if (!video || !video.isConnected || video.getBoundingClientRect().width < 40) {
+      this.showToast('No visible video found for PixelRuby OCR.');
+      return;
+    }
+
+    if (!video.paused && !video.ended) {
+      video.pause();
+    }
+
+    const reqSeq = ++this.pixelRubyRequestSeq;
+    this.pixelRubyScanning = true;
+    this.pixelRubyBtn.disabled = true;
+    this.pixelRubyBtn.classList.add('ks-syncing');
+    this.toolbarEl.classList.remove('ks-toolbar-idle');
+    this.showToast('🔍 Scanning scene text (PixelRuby)…', 12000);
+
+    try {
+      const rawVideoRect = video.getBoundingClientRect();
+      const objectFit =
+        typeof getComputedStyle === 'function' ? getComputedStyle(video).objectFit : 'contain';
+      const renderedVideoRect = computeRenderedVideoRect(
+        {
+          left: rawVideoRect.left,
+          top: rawVideoRect.top,
+          width: rawVideoRect.width,
+          height: rawVideoRect.height,
+        },
+        video.videoWidth,
+        video.videoHeight,
+        objectFit
+      );
+      const rawHostRect = this.host.getBoundingClientRect();
+      const containerRect =
+        rawHostRect.width > 0 && rawHostRect.height > 0
+          ? {
+              left: rawHostRect.left,
+              top: rawHostRect.top,
+              width: rawHostRect.width,
+              height: rawHostRect.height,
+            }
+          : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+
+      const shot = await this.captureVideoFrameWithOptions({
+        format: 'webp',
+        maxHeight: 720,
+        quality: 0.85,
+      });
+
+      if (reqSeq !== this.pixelRubyRequestSeq) return;
+      if (!shot.dataUrl) {
+        this.clearPixelRubyLayer(false);
+        this.showToast('Could not capture video frame for PixelRuby OCR.', 3200);
+        return;
+      }
+
+      const raw = await safeSendMessage<{
+        ok?: boolean;
+        result?: SceneOcrResult;
+        regions?: PixelRubyRegion[];
+        providerUsed?: string;
+        model?: string;
+        cached?: boolean;
+        error?: string;
+      }>({
+        type: 'ANALYZE_SCENE_OCR',
+        screenshotDataUrl: shot.dataUrl,
+        language: this.getTargetLanguage(),
+        showTitle: this.adapter.getMediaTitle(),
+      });
+
+      if (reqSeq !== this.pixelRubyRequestSeq) return;
+
+      const regions: PixelRubyRegion[] = Array.isArray(raw?.result?.regions)
+        ? raw.result.regions
+        : Array.isArray(raw?.regions)
+          ? raw.regions
+          : [];
+
+      if (regions.length === 0) {
+        this.clearPixelRubyLayer(false);
+        this.showToast(
+          raw?.error || 'PixelRuby: no readable scene text found in this frame.',
+          3400
+        );
+        return;
+      }
+
+      const projected = projectSceneOcrRegions(regions, renderedVideoRect, containerRect);
+      if (projected.length === 0) {
+        this.clearPixelRubyLayer(false);
+        this.showToast('PixelRuby: no readable scene text found in this frame.', 3000);
+        return;
+      }
+
+      this.pixelRubyScanning = false;
+      this.pixelRubyOpen = true;
+      this.pixelRubyBoxes = projected;
+      this.pixelRubyBtn.disabled = false;
+      this.pixelRubyBtn.classList.remove('ks-syncing');
+      this.pixelRubyBtn.classList.add('ks-btn-active');
+      this.pixelRubyBtn.setAttribute('aria-pressed', 'true');
+      this.hideToast();
+      this.renderPixelRubyBoxes();
+    } catch (err) {
+      if (reqSeq !== this.pixelRubyRequestSeq) return;
+      const msg = err instanceof Error ? err.message : 'PixelRuby OCR scan failed.';
+      this.clearPixelRubyLayer(false);
+      this.showToast(msg, 3400);
+    }
+  }
+
+  private renderPixelRubyBoxes() {
+    if (!this.pixelRubyOpen || this.pixelRubyBoxes.length === 0) {
+      this.pixelRubyLayerEl.classList.remove('ks-open');
+      this.pixelRubyLayerEl.innerHTML = '';
+      return;
+    }
+
+    const lang = this.getTargetLanguage();
+    const count = this.pixelRubyBoxes.length;
+    this.pixelRubyLayerEl.innerHTML = '';
+    this.pixelRubyLayerEl.classList.add('ks-open');
+
+    const badge = document.createElement('div');
+    badge.className = 'ks-pixelruby-badge';
+    badge.setAttribute('role', 'status');
+    badge.innerHTML = `
+      ${OVERLAY_ICONS.scan}
+      <span>PixelRuby · ${count} ${count === 1 ? 'region' : 'regions'} · Esc or Play to close</span>
+      <button type="button" class="ks-btn ks-btn-icon ks-pixelruby-badge-close" data-pixelruby-close title="Close PixelRuby (Esc / Alt+X)" aria-label="Close PixelRuby">${OVERLAY_ICONS.close}</button>
+    `;
+    badge.querySelector<HTMLButtonElement>('[data-pixelruby-close]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.clearPixelRubyLayer();
+    });
+    this.pixelRubyLayerEl.appendChild(badge);
+
+    const allOcrTokens: Token[] = [];
+
+    this.pixelRubyBoxes.forEach((box, boxIdx) => {
+      const boxEl = document.createElement('div');
+      boxEl.className = 'ks-pixelruby-box';
+      if (box.isVertical) {
+        boxEl.classList.add('ks-pixelruby-vertical');
+      }
+      boxEl.style.left = `${Math.round(box.left)}px`;
+      boxEl.style.top = `${Math.round(box.top)}px`;
+      boxEl.style.minWidth = `${Math.round(box.width)}px`;
+      boxEl.style.minHeight = `${Math.round(box.height)}px`;
+      boxEl.style.fontSize = `${box.fontSizePx}px`;
+
+      const regionText = box.region.text.trim();
+      const tokens = tokenizeForLanguage(regionText, lang, this.vocabMap, this.readingCache);
+      const wordTokens = tokens.filter((t) => t.isWord);
+      const fallbackReading = box.region.reading?.trim();
+      if (fallbackReading && wordTokens.length === 1 && !wordTokens[0].reading) {
+        wordTokens[0].reading = fallbackReading;
+      }
+
+      allOcrTokens.push(...tokens);
+      const ocrCueId = `pixelruby-${boxIdx}`;
+
+      for (const token of tokens) {
+        const span = document.createElement('span');
+        span.className = `ks-token ks-pixelruby-token ks-status-${token.status}`;
+        if (token.isWord) {
+          span.classList.add('ks-word');
+          span.dataset.tokenSurface = token.surface;
+        }
+        if (
+          this.popoverEl.classList.contains('ks-open') &&
+          this.activeToken &&
+          token.isWord &&
+          token.surface === this.activeToken.surface &&
+          this.activePopoverCueId === ocrCueId
+        ) {
+          span.classList.add('ks-selected');
+        }
+        const isLeech = Boolean(
+          this.settings.overlay.highlightAnkiLeeches && token.isWord && token.isLeech
+        );
+        if (isLeech) {
+          span.classList.add('ks-token-leech');
+        }
+        if (
+          !isLeech &&
+          ((token.status === 'unknown' && !this.settings.overlay.highlightUnknown) ||
+            (token.status === 'learning' && !this.settings.overlay.highlightLearning))
+        ) {
+          span.classList.add('ks-no-highlight');
+        }
+
+        // Crisp furigana ONLY on unknown/learning kanji tokens, leaving known words clean
+        this.appendTokenText(span, token, 'unknown_and_learning');
+
+        if (token.isWord) {
+          span.setAttribute('role', 'button');
+          span.tabIndex = 0;
+          const captureOcrContext = () => {
+            this.activeRowSentence = regionText;
+            this.activePopoverCueId = ocrCueId;
+            if (this.video && Number.isFinite(this.video.currentTime)) {
+              const t = this.video.currentTime;
+              this.activeRowRange = {
+                startSec: Math.max(0, t - 2),
+                endSec: t + 2,
+              };
+            } else {
+              this.activeRowRange = null;
+            }
+          };
+          span.addEventListener('mouseenter', () => {
+            this.handleTokenHover(token, span, false, captureOcrContext);
+          });
+          span.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (this.hoverSwitchTimer) {
+              clearTimeout(this.hoverSwitchTimer);
+              this.hoverSwitchTimer = null;
+            }
+            captureOcrContext();
+            this.popoverPinned = true;
+            void this.openPopoverForToken(token, span, false, false);
+          });
+          span.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            e.stopPropagation();
+            captureOcrContext();
+            this.popoverPinned = true;
+            void this.openPopoverForToken(token, span, false, true);
+          });
+        }
+
+        boxEl.appendChild(span);
+      }
+
+      boxEl.addEventListener('mouseleave', () => {
+        if (this.hoverSwitchTimer) {
+          clearTimeout(this.hoverSwitchTimer);
+          this.hoverSwitchTimer = null;
+        }
+        this.schedulePopoverClose();
+      });
+
+      this.pixelRubyLayerEl.appendChild(boxEl);
+    });
+
+    this.prefetchSubtitleWords(allOcrTokens);
   }
 
   private positionSubtextLens() {
@@ -3838,6 +4350,9 @@ export class OverlayManager {
     };
     this.renderCurrentSubtitle();
     this.refreshBrowserLineStatuses();
+    if (this.pixelRubyOpen) {
+      this.renderPixelRubyBoxes();
+    }
 
     if (this.settings.anki.enabled) {
       try {
@@ -4141,7 +4656,11 @@ export class OverlayManager {
       }
     }
 
-    if (lazyTargets.length > 0 && typeof IntersectionObserver !== 'undefined') {
+    if (
+      lazyTargets.length > 0 &&
+      this.getTargetLanguage() === 'ja' &&
+      typeof IntersectionObserver !== 'undefined'
+    ) {
       const targetMap = new Map<Element, { cue: SubtitleLine; textEl: HTMLElement }>();
       this.browserTokenObserver = new IntersectionObserver(
         (entries, obs) => {
@@ -4183,17 +4702,9 @@ export class OverlayManager {
     textEl.innerHTML = '';
     if (!lineText) return [];
 
-    const cachedMorphemes = this.morphemeCache.get(lineText);
-    const tokens = cachedMorphemes
-      ? buildTokensFromMorphemes(
-          cachedMorphemes,
-          this.vocabMap,
-          this.readingCache,
-          this.verifiedCompounds
-        )
-      : tokenizeJapanese(lineText, this.vocabMap, this.readingCache, this.verifiedCompounds);
+    const { tokens, usedMeCab } = this.tokenizeLine(lineText);
 
-    if (!cachedMorphemes && requestMeCab) {
+    if (!usedMeCab && requestMeCab) {
       this.requestMeCabTokenization(lineText, undefined, { cueId: cue.id, container: textEl });
     }
 
@@ -4389,15 +4900,7 @@ export class OverlayManager {
       if (!cue) continue;
 
       const lineText = cue.text.replace(/\n/g, ' ').trim();
-      const morphemes = this.morphemeCache.get(lineText);
-      const freshTokens = morphemes
-        ? buildTokensFromMorphemes(
-            morphemes,
-            this.vocabMap,
-            this.readingCache,
-            this.verifiedCompounds
-          )
-        : tokenizeJapanese(lineText, this.vocabMap, this.readingCache, this.verifiedCompounds);
+      const { tokens: freshTokens } = this.tokenizeLine(lineText);
       const renderedTokens = Array.from(textEl.querySelectorAll<HTMLElement>('.ks-token'));
       const changed =
         renderedTokens.length !== freshTokens.length ||
@@ -4470,7 +4973,11 @@ export class OverlayManager {
               ? 'Local File'
               : track.source === 'netflix'
                 ? 'Netflix'
-                : 'Jimaku';
+                : track.source === 'youtube'
+                  ? 'YouTube'
+                  : track.source === 'kotomesh'
+                    ? 'KotoMesh'
+                    : 'Jimaku';
         return `
           <div role="listitem">
             <button type="button" class="ks-history-item ks-lib-item-btn ${isCurrent ? 'ks-lib-current' : ''}" data-track-id="${escapeHtml(track.id)}" aria-pressed="${isCurrent}">

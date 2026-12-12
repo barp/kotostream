@@ -9,6 +9,7 @@ import type {
   PodcastEpisodeSummary,
   PodcastFeedInfo,
   ScreenshotFormat,
+  TargetLanguage,
   TranslationProvider,
   YomitanDictMeta,
 } from '../../types';
@@ -1074,6 +1075,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             />
           </div>
         </div>
+
+        <div className="checkbox-grid">
+          <label className="checkbox-row">
+            <input
+              id="ks-set-share-kotomesh"
+              type="checkbox"
+              checked={draft.subtitles.shareKotoMesh ?? true}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  subtitles: { ...s.subtitles, shareKotoMesh: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>KotoMesh Commons</strong> — auto-load &amp; contribute community AI-STT transcripts and acoustic sync offsets (strictly AI transcripts only; never shares DRM/Netflix tracks)
+            </span>
+          </label>
+        </div>
       </div>
 
       {/* Overlay Preferences */}
@@ -1121,6 +1141,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         <div className="grid-2">
+          <div className="field field-span-2">
+            <label htmlFor="ks-set-target-language">Target Immersion Language</label>
+            <select
+              id="ks-set-target-language"
+              value={draft.targetLanguage ?? 'ja'}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  targetLanguage: e.target.value as TargetLanguage,
+                }))
+              }
+            >
+              <option value="ja">Japanese (日本語) — Full MeCab + MWE + Furigana</option>
+              <option value="ko">Korean (한국어) — Hangul Particle Tokenizer</option>
+              <option value="zh">Mandarin Chinese (中文) — Hanzi Word Segmenter</option>
+            </select>
+          </div>
+
           <div className="field">
             <label htmlFor="ks-set-furigana-mode">Furigana Mode</label>
             <select
@@ -2420,6 +2458,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <div className="shortcut-row">
             <span>Open Subtext Lens on current subtitle</span>
             <span className="shortcut-keys"><kbd>X</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>PixelRuby Scene OCR (hoverable readings on burned-in signs, phones &amp; manga)</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>X</kbd></span>
           </div>
           <div className="shortcut-row">
             <span>Arm or toggle 60s Sentence Audio Buffer</span>

@@ -25,6 +25,17 @@ export interface MonolingualPromptInput {
   knownCount?: number;
 }
 
+export type SceneOcrLanguage = 'ja' | 'ko' | 'zh';
+
+export interface PixelRubyRegion {
+  text: string;
+  reading?: string;
+  /** Normalized [ymin, xmin, ymax, xmax] in 0..1000 coordinates */
+  bbox: [number, number, number, number];
+  vertical?: boolean;
+  confidence?: number;
+}
+
 export type OpenRouterUserContent =
   | string
   | Array<
@@ -666,4 +677,221 @@ export function parseMonolingualGlossJson(raw: string): ParsedMonolingualGloss {
   }
 
   return { glossJp: firstLine };
+}
+
+const MAX_SCENE_OCR_REGIONS = 40;
+
+const SCENE_OCR_LANGUAGE_META: Record<
+  SceneOcrLanguage,
+  { name: string; readingHint: string }
+> = {
+  ja: {
+    name: 'Japanese',
+    readingHint: 'Provide hiragana reading in "reading" whenever the text contains kanji (omit or leave empty for pure kana/symbols).',
+  },
+  ko: {
+    name: 'Korean',
+    readingHint: 'Provide Hangul pronunciation/reading in "reading" if helpful (especially for Hanja or tricky pronunciation).',
+  },
+  zh: {
+    name: 'Chinese',
+    readingHint: 'Provide tone-marked Pinyin in "reading" for Chinese characters.',
+  },
+};
+
+/**
+ * Computes a deterministic cache key for PixelRuby Scene OCR requests,
+ * prefixed with `ocr:v1:` plus a SHA-256 fingerprint of the screenshot, language, and model.
+ */
+export async function computeSceneOcrCacheKey(params: {
+  screenshotDataUrl: string;
+  language?: SceneOcrLanguage;
+  model: string;
+}): Promise<string> {
+  const cleanScreenshot = sanitizeScreenshotDataUrl(params.screenshotDataUrl) ?? params.screenshotDataUrl.trim();
+  const imgDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cleanScreenshot));
+  const imgFingerprint = Array.from(new Uint8Array(imgDigest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const normalized = JSON.stringify({
+    v: 1,
+    l: (params.language ?? 'ja').trim().toLowerCase(),
+    m: params.model.trim(),
+    img: `${cleanScreenshot.length}:${imgFingerprint}`,
+  });
+
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalized));
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `ocr:v1:${hex}`;
+}
+
+export function buildSceneOcrSystemPrompt(language: SceneOcrLanguage = 'ja'): string {
+  const meta = SCENE_OCR_LANGUAGE_META[language] ?? SCENE_OCR_LANGUAGE_META.ja;
+  return [
+    `You are a precision visual OCR engine for ${meta.name} video scenes (anime, dramas, variety TV, manga).`,
+    `Detect EVERY visible burned-in ${meta.name} text region in the image: street/shop signs, smartphone screens, letters/notes, on-screen telops/captions, title cards, UI labels, and manga speech bubbles.`,
+    `Respond with ONLY a strict JSON object matching this exact schema (no markdown code fences, no extra commentary):`,
+    `{`,
+    `  "regions": [`,
+    `    {`,
+    `      "text": "Exact visible ${meta.name} text in this region",`,
+    `      "reading": "Optional phonetic reading",`,
+    `      "bbox": [ymin, xmin, ymax, xmax],`,
+    `      "vertical": false`,
+    `    }`,
+    `  ]`,
+    `}`,
+    `Rules:`,
+    `- "bbox" coordinates MUST be normalized integers on a 0..1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right, with ymin < ymax and xmin < xmax.`,
+    `- Set "vertical": true for vertical writing (tategaki) and false for horizontal writing.`,
+    `- ${meta.readingHint}`,
+    `- Group contiguous characters belonging to the same sign, speech bubble, or telop line into one region.`,
+    `- Skip tiny unreadable background noise and non-${meta.name} watermarks.`,
+    `- If no readable ${meta.name} text is visible, return {"regions": []}.`,
+  ].join('\n');
+}
+
+export function buildSceneOcrUserMessageContent(
+  screenshotDataUrl: string,
+  language: SceneOcrLanguage = 'ja',
+  showTitle?: string
+): OpenRouterUserContent {
+  const meta = SCENE_OCR_LANGUAGE_META[language] ?? SCENE_OCR_LANGUAGE_META.ja;
+  const cleanScreenshot = sanitizeScreenshotDataUrl(screenshotDataUrl) ?? screenshotDataUrl.trim();
+  const lines = [
+    `Detect all visible burned-in ${meta.name} text regions in this paused video frame and return their normalized 0..1000 bounding boxes as strict JSON.`,
+  ];
+  if (showTitle?.trim()) {
+    lines.push(`Show context: ${showTitle.trim()}`);
+  }
+  return [
+    { type: 'text', text: lines.join('\n') },
+    { type: 'image_url', image_url: { url: cleanScreenshot } },
+  ];
+}
+
+function clampOcrCoord(value: number): number {
+  return Math.max(0, Math.min(1000, value));
+}
+
+function extractRawOcrRegions(parsed: unknown): unknown[] | null {
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>;
+    if (Array.isArray(rec.regions)) {
+      return rec.regions;
+    }
+    if (Array.isArray(rec.items)) {
+      return rec.items;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses PixelRuby Scene OCR JSON from vision LLM output.
+ * Strips code fences, clamps coordinates to `[0, 1000]`, drops degenerate boxes
+ * (`ymax <= ymin + 4` or `xmax <= xmin + 4`) or empty text, infers `vertical` when omitted,
+ * and caps output to 40 regions.
+ */
+export function parseSceneOcrJson(raw: string): PixelRubyRegion[] {
+  const stripped = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!stripped) {
+    return [];
+  }
+
+  const candidates: string[] = [stripped];
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const slicedObj = stripped.slice(firstBrace, lastBrace + 1);
+    if (slicedObj !== stripped) {
+      candidates.push(slicedObj);
+    }
+  }
+  const firstBracket = stripped.indexOf('[');
+  const lastBracket = stripped.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    const slicedArr = stripped.slice(firstBracket, lastBracket + 1);
+    if (slicedArr !== stripped) {
+      candidates.push(slicedArr);
+    }
+  }
+
+  let rawRegions: unknown[] | null = null;
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      const extracted = extractRawOcrRegions(parsed);
+      if (extracted) {
+        rawRegions = extracted;
+        break;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!rawRegions) {
+    return [];
+  }
+
+  const results: PixelRubyRegion[] = [];
+  for (const item of rawRegions) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+
+    const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+    if (!text) continue;
+
+    if (!Array.isArray(rec.bbox) || rec.bbox.length < 4) continue;
+    const nums = rec.bbox.slice(0, 4).map((n) => (typeof n === 'number' ? n : Number(n)));
+    if (nums.some((n) => !Number.isFinite(n))) continue;
+
+    const ymin = clampOcrCoord(nums[0]);
+    const xmin = clampOcrCoord(nums[1]);
+    const ymax = clampOcrCoord(nums[2]);
+    const xmax = clampOcrCoord(nums[3]);
+
+    if (ymax <= ymin + 4 || xmax <= xmin + 4) {
+      continue;
+    }
+
+    const reading = typeof rec.reading === 'string' ? rec.reading.trim() : '';
+    const vertical =
+      typeof rec.vertical === 'boolean'
+        ? rec.vertical
+        : (ymax - ymin) > (xmax - xmin) * 1.7 && text.length >= 2;
+
+    const region: PixelRubyRegion = {
+      text,
+      bbox: [ymin, xmin, ymax, xmax],
+      vertical,
+    };
+
+    if (reading) {
+      region.reading = reading;
+    }
+
+    if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
+      region.confidence = Math.max(0, Math.min(1, rec.confidence));
+    }
+
+    results.push(region);
+    if (results.length >= MAX_SCENE_OCR_REGIONS) {
+      break;
+    }
+  }
+
+  return results;
 }
