@@ -160,4 +160,54 @@ describe('tokenizeJapanese', () => {
     expect(colloquial.map((t) => t.surface)).toContain('やっちまった');
     expect(colloquial.map((t) => t.surface)).toContain('行っちゃおう');
   });
+
+  it('prevents kanji homophone collisions (橋 vs 箸, 熱い vs 厚い) while propagating Anki leech & interval metadata', () => {
+    const vocab: Record<string, VocabEntry> = {
+      橋: {
+        word: '橋',
+        reading: 'はし',
+        meaning: 'bridge',
+        status: 'known',
+        encounters: 4,
+        firstSeenAt: 1,
+        updatedAt: 2,
+        ankiInterval: 30,
+      },
+      熱い: {
+        word: '熱い',
+        reading: 'あつい',
+        meaning: 'hot',
+        status: 'learning',
+        encounters: 2,
+        firstSeenAt: 1,
+        updatedAt: 2,
+        isLeech: true,
+        ankiInterval: 2,
+        ankiLapses: 4,
+      },
+    };
+    const readings: Record<string, string> = {
+      橋: 'はし',
+      箸: 'はし',
+      熱い: 'あつい',
+      厚い: 'あつい',
+    };
+
+    const tokens = tokenizeJapanese('橋と箸。熱い本と厚い本。', vocab, readings);
+    const hashiBridge = tokens.find((t) => t.surface === '橋');
+    const hashiChopsticks = tokens.find((t) => t.surface === '箸');
+    const atsuiHot = tokens.find((t) => t.surface === '熱い');
+    const atsuiThick = tokens.find((t) => t.surface === '厚い');
+
+    expect(hashiBridge?.status).toBe('known');
+    expect(hashiBridge?.ankiInterval).toBe(30);
+    expect(hashiChopsticks?.status).toBe('unknown');
+    expect(hashiChopsticks?.ankiInterval).toBeUndefined();
+
+    expect(atsuiHot?.status).toBe('learning');
+    expect(atsuiHot?.isLeech).toBe(true);
+    expect(atsuiHot?.ankiInterval).toBe(2);
+    expect(atsuiThick?.status).toBe('unknown');
+    expect(atsuiThick?.isLeech).toBeUndefined();
+  });
 });

@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  addAnkiNoteTags,
   buildAnkiFieldPreview,
   buildAnkiNotePayload,
+  escapeAnkiQueryValue,
   exportCardsToTsv,
   exportCardToAnki,
+  findAnkiCards,
+  findAnkiNotes,
   formatSentenceHtml,
   formatWordWithFurigana,
+  getAnkiCardsInfo,
+  getAnkiNotesInfo,
+  sendCardToAnki,
+  updateAnkiNoteFields,
 } from '../src/core/anki';
 import { DEFAULT_SETTINGS, type MinedCard } from '../src/types';
 
@@ -167,5 +175,59 @@ describe('exportCardToAnki cloud media support', () => {
     const note = ankiCalls[2].params.note as { fields: Record<string, string> };
     expect(note.fields.Image).toBe('<img src="kotostream_card_123.webp">');
     expect(note.fields['Sentence Audio']).toBe('[sound:kotostream_card_123.wav]');
+  });
+
+  it('exposes typed AnkiConnect RPC wrappers and backwards-compatible sendCardToAnki alias', async () => {
+    expect(sendCardToAnki).toBe(exportCardToAnki);
+    expect(escapeAnkiQueryValue('Deck "A"\\B')).toBe('Deck \\"A\\"\\\\B');
+
+    const seen: Array<{ action: string; params: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        action: string;
+        params: Record<string, unknown>;
+      };
+      seen.push({ action: body.action, params: body.params });
+      if (body.action === 'findNotes') {
+        return new Response(JSON.stringify({ result: [101], error: null }), { status: 200 });
+      }
+      if (body.action === 'notesInfo') {
+        return new Response(
+          JSON.stringify({ result: [{ noteId: 101, modelName: 'Basic', tags: [], fields: {} }], error: null }),
+          { status: 200 }
+        );
+      }
+      if (body.action === 'findCards') {
+        return new Response(JSON.stringify({ result: [201], error: null }), { status: 200 });
+      }
+      if (body.action === 'cardsInfo') {
+        return new Response(
+          JSON.stringify({
+            result: [{ cardId: 201, note: 101, deckName: 'Deck', modelName: 'Basic', type: 2, queue: 2, interval: 10, reps: 3, lapses: 0 }],
+            error: null,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ result: null, error: null }), { status: 200 });
+    });
+
+    expect(await findAnkiNotes('deck:"Japanese"')).toEqual([101]);
+    expect(await getAnkiNotesInfo([101])).toHaveLength(1);
+    expect(await getAnkiNotesInfo([])).toEqual([]);
+    expect(await findAnkiCards('deck:"Japanese"')).toEqual([201]);
+    expect(await getAnkiCardsInfo([201])).toHaveLength(1);
+    expect(await getAnkiCardsInfo([])).toEqual([]);
+    await updateAnkiNoteFields(101, { Notes: 'updated' });
+    await addAnkiNoteTags([101], 'kotostream');
+
+    expect(seen.map((s) => s.action)).toEqual([
+      'findNotes',
+      'notesInfo',
+      'findCards',
+      'cardsInfo',
+      'updateNoteFields',
+      'addTags',
+    ]);
   });
 });

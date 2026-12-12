@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AnkiFieldMapping,
+  AnkiSyncSummary,
   AppSettings,
   CardType,
+  ExtensionMessage,
   FuriganaFormat,
   ScreenshotFormat,
   TranslationProvider,
@@ -14,6 +16,7 @@ import {
   getAnkiModels,
   testAnkiConnection,
 } from '../../core/anki';
+import { getAnkiOutboxCount, getLastAnkiSyncSummary } from '../../core/anki-sync';
 import { saveSettings } from '../../core/storage';
 import { ChevronDownIcon, EyeIcon, EyeOffIcon } from '../../components/Icons';
 import { AccountSection } from './AccountSection';
@@ -56,6 +59,99 @@ function clampNumber(val: number, min: number, max: number, fallback: number): n
   return Math.min(max, Math.max(min, val));
 }
 
+function parseOutboxCountResponse(res: unknown): number | null {
+  if (typeof res === 'number' && Number.isFinite(res)) return Math.max(0, res);
+  if (res && typeof res === 'object') {
+    const obj = res as Record<string, unknown>;
+    if (typeof obj.count === 'number' && Number.isFinite(obj.count)) return Math.max(0, obj.count);
+    if (typeof obj.outboxCount === 'number' && Number.isFinite(obj.outboxCount)) {
+      return Math.max(0, obj.outboxCount);
+    }
+  }
+  return null;
+}
+
+function parseSyncResponse(res: unknown): { summary?: AnkiSyncSummary; error?: string } {
+  if (!res || typeof res !== 'object') {
+    return { error: 'No response from KotoStream background service.' };
+  }
+  const obj = res as Record<string, unknown>;
+  if (obj.summary && typeof obj.summary === 'object') {
+    const summary = obj.summary as AnkiSyncSummary;
+    return {
+      summary,
+      error: summary.error ?? (typeof obj.error === 'string' ? obj.error : undefined),
+    };
+  }
+  if (typeof obj.syncedAt === 'number' || typeof obj.graduatedKnown === 'number') {
+    const summary = obj as unknown as AnkiSyncSummary;
+    return { summary, error: summary.error };
+  }
+  if (typeof obj.error === 'string') {
+    return { error: obj.error };
+  }
+  return { error: 'Unexpected response from AnkiConnect sync.' };
+}
+
+function parseFlushResponse(res: unknown): {
+  flushed: number;
+  remaining?: number;
+  errors: string[];
+} {
+  if (!res || typeof res !== 'object') {
+    return { flushed: 0, errors: ['No response from KotoStream background service.'] };
+  }
+  const obj = res as Record<string, unknown>;
+  const target = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<
+    string,
+    unknown
+  >;
+  const flushed = typeof target.flushed === 'number' ? target.flushed : 0;
+  const remaining = typeof target.remaining === 'number' ? target.remaining : undefined;
+  const errors: string[] = [];
+  if (Array.isArray(target.errors)) {
+    for (const item of target.errors) {
+      if (typeof item === 'string' && item) errors.push(item);
+    }
+  }
+  if (typeof obj.error === 'string' && obj.error && !errors.includes(obj.error)) {
+    errors.push(obj.error);
+  }
+  if (typeof target.error === 'string' && target.error && !errors.includes(target.error)) {
+    errors.push(target.error);
+  }
+  return { flushed, remaining, errors };
+}
+
+function formatFriendlyAnkiError(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnrefused') ||
+    lower.includes('network') ||
+    lower.includes('unreachable') ||
+    lower.includes('connect') ||
+    lower.includes('timeout')
+  ) {
+    return 'Anki appears to be closed or unreachable. Open Anki with AnkiConnect (code 2055492159) and try again.';
+  }
+  return raw;
+}
+
+function formatSyncTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   savedSettings,
   onSettingsSaved,
@@ -72,6 +168,74 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [ankiStatus, setAnkiStatus] = useState<string>('');
   const [ankiStatusState, setAnkiStatusState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [saving, setSaving] = useState(false);
+  const [syncingAnki, setSyncingAnki] = useState(false);
+  const [lastSyncSummary, setLastSyncSummary] = useState<AnkiSyncSummary | null>(null);
+  const [syncError, setSyncError] = useState<string>('');
+  const [outboxCount, setOutboxCount] = useState<number>(0);
+  const [flushingOutbox, setFlushingOutbox] = useState(false);
+
+  const refreshOutboxCount = useCallback(async () => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        const res = await chrome.runtime.sendMessage({
+          type: 'ANKI_GET_OUTBOX_COUNT',
+        } satisfies ExtensionMessage);
+        const parsed = parseOutboxCountResponse(res);
+        if (parsed !== null) {
+          setOutboxCount(parsed);
+          return;
+        }
+      }
+    } catch {
+      // Fall back to direct IDB read if runtime messaging is unavailable
+    }
+    try {
+      const count = await getAnkiOutboxCount();
+      setOutboxCount(count);
+    } catch {
+      // Ignore if IndexedDB is unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+          const res = await chrome.runtime.sendMessage({
+            type: 'ANKI_GET_OUTBOX_COUNT',
+          } satisfies ExtensionMessage);
+          const parsed = parseOutboxCountResponse(res);
+          if (!cancelled && parsed !== null) {
+            setOutboxCount(parsed);
+          }
+        }
+      } catch {
+        try {
+          const count = await getAnkiOutboxCount();
+          if (!cancelled) setOutboxCount(count);
+        } catch {
+          // Ignore outside extension context
+        }
+      }
+
+      try {
+        const savedSummary = await getLastAnkiSyncSummary();
+        if (!cancelled && savedSummary) {
+          setLastSyncSummary(savedSummary);
+          if (savedSummary.error) {
+            setSyncError(formatFriendlyAnkiError(savedSummary.error));
+          }
+        }
+      } catch {
+        // Ignore if IndexedDB is unavailable
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(savedSettings),
@@ -122,6 +286,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           modelName: draft.anki.modelName.trim(),
           tags: parsedTags,
           screenshotQuality: clampNumber(draft.anki.screenshotQuality, 0.3, 1, 0.82),
+          matureIntervalDays: Math.round(clampNumber(draft.anki.matureIntervalDays, 1, 365, 21)),
+          leechLapseThreshold: Math.round(clampNumber(draft.anki.leechLapseThreshold, 1, 20, 2)),
         },
       };
       await saveSettings(cleaned);
@@ -240,6 +406,82 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       }
     } catch {
       // Ignore if Anki isn't currently connected
+    }
+  };
+
+  const handleSyncNowWithAnki = async () => {
+    if (syncingAnki) return;
+    setSyncingAnki(true);
+    setSyncError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        const msg = 'Extension runtime is unavailable in this context.';
+        setSyncError(msg);
+        onNotice('error', msg);
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'ANKI_SYNC_NOW',
+      } satisfies ExtensionMessage);
+      const { summary, error } = parseSyncResponse(res);
+      if (summary) {
+        setLastSyncSummary(summary);
+      }
+      if (error) {
+        const friendly = formatFriendlyAnkiError(error);
+        setSyncError(friendly);
+        onNotice('error', friendly);
+      } else if (summary) {
+        onNotice(
+          'success',
+          `Anki sync complete: ${summary.graduatedKnown} Known, ${summary.markedLearning} Learning, ${summary.leechesDetected} leeches, ${summary.flushedOutbox} outbox flushed.`
+        );
+      }
+      await refreshOutboxCount();
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const friendly = formatFriendlyAnkiError(raw);
+      setSyncError(friendly);
+      onNotice('error', friendly);
+    } finally {
+      setSyncingAnki(false);
+    }
+  };
+
+  const handleFlushOutbox = async () => {
+    if (flushingOutbox || outboxCount <= 0) return;
+    setFlushingOutbox(true);
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        onNotice('error', 'Extension runtime is unavailable in this context.');
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'ANKI_FLUSH_OUTBOX',
+      } satisfies ExtensionMessage);
+      const { flushed, remaining, errors } = parseFlushResponse(res);
+      if (typeof remaining === 'number') {
+        setOutboxCount(Math.max(0, remaining));
+      } else {
+        await refreshOutboxCount();
+      }
+      if (flushed > 0 && errors.length === 0) {
+        onNotice('success', `Flushed ${flushed} queued card${flushed === 1 ? '' : 's'} to Anki!`);
+      } else if (flushed > 0 && errors.length > 0) {
+        onNotice(
+          'error',
+          `Flushed ${flushed} card${flushed === 1 ? '' : 's'}, ${remaining ?? 'some'} still queued: ${formatFriendlyAnkiError(errors[0])}`
+        );
+      } else if (errors.length > 0) {
+        onNotice('error', formatFriendlyAnkiError(errors[0]));
+      } else {
+        onNotice('success', 'Anki outbox is empty.');
+      }
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      onNotice('error', formatFriendlyAnkiError(raw));
+    } finally {
+      setFlushingOutbox(false);
     }
   };
 
@@ -552,6 +794,75 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               }
             />
             <span>Underline learning words (dashed amber)</span>
+          </label>
+        </div>
+
+        <div className="subsection-heading">Adaptive Subtitles &amp; Mining Radar</div>
+        <div
+          className="checkbox-grid"
+          style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}
+        >
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.overlay.fadeKnownLines}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  overlay: { ...s.overlay, fadeKnownLines: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Disappearing Subtitles</strong> — softly fade lines where every word is Known; hover to reveal
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.overlay.highlightOneTarget}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  overlay: { ...s.overlay, highlightOneTarget: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Highlight 1T Lines</strong> — subtly mark single-unknown target words for{' '}
+              <kbd
+                style={{
+                  fontFamily: 'inherit',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  padding: '1px 5px',
+                  borderRadius: '5px',
+                  background: 'var(--ks-surface-elevated)',
+                  border: '1px solid var(--ks-border-strong)',
+                  color: 'var(--ks-text)',
+                }}
+              >
+                M
+              </kbd>{' '}
+              Ghost-Mining
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.overlay.highlightAnkiLeeches}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  overlay: { ...s.overlay, highlightAnkiLeeches: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Anki Leech Radar</strong> — highlight words that recently lapsed in Anki
+            </span>
           </label>
         </div>
       </div>
@@ -947,6 +1258,208 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
         </div>
 
+        <div className="subsection-heading">Two-Way Sync &amp; Ghost-Mining</div>
+
+        <div
+          className="checkbox-grid"
+          style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}
+        >
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.anki.autoUpgradeDuplicates}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  anki: { ...s.anki, autoUpgradeDuplicates: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Auto-upgrade duplicate cards</strong> — enrich existing Core/text notes with screenshot &amp; 48 kHz audio
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.anki.twoWaySyncEnabled}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  anki: { ...s.anki, twoWaySyncEnabled: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Two-Way AnkiConnect Sync</strong> — auto-graduate mature cards &amp; flag leeches
+            </span>
+          </label>
+        </div>
+
+        <div className="grid-2 mt-md">
+          <div className={`field ${!draft.anki.twoWaySyncEnabled ? 'field-dim' : ''}`}>
+            <label htmlFor="ks-set-anki-mature-days">
+              <span>Mature Interval (days)</span>
+              {!draft.anki.twoWaySyncEnabled && <span className="field-hint">Two-way sync is off</span>}
+            </label>
+            <input
+              id="ks-set-anki-mature-days"
+              type="number"
+              min={1}
+              max={365}
+              step={1}
+              disabled={!draft.anki.twoWaySyncEnabled}
+              value={draft.anki.matureIntervalDays || ''}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft((s) => ({
+                  ...s,
+                  anki: {
+                    ...s.anki,
+                    matureIntervalDays: raw === '' ? 0 : Math.round(Number(raw)),
+                  },
+                }));
+              }}
+              onBlur={() =>
+                setDraft((s) => ({
+                  ...s,
+                  anki: {
+                    ...s.anki,
+                    matureIntervalDays: Math.round(
+                      clampNumber(s.anki.matureIntervalDays, 1, 365, 21)
+                    ),
+                  },
+                }))
+              }
+            />
+            <span className="field-hint">
+              Auto-graduate cards to Known once interval reaches this many days (default 21).
+            </span>
+          </div>
+
+          <div className={`field ${!draft.anki.twoWaySyncEnabled ? 'field-dim' : ''}`}>
+            <label htmlFor="ks-set-anki-leech-lapses">
+              <span>Leech Lapse Threshold</span>
+              {!draft.anki.twoWaySyncEnabled && <span className="field-hint">Two-way sync is off</span>}
+            </label>
+            <input
+              id="ks-set-anki-leech-lapses"
+              type="number"
+              min={1}
+              max={20}
+              step={1}
+              disabled={!draft.anki.twoWaySyncEnabled}
+              value={draft.anki.leechLapseThreshold || ''}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft((s) => ({
+                  ...s,
+                  anki: {
+                    ...s.anki,
+                    leechLapseThreshold: raw === '' ? 0 : Math.round(Number(raw)),
+                  },
+                }));
+              }}
+              onBlur={() =>
+                setDraft((s) => ({
+                  ...s,
+                  anki: {
+                    ...s.anki,
+                    leechLapseThreshold: Math.round(
+                      clampNumber(s.anki.leechLapseThreshold, 1, 20, 2)
+                    ),
+                  },
+                }))
+              }
+            />
+            <span className="field-hint">
+              Flag words on Anki Leech Radar at or above this lapse count (default 2).
+            </span>
+          </div>
+        </div>
+
+        <div
+          className="mt-md"
+          style={{
+            background: 'var(--ks-bg)',
+            border: '1px solid var(--ks-border)',
+            borderRadius: '11px',
+            padding: '12px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div className="row between">
+            <div className="row tight">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={syncingAnki || flushingOutbox}
+                onClick={() => void handleSyncNowWithAnki()}
+              >
+                {syncingAnki ? 'Syncing…' : 'Sync Now with Anki'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={flushingOutbox || syncingAnki || outboxCount <= 0}
+                onClick={() => void handleFlushOutbox()}
+                title={
+                  outboxCount > 0
+                    ? `Send ${outboxCount} queued offline card${outboxCount === 1 ? '' : 's'} to AnkiConnect`
+                    : 'No queued cards waiting in the Anki outbox'
+                }
+              >
+                {flushingOutbox ? 'Flushing…' : `Flush Outbox (${outboxCount})`}
+              </button>
+            </div>
+            {lastSyncSummary?.syncedAt && (
+              <span className="muted-note" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                Last sync: {formatSyncTimestamp(lastSyncSummary.syncedAt)}
+              </span>
+            )}
+          </div>
+
+          {syncError ? (
+            <div className="status-note error" role="alert">
+              {syncError}
+            </div>
+          ) : lastSyncSummary ? (
+            <div className="row tight" role="status" aria-live="polite">
+              <span className="pill known">
+                +{lastSyncSummary.graduatedKnown} Known
+              </span>
+              <span className="pill learning">
+                +{lastSyncSummary.markedLearning} Learning
+              </span>
+              <span className="pill unknown">
+                {lastSyncSummary.leechesDetected} Leech{lastSyncSummary.leechesDetected === 1 ? '' : 'es'}
+              </span>
+              <span
+                className="pill"
+                style={{
+                  background: 'var(--ks-accent-soft)',
+                  color: 'var(--ks-accent-light)',
+                  border: '1px solid rgba(148, 155, 255, 0.28)',
+                }}
+              >
+                {lastSyncSummary.flushedOutbox} Outbox Flushed
+              </span>
+              {lastSyncSummary.cardsScanned > 0 && (
+                <span className="muted-note" style={{ marginLeft: '4px' }}>
+                  ({lastSyncSummary.cardsScanned.toLocaleString()} cards scanned)
+                </span>
+              )}
+            </div>
+          ) : (
+            <span className="muted-note">
+              Pull Anki maturity &amp; leech status into KotoStream and flush any offline ghost-mined cards.
+            </span>
+          )}
+        </div>
+
         <div className="subsection-heading">Field Mapping</div>
 
         <div className="grid-3">
@@ -1029,6 +1542,22 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           Available on any supported video tab while KotoStream is enabled.
         </p>
         <div className="shortcut-grid">
+          <div className="shortcut-row">
+            <span>Ghost-Mine current 1T line silently</span>
+            <span className="shortcut-keys"><kbd>M</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Open Subtext Lens on current subtitle</span>
+            <span className="shortcut-keys"><kbd>X</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Arm or toggle 60s Sentence Audio Buffer</span>
+            <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>A</kbd></span>
+          </div>
+          <div className="shortcut-row">
+            <span>Set hovered word status (Unknown / Learning / Known / Ignore)</span>
+            <span className="shortcut-keys"><kbd>1</kbd>–<kbd>4</kbd></span>
+          </div>
           <div className="shortcut-row">
             <span>Cycle Furigana mode (Smart → All → Off)</span>
             <span className="shortcut-keys"><kbd>Alt</kbd> + <kbd>F</kbd></span>

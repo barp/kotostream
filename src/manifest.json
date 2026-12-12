@@ -11,8 +11,18 @@
     "offscreen",
     "tabs",
     "scripting",
-    "notifications"
+    "notifications",
+    "alarms"
   ],
+  "commands": {
+    "arm-audio-buffer": {
+      "suggested_key": {
+        "default": "Alt+A",
+        "mac": "Alt+A"
+      },
+      "description": "Arm KotoStream 48 kHz audio buffer on the active video tab"
+    }
+  },
   "host_permissions": [
     "https://*.primevideo.com/*",
     "https://*.amazon.com/*",

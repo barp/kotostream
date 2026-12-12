@@ -67,6 +67,55 @@ function formatSecClock(sec: number): string {
   return `${mins}:${rem.toString().padStart(2, '0')}`;
 }
 
+const HOTKEY_KBD_STYLE: React.CSSProperties = {
+  fontFamily: 'inherit',
+  fontSize: '10px',
+  fontWeight: 700,
+  padding: '1px 5px',
+  borderRadius: '5px',
+  background: 'var(--ks-surface-elevated)',
+  border: '1px solid var(--ks-border-strong)',
+  color: 'var(--ks-text)',
+};
+
+function parseOutboxCountResponse(res: unknown): number | null {
+  if (typeof res === 'number' && Number.isFinite(res)) return Math.max(0, res);
+  if (res && typeof res === 'object') {
+    const obj = res as Record<string, unknown>;
+    if (typeof obj.count === 'number' && Number.isFinite(obj.count)) return Math.max(0, obj.count);
+    if (typeof obj.outboxCount === 'number' && Number.isFinite(obj.outboxCount)) {
+      return Math.max(0, obj.outboxCount);
+    }
+  }
+  return null;
+}
+
+function parseFlushOutboxResponse(res: unknown): {
+  flushed: number;
+  remaining?: number;
+  error?: string;
+} {
+  if (!res || typeof res !== 'object') {
+    return { flushed: 0, error: 'Could not reach background service.' };
+  }
+  const obj = res as Record<string, unknown>;
+  const target = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<
+    string,
+    unknown
+  >;
+  const flushed = typeof target.flushed === 'number' ? target.flushed : 0;
+  const remaining = typeof target.remaining === 'number' ? target.remaining : undefined;
+  let error: string | undefined;
+  if (Array.isArray(target.errors) && typeof target.errors[0] === 'string' && target.errors[0]) {
+    error = target.errors[0];
+  } else if (typeof obj.error === 'string' && obj.error) {
+    error = obj.error;
+  } else if (typeof target.error === 'string' && target.error) {
+    error = target.error;
+  }
+  return { flushed, remaining, error };
+}
+
 export const Popup: React.FC = () => {
   const [tabId, setTabId] = useState<number | undefined>();
   const [tabUrl, setTabUrl] = useState<string>('');
@@ -98,6 +147,9 @@ export const Popup: React.FC = () => {
   const [loadingFileUrl, setLoadingFileUrl] = useState<string | null>(null);
   const [jimakuKeyDraft, setJimakuKeyDraft] = useState<string>('');
   const [showJimakuKey, setShowJimakuKey] = useState(false);
+  const [outboxCount, setOutboxCount] = useState(0);
+  const [flushingOutbox, setFlushingOutbox] = useState(false);
+  const [outboxError, setOutboxError] = useState('');
   const jimakuReqSeqRef = React.useRef(0);
 
   const handleSaveJimakuKeyInline = async (e: React.FormEvent) => {
@@ -285,9 +337,27 @@ export const Popup: React.FC = () => {
       });
     };
 
+    const loadOutboxCount = async () => {
+      try {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+        const res = await chrome.runtime.sendMessage({
+          type: 'ANKI_GET_OUTBOX_COUNT',
+        } satisfies ExtensionMessage);
+        if (cancelled) return;
+        const parsed = parseOutboxCountResponse(res);
+        if (parsed !== null) {
+          setOutboxCount(parsed);
+          if (parsed === 0) setOutboxError('');
+        }
+      } catch {
+        // Safely ignore when outside extension context or service worker unavailable
+      }
+    };
+
     const load = async () => {
-      // Load vocab & card counts asynchronously so popup paint and controls are never blocked by BE fetches
+      // Load vocab, card counts & Anki outbox asynchronously so popup paint and controls are never blocked
       void loadCloudStats();
+      void loadOutboxCount();
 
       const [tabs, loadedSettings] = await Promise.all([
         chrome.tabs.query({ active: true, currentWindow: true }),
@@ -338,6 +408,9 @@ export const Popup: React.FC = () => {
         }
       } else if (msg.type === 'VOCAB_UPDATED' || msg.type === 'CARDS_UPDATED') {
         void loadCloudStats();
+        if (msg.type === 'CARDS_UPDATED') {
+          void loadOutboxCount();
+        }
       }
     };
     chrome.runtime.onMessage.addListener(listener);
@@ -578,6 +651,42 @@ export const Popup: React.FC = () => {
 
   const openDashboard = (tab: 'vocab' | 'subtitles' | 'settings' | 'playground') => {
     chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD', tab } satisfies ExtensionMessage).catch(() => {});
+  };
+
+  const handleFlushOutbox = async () => {
+    if (flushingOutbox || outboxCount <= 0) return;
+    setFlushingOutbox(true);
+    setOutboxError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        setOutboxError('Extension runtime unavailable.');
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'ANKI_FLUSH_OUTBOX',
+      } satisfies ExtensionMessage);
+      const { remaining, error } = parseFlushOutboxResponse(res);
+      if (typeof remaining === 'number') {
+        setOutboxCount(Math.max(0, remaining));
+      } else {
+        const countRes = await chrome.runtime
+          .sendMessage({ type: 'ANKI_GET_OUTBOX_COUNT' } satisfies ExtensionMessage)
+          .catch(() => null);
+        const parsed = parseOutboxCountResponse(countRes);
+        if (parsed !== null) setOutboxCount(parsed);
+      }
+      if (error) {
+        setOutboxError(
+          /fetch|connect|network|unreachable|econnrefused|timeout/i.test(error)
+            ? 'Anki is closed — open Anki with AnkiConnect and try again.'
+            : error
+        );
+      }
+    } catch {
+      setOutboxError('Anki is closed — open Anki with AnkiConnect and try again.');
+    } finally {
+      setFlushingOutbox(false);
+    }
   };
 
   if (!settings) {
@@ -966,6 +1075,66 @@ export const Popup: React.FC = () => {
         </>
       )}
 
+      {outboxCount > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '5px',
+            padding: '8px 10px',
+            borderRadius: '11px',
+            background: 'var(--ks-learning-bg)',
+            border: '1px solid var(--ks-learning-border)',
+            color: 'var(--ks-learning-text)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+            }}
+          >
+            <span
+              style={{
+                fontSize: '11.5px',
+                fontWeight: 600,
+                fontVariantNumeric: 'tabular-nums',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              📥 {outboxCount} queued for Anki
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={flushingOutbox}
+              onClick={() => void handleFlushOutbox()}
+              style={{ minHeight: '24px', padding: '3px 10px', fontSize: '11px' }}
+            >
+              {flushingOutbox ? '…' : 'Flush'}
+            </button>
+          </div>
+          {outboxError && (
+            <div
+              role="alert"
+              style={{
+                fontSize: '10.5px',
+                lineHeight: 1.35,
+                color: 'var(--ks-danger-text)',
+              }}
+            >
+              {outboxError}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="stats-card">
         <div className="stats-grid">
           <div className="stat-tile">
@@ -1029,6 +1198,40 @@ export const Popup: React.FC = () => {
           </span>
         </button>
       </div>
+
+      <footer
+        aria-label="Keyboard shortcuts"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexWrap: 'wrap',
+          gap: '5px 6px',
+          padding: '7px 9px',
+          borderRadius: '10px',
+          background: 'var(--ks-surface)',
+          border: '1px solid var(--ks-border)',
+          fontSize: '10.5px',
+          color: 'var(--ks-text-muted)',
+          lineHeight: 1.35,
+        }}
+      >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <kbd style={HOTKEY_KBD_STYLE}>M</kbd> Ghost-Mine
+        </span>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <kbd style={HOTKEY_KBD_STYLE}>X</kbd> Subtext Lens
+        </span>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <kbd style={HOTKEY_KBD_STYLE}>Alt+A</kbd> Arm Audio
+        </span>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>·</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <kbd style={HOTKEY_KBD_STYLE}>1-4</kbd> Vocab
+        </span>
+      </footer>
       </main>
     </div>
   );

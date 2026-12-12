@@ -5,6 +5,22 @@ export interface TranslationContextInput {
   showTitle?: string;
 }
 
+export interface ParsedSubtextFields {
+  whoToWhom: string;
+  registerShift: string;
+  whyItStings: string;
+  literalVsActual?: string;
+}
+
+export type OpenRouterUserContent =
+  | string
+  | Array<
+      | { type: 'text'; text: string }
+      | { type: 'image_url'; image_url: { url: string } }
+    >;
+
+export const MAX_SUBTEXT_SCREENSHOT_CHARS = 600_000;
+
 export interface SpeakerSegment {
   speaker: number;
   text: string;
@@ -215,4 +231,235 @@ export function isLikelyHallucination(text: string, rms?: number): boolean {
   if (/(.{2,8})\1{3,}/.test(normalized)) return true;
 
   return false;
+}
+
+const VALID_IMAGE_DATA_URL_PREFIX_RE = /^data:image\/(?:webp|jpeg|jpg|png);base64,/i;
+
+/**
+ * Validates and caps an optional screenshot data URL for multimodal subtext requests.
+ * Returns `undefined` if missing, malformed, unsupported MIME type, or larger than ~600KB.
+ */
+export function sanitizeScreenshotDataUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SUBTEXT_SCREENSHOT_CHARS) {
+    return undefined;
+  }
+  if (!VALID_IMAGE_DATA_URL_PREFIX_RE.test(trimmed)) {
+    return undefined;
+  }
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx < 0 || trimmed.length <= commaIdx + 1) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Computes a deterministic cache key for Subtext Lens requests, prefixed with `subtext:v1:`
+ * so it is isolated from regular sentence translations in `translationCache`.
+ */
+export async function computeSubtextCacheKey(params: {
+  sentence: string;
+  targetLang: string;
+  model: string;
+  ctx: TranslationContextInput;
+  screenshotDataUrl?: string;
+}): Promise<string> {
+  const cleanScreenshot = sanitizeScreenshotDataUrl(params.screenshotDataUrl);
+  let screenshotFingerprint = '';
+  if (cleanScreenshot) {
+    const mid = Math.floor(cleanScreenshot.length / 2);
+    screenshotFingerprint = `${cleanScreenshot.length}:${cleanScreenshot.slice(0, 64)}:${cleanScreenshot.slice(mid, mid + 64)}:${cleanScreenshot.slice(-64)}`;
+  }
+
+  const normalized = JSON.stringify({
+    v: 1,
+    s: params.sentence.trim(),
+    l: params.targetLang.trim().toLowerCase(),
+    m: params.model.trim(),
+    w: params.ctx.targetWord?.trim() ?? '',
+    b: (params.ctx.contextBefore ?? []).map((x) => x.trim()).filter(Boolean).slice(-3),
+    a: (params.ctx.contextAfter ?? []).map((x) => x.trim()).filter(Boolean).slice(0, 2),
+    t: params.ctx.showTitle?.trim() ?? '',
+    img: screenshotFingerprint,
+  });
+
+  const bytes = new TextEncoder().encode(normalized);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `subtext:v1:${hex}`;
+}
+
+export function buildSubtextSystemPrompt(targetLang: string): string {
+  return [
+    `You are a razor-sharp Japanese pragmatics and anime/drama subtext analyst writing in ${targetLang}.`,
+    `Analyze the social dynamics, register choices, and unspoken emotional punch of the target Japanese line using the surrounding dialogue and scene frame (if attached).`,
+    `Respond with ONLY a valid JSON object matching this exact schema (no markdown code fences, no extra prose):`,
+    `{`,
+    `  "whoToWhom": "Speaker -> listener relationship & power dynamic in 1 crisp sentence.",`,
+    `  "registerShift": "Exact speech level or register choice (e.g. drop from keigo to tameguchi, icy politeness, rough particle) and what it signals in 1 crisp sentence.",`,
+    `  "whyItStings": "The unspoken subtext, emotional weight, or why this exact phrasing hits hard in the scene in 1-2 crisp sentences.",`,
+    `  "literalVsActual": "Concise contrast of literal meaning vs. what the speaker actually means."`,
+    `}`,
+    `Rules:`,
+    `- Zero fluff, zero textbook lectures, zero filler openings.`,
+    `- Cite specific Japanese particles, pronouns, or endings from the target line when relevant.`,
+    `- Every value must be a concise plain-text string in ${targetLang}.`,
+  ].join('\n');
+}
+
+export function buildSubtextUserPrompt(
+  sentence: string,
+  ctx: TranslationContextInput,
+  hasScreenshot = false
+): string {
+  const parts: string[] = [];
+  if (ctx.showTitle?.trim()) {
+    parts.push(`Show: ${ctx.showTitle.trim()}`);
+  }
+  const before = (ctx.contextBefore ?? []).map((l) => l.trim()).filter(Boolean).slice(-3);
+  if (before.length > 0) {
+    parts.push(`Previous dialogue:\n${before.map((l) => `- ${l}`).join('\n')}`);
+  }
+  parts.push(`Target line:\n${sentence.trim()}`);
+  const after = (ctx.contextAfter ?? []).map((l) => l.trim()).filter(Boolean).slice(0, 2);
+  if (after.length > 0) {
+    parts.push(`Next dialogue:\n${after.map((l) => `- ${l}`).join('\n')}`);
+  }
+  if (ctx.targetWord?.trim()) {
+    parts.push(`Highlighted word/phrase: ${ctx.targetWord.trim()}`);
+  }
+  if (hasScreenshot) {
+    parts.push(
+      `A video frame from this exact moment is attached—use facial expressions, posture, framing, and setting to sharpen who is speaking to whom and the emotional subtext.`
+    );
+  }
+  return parts.join('\n\n');
+}
+
+export function buildSubtextUserMessageContent(
+  sentence: string,
+  ctx: TranslationContextInput,
+  screenshotDataUrl?: string
+): OpenRouterUserContent {
+  const cleanScreenshot = sanitizeScreenshotDataUrl(screenshotDataUrl);
+  const textPrompt = buildSubtextUserPrompt(sentence, ctx, Boolean(cleanScreenshot));
+  if (!cleanScreenshot) {
+    return textPrompt;
+  }
+  return [
+    { type: 'text', text: textPrompt },
+    { type: 'image_url', image_url: { url: cleanScreenshot } },
+  ];
+}
+
+function readStringField(obj: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function extractSubtextFromRecord(rec: Record<string, unknown>): ParsedSubtextFields | null {
+  const whoToWhom = readStringField(rec, ['whoToWhom', 'who_to_whom', 'speakerDynamic']);
+  const registerShift = readStringField(rec, ['registerShift', 'register_shift', 'register']);
+  const whyItStings = readStringField(rec, ['whyItStings', 'why_it_stings', 'subtext']);
+  const literalVsActual = readStringField(rec, ['literalVsActual', 'literal_vs_actual', 'literalVsSubtext']);
+
+  if (!whoToWhom && !registerShift && !whyItStings && !literalVsActual) {
+    return null;
+  }
+
+  const parsed: ParsedSubtextFields = {
+    whoToWhom: whoToWhom || 'Inferred from dialogue context',
+    registerShift: registerShift || 'Subtle register cue',
+    whyItStings: whyItStings || literalVsActual || 'Nuanced conversational subtext.',
+  };
+  if (literalVsActual) {
+    parsed.literalVsActual = literalVsActual;
+  }
+  return parsed;
+}
+
+/**
+ * Robustly parses Subtext Lens JSON from LLM output.
+ * Handles clean JSON, markdown code fences, prose-wrapped JSON objects,
+ * labeled plain-text responses, and gracefully degrades malformed text without throwing.
+ */
+export function parseSubtextJson(raw: string): ParsedSubtextFields {
+  const stripped = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!stripped) {
+    return { whoToWhom: '', registerShift: '', whyItStings: '' };
+  }
+
+  // 1. Direct JSON parse or outermost `{...}` object extraction
+  const candidates: string[] = [stripped];
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = stripped.slice(firstBrace, lastBrace + 1);
+    if (sliced !== stripped) {
+      candidates.push(sliced);
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const extracted = extractSubtextFromRecord(parsed as Record<string, unknown>);
+        if (extracted) {
+          return extracted;
+        }
+      }
+    } catch {
+      // Try next candidate or fallback parser
+    }
+  }
+
+  // 2. Fallback: extract labeled plain-text lines (e.g. "Who to whom: ...")
+  const labelMap: Record<string, string> = {};
+  for (const line of stripped.split(/\r?\n+/)) {
+    const cleanLine = line.replace(/^[-*•\d.)\s]+/, '').trim();
+    const match = cleanLine.match(
+      /^(who\s*to\s*whom|whoToWhom|register\s*shift|registerShift|why\s*it\s*stings|whyItStings|literal\s*vs\.?\s*actual|literalVsActual)\s*[:：\-]\s*(.+)$/i
+    );
+    if (!match) continue;
+    const key = match[1].toLowerCase().replace(/[^a-z]/g, '');
+    const value = match[2].trim().replace(/^["「]|["」]$/g, '').trim();
+    if (value) {
+      labelMap[key] = value;
+    }
+  }
+
+  if (Object.keys(labelMap).length > 0) {
+    const parsed: ParsedSubtextFields = {
+      whoToWhom: labelMap.whotowhom || 'Inferred from dialogue context',
+      registerShift: labelMap.registershift || 'Subtle register cue',
+      whyItStings: labelMap.whyitstings || labelMap.literalvsactual || stripped.slice(0, 400),
+    };
+    if (labelMap.literalvsactual) {
+      parsed.literalVsActual = labelMap.literalvsactual;
+    }
+    return parsed;
+  }
+
+  // 3. Final graceful fallback for unstructured / truncated output
+  const compact = stripped.replace(/\s+/g, ' ').slice(0, 400);
+  return {
+    whoToWhom: 'Inferred from dialogue context',
+    registerShift: 'Contextual speech register',
+    whyItStings: compact,
+  };
 }

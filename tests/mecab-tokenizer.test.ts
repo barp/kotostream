@@ -185,4 +185,49 @@ describe('MeCab / Kuromoji tokenizer on real anime subtitles (とある暗部の
     const pastKnown = buildTokensFromMorphemes(mPast, vocab, {}, verified);
     expect(pastKnown.find((t) => t.surface === '気をそらした')?.status).toBe('known');
   });
+
+  it('prevents kanji homophone collisions (橋 vs 箸, 帰る vs 変える) and attaches Anki leech/interval metadata', async () => {
+    const vocab: Record<string, VocabEntry> = {
+      橋: {
+        word: '橋',
+        reading: 'はし',
+        meaning: 'bridge',
+        status: 'known',
+        encounters: 5,
+        firstSeenAt: 1,
+        updatedAt: 2,
+        ankiInterval: 60,
+      },
+      帰る: {
+        word: '帰る',
+        reading: 'かえる',
+        meaning: 'to return home',
+        status: 'learning',
+        encounters: 3,
+        firstSeenAt: 1,
+        updatedAt: 2,
+        isLeech: true,
+        ankiInterval: 1,
+        ankiLapses: 3,
+      },
+    };
+
+    const m = await analyzeWithMeCab('橋の上で箸を使う。家に帰る前に服を変える。');
+    const tokens = buildTokensFromMorphemes(m, vocab);
+
+    const bridge = tokens.find((t) => t.surface === '橋');
+    const chopsticks = tokens.find((t) => t.surface === '箸');
+    const returnHome = tokens.find((t) => t.surface === '帰る');
+    const change = tokens.find((t) => t.surface === '変える');
+
+    expect(bridge?.status).toBe('known');
+    expect(bridge?.ankiInterval).toBe(60);
+    expect(chopsticks?.status).toBe('unknown');
+
+    expect(returnHome?.status).toBe('learning');
+    expect(returnHome?.isLeech).toBe(true);
+    expect(returnHome?.ankiInterval).toBe(1);
+    expect(change?.status).toBe('unknown');
+    expect(change?.isLeech).toBeUndefined();
+  });
 });

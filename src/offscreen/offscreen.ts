@@ -1,4 +1,5 @@
 import type { ExtensionMessage, SttSettings } from '../types';
+import { RmsEnvelopeRing } from '../core/acoustic-sync';
 import {
   type AudioRangeCoverage,
   ContiguousMediaClock,
@@ -32,6 +33,7 @@ let isCapturing = false;
 
 // 60-second timestamped native-rate stereo PCM ring buffer for studio-quality Migaku-style sentence audio mining
 let audioRing = new TimestampedAudioRing(RING_BUFFER_SECONDS, 48000, 2);
+const rmsRing = new RmsEnvelopeRing(3000);
 const mediaClock = new ContiguousMediaClock();
 
 let videoSyncReceived = false;
@@ -374,6 +376,17 @@ function handleCapturedAudioBlock(
       audioRing.startNewSegment();
     }
     audioRing.push(stereoFrame, tick.startSec, tick.endSec, { contiguous: tick.contiguous });
+
+    if (
+      videoSyncReceived &&
+      videoSyncPlaying &&
+      !clipCaptureActive &&
+      Math.abs(videoSyncPlaybackRate - 1) <= 0.1 &&
+      tick.startSec !== null &&
+      tick.endSec !== null
+    ) {
+      rmsRing.push((tick.startSec + tick.endSec) * 0.5, rms);
+    }
   }
 
   if (captureMode !== 'live_stt') return;
@@ -485,6 +498,7 @@ async function startCapture(
   resetChunkState();
   resetPrescanState(playbackRate);
   resetVideoSyncState();
+  rmsRing.clear();
 
   // Explicitly disable WebRTC mic DSP (AEC/AGC/NS/HPF) via `optional` so Chromium never
   // alters clean digital tab audio and never rejects the single-use tabCapture streamId.
@@ -614,6 +628,7 @@ function setCaptureMode(mode: 'buffer_only' | 'prescan', playbackRate?: number) 
   } else {
     // Clear ring buffer so high-speed audio never leaks into sentence audio mining
     audioRing.clear();
+    rmsRing.clear();
     resetVideoSyncState();
   }
 }
@@ -692,6 +707,7 @@ function stopCapture() {
   resetPrescanState();
   resetVideoSyncState();
   audioRing.clear();
+  rmsRing.clear();
   lastSpeechSeenAt = 0;
   previousChunkLastSpeechAt = 0;
   currentTabId = null;
@@ -766,6 +782,8 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       if (audioContext && audioContext.state === 'suspended') {
         void audioContext.resume().catch(() => {});
       }
+      const wasReceived = videoSyncReceived;
+      const prevTimeSec = videoSyncTimeSec;
       const wasPlaying = videoSyncPlaying;
       const prevRate = videoSyncPlaybackRate;
       const nextRate = Math.max(0.25, message.playbackRate || 1);
@@ -779,6 +797,13 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       if (message.seeked) {
         audioRing.startNewSegment();
         mediaClock.onSeek();
+        if (
+          !wasReceived ||
+          Math.abs(videoSyncTimeSec - prevTimeSec) > 3 ||
+          videoSyncTimeSec < prevTimeSec - 1
+        ) {
+          rmsRing.clear();
+        }
       } else if (Math.abs(nextRate - prevRate) > 0.05) {
         mediaClock.onRateChange();
       }
@@ -811,6 +836,14 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
     sendResponse(
       sliceRecentAudioWav(message.durationMs, message.startTimeSec, message.endTimeSec)
     );
+    return false;
+  }
+
+  if (message.type === 'OFFSCREEN_GET_RMS_HISTORY') {
+    sendResponse({
+      ok: true,
+      samples: rmsRing.getRecent(message.windowSec ?? 45),
+    });
     return false;
   }
 

@@ -7,6 +7,38 @@ export interface AnkiInvokeResponse<T = unknown> {
   error: string | null;
 }
 
+export interface AnkiNoteFieldInfo {
+  value: string;
+  order: number;
+}
+
+export interface AnkiNoteInfo {
+  noteId: number;
+  modelName: string;
+  tags: string[];
+  fields: Record<string, AnkiNoteFieldInfo>;
+  cards?: number[];
+}
+
+export interface AnkiCardInfo {
+  cardId: number;
+  note: number;
+  deckName: string;
+  modelName: string;
+  fieldOrder?: number;
+  question?: string;
+  answer?: string;
+  fields?: Record<string, AnkiNoteFieldInfo>;
+  type: number;
+  queue: number;
+  interval: number;
+  reps: number;
+  lapses: number;
+  left?: number;
+  due?: number;
+  factor?: number;
+}
+
 export interface AnkiFieldPreviewItem {
   fieldName: string;
   html: string;
@@ -77,6 +109,92 @@ export async function getAnkiModels(url: string): Promise<string[]> {
 
 export async function getAnkiModelFields(modelName: string, url: string): Promise<string[]> {
   return invokeAnkiConnect<string[]>('modelFieldNames', { modelName }, url);
+}
+
+export async function findAnkiNotes(
+  query: string,
+  url = 'http://127.0.0.1:8765'
+): Promise<number[]> {
+  return invokeAnkiConnect<number[]>('findNotes', { query }, url);
+}
+
+export async function getAnkiNotesInfo(
+  notes: number[],
+  url = 'http://127.0.0.1:8765'
+): Promise<AnkiNoteInfo[]> {
+  if (notes.length === 0) return [];
+  return invokeAnkiConnect<AnkiNoteInfo[]>('notesInfo', { notes }, url);
+}
+
+export async function findAnkiCards(
+  query: string,
+  url = 'http://127.0.0.1:8765'
+): Promise<number[]> {
+  return invokeAnkiConnect<number[]>('findCards', { query }, url);
+}
+
+export async function getAnkiCardsInfo(
+  cards: number[],
+  url = 'http://127.0.0.1:8765'
+): Promise<AnkiCardInfo[]> {
+  if (cards.length === 0) return [];
+  return invokeAnkiConnect<AnkiCardInfo[]>('cardsInfo', { cards }, url);
+}
+
+export async function updateAnkiNoteFields(
+  noteId: number,
+  fields: Record<string, string>,
+  url = 'http://127.0.0.1:8765'
+): Promise<void> {
+  await invokeAnkiConnect<null>('updateNoteFields', { note: { id: noteId, fields } }, url);
+}
+
+export async function addAnkiNoteTags(
+  noteIds: number[],
+  tags: string,
+  url = 'http://127.0.0.1:8765'
+): Promise<void> {
+  const trimmedTags = tags.trim();
+  if (noteIds.length === 0 || !trimmedTags) return;
+  await invokeAnkiConnect<null>('addTags', { notes: noteIds, tags: trimmedTags }, url);
+}
+
+/**
+ * Escapes backslashes and double quotes for Anki search query syntax.
+ */
+export function escapeAnkiQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Strips HTML tags, ruby `<rt>`/`<rp>` annotations, `[sound:...]` tags, and Migaku
+ * bracket furigana (`食[た]べる`) to extract a clean Japanese headword.
+ */
+export function stripAnkiFieldToWord(rawHtml: string): string {
+  if (!rawHtml) return '';
+  const cleaned = rawHtml
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|li)>/gi, '\n')
+    .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, '')
+    .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, '')
+    .replace(/\[sound:[^\]]*\]/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/［[^］]*］/g, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+  const firstLine = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+
+  return (firstLine ?? '').replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -272,12 +390,10 @@ export function buildAnkiFieldPreview(
   });
 }
 
-/**
- * Uploads screenshot/audio media (if enabled) and adds a note to Anki via AnkiConnect.
- * Supports both in-memory media (`screenshotDataUrl` / `audioBase64`) and cloud storage URLs
- * (`screenshotUrl` / `audioUrl`).
- */
-export async function exportCardToAnki(card: MinedCard, settings: AnkiSettings): Promise<number> {
+async function uploadCardMediaToAnki(
+  card: MinedCard,
+  settings: AnkiSettings
+): Promise<{ image?: string; audio?: string }> {
   const mediaFilenames: { image?: string; audio?: string } = {};
   const safeId = card.id.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -321,8 +437,142 @@ export async function exportCardToAnki(card: MinedCard, settings: AnkiSettings):
     }
   }
 
+  return mediaFilenames;
+}
+
+function isAnkiFieldEmpty(rawValue: string | undefined): boolean {
+  if (!rawValue) return true;
+  if (/<img\b/i.test(rawValue) || /\[sound:[^\]]+\]/i.test(rawValue)) {
+    return false;
+  }
+  const textOnly = rawValue
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .trim();
+  return textOnly.length === 0;
+}
+
+async function findExistingNoteForWord(
+  word: string,
+  settings: AnkiSettings
+): Promise<AnkiNoteInfo | null> {
+  const trimmedWord = word.trim();
+  if (!trimmedWord) return null;
+
+  const escapedWord = escapeAnkiQueryValue(trimmedWord);
+  const deckName = settings.deckName.trim();
+  const deckClause = deckName ? `deck:"${escapeAnkiQueryValue(deckName)}"` : '';
+  const targetField = settings.fieldMapping.targetWord?.trim() || '';
+
+  const candidateQueries: string[] = [];
+  if (targetField) {
+    const escapedField = escapeAnkiQueryValue(targetField);
+    candidateQueries.push([deckClause, `"${escapedField}:${escapedWord}"`].filter(Boolean).join(' '));
+    candidateQueries.push([deckClause, `"${escapedField}:*${escapedWord}*"`].filter(Boolean).join(' '));
+  }
+  candidateQueries.push([deckClause, `"${escapedWord}"`].filter(Boolean).join(' '));
+  if (deckClause) {
+    if (targetField) {
+      const escapedField = escapeAnkiQueryValue(targetField);
+      candidateQueries.push(`"${escapedField}:*${escapedWord}*"`);
+    } else {
+      candidateQueries.push(`"${escapedWord}"`);
+    }
+  }
+
+  const seenQueries = new Set<string>();
+  for (const query of candidateQueries) {
+    if (!query || seenQueries.has(query)) continue;
+    seenQueries.add(query);
+
+    const noteIds = await findAnkiNotes(query, settings.url);
+    if (!noteIds || noteIds.length === 0) continue;
+
+    const notesInfo = await getAnkiNotesInfo(noteIds.slice(0, 20), settings.url);
+    if (!notesInfo || notesInfo.length === 0) continue;
+
+    // Prefer an exact stripped-headword match on the target word field
+    const exactMatch = notesInfo.find((info) => {
+      const rawField =
+        (targetField ? info.fields?.[targetField]?.value : undefined) ??
+        info.fields?.Expression?.value ??
+        info.fields?.['Target Word']?.value ??
+        Object.values(info.fields ?? {}).sort((a, b) => a.order - b.order)[0]?.value ??
+        '';
+      return stripAnkiFieldToWord(rawField) === trimmedWord;
+    });
+
+    if (exactMatch) return exactMatch;
+    if (notesInfo.length === 1) return notesInfo[0];
+  }
+
+  return null;
+}
+
+/**
+ * Uploads screenshot/audio media (if enabled) and adds a note to Anki via AnkiConnect.
+ * Supports both in-memory media (`screenshotDataUrl` / `audioBase64`) and cloud storage URLs
+ * (`screenshotUrl` / `audioUrl`).
+ */
+export async function exportCardToAnki(card: MinedCard, settings: AnkiSettings): Promise<number> {
+  const mediaFilenames = await uploadCardMediaToAnki(card, settings);
   const note = buildAnkiNotePayload(card, settings, mediaFilenames);
   return invokeAnkiConnect<number>('addNote', { note }, settings.url);
+}
+
+/**
+ * Backwards-compatible alias for `exportCardToAnki`.
+ */
+export const sendCardToAnki = exportCardToAnki;
+
+/**
+ * Uploads media and sends a mined card to Anki. When `settings.autoUpgradeDuplicates` is enabled
+ * (and `settings.allowDuplicate` is false), existing duplicate notes (e.g. Core 2k cards) are
+ * non-destructively upgraded by filling ONLY empty/missing fields (image, sentence audio,
+ * sentence, translation, notes) and tagging them with `kotostream`.
+ */
+export async function sendCardToAnkiWithUpgrade(
+  card: MinedCard,
+  settings: AnkiSettings
+): Promise<{ noteId: number; upgraded: boolean }> {
+  const mediaFilenames = await uploadCardMediaToAnki(card, settings);
+  const note = buildAnkiNotePayload(card, settings, mediaFilenames);
+
+  try {
+    const noteId = await invokeAnkiConnect<number>('addNote', { note }, settings.url);
+    return { noteId, upgraded: false };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isDuplicate = /duplicate/i.test(message);
+    if (!isDuplicate || !settings.autoUpgradeDuplicates || settings.allowDuplicate) {
+      throw err;
+    }
+
+    const existingNote = await findExistingNoteForWord(card.word, settings);
+    if (!existingNote) {
+      throw err;
+    }
+
+    const fieldsToUpdate: Record<string, string> = {};
+    for (const [fieldName, newValue] of Object.entries(note.fields)) {
+      if (!newValue) continue;
+      const existingField = existingNote.fields?.[fieldName];
+      if (isAnkiFieldEmpty(existingField?.value)) {
+        fieldsToUpdate[fieldName] = newValue;
+      }
+    }
+
+    if (Object.keys(fieldsToUpdate).length > 0) {
+      await updateAnkiNoteFields(existingNote.noteId, fieldsToUpdate, settings.url);
+    }
+
+    const upgradeTags = Array.from(
+      new Set(['kotostream', ...settings.tags.map((t) => t.trim()).filter(Boolean)])
+    ).join(' ');
+    await addAnkiNoteTags([existingNote.noteId], upgradeTags, settings.url);
+
+    return { noteId: existingNote.noteId, upgraded: true };
+  }
 }
 
 /**

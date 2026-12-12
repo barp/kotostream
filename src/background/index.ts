@@ -1,5 +1,22 @@
-import type { CaptureState, DictionaryEntry, ExtensionMessage, MinedCard, SubtitleLine, VocabEntry, WordStatus } from '../types';
-import { getSettings, getDictCache, cacheDictEntry, saveSubtitleTrack } from '../core/storage';
+import type {
+  AnkiSyncSummary,
+  CaptureState,
+  DictionaryEntry,
+  ExtensionMessage,
+  MinedCard,
+  RmsFrameSample,
+  SubtitleLine,
+  VocabEntry,
+  WordStatus,
+} from '../types';
+import {
+  getSettings,
+  getDictCache,
+  cacheDictEntry,
+  saveSubtitleTrack,
+  mergeVocabAnkiMetadata,
+} from '../core/storage';
+import { idbBulkPutVocab, idbGetAllVocab, idbPutVocabEntry } from '../core/idb-store';
 import { getStoredConvexAuth } from '../core/convex-auth';
 import {
   bulkSyncCloudVocab,
@@ -16,8 +33,16 @@ import {
 } from '../core/cloud-cards';
 import { lookupLocal, lookupOnJisho } from '../core/dictionary';
 import { invokeAnkiConnect } from '../core/anki';
+import {
+  flushAnkiOutbox,
+  getAnkiOutboxCount,
+  getLastAnkiSyncSummary,
+  ghostMineCardToAnki,
+  syncFromAnki,
+} from '../core/anki-sync';
+import { estimateSubtitleOffset } from '../core/acoustic-sync';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
-import { translateJapaneseSentence } from './translate';
+import { analyzeSubtext, translateJapaneseSentence } from './translate';
 import { downloadJimakuSubtitle, listJimakuFiles, searchJimakuEntries } from './jimaku';
 import { isAllowedNetflixSubtitleUrl } from '../core/netflix-subtitles';
 import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
@@ -137,6 +162,175 @@ async function getCloudVocabCached(forceRefresh = false): Promise<Record<string,
     });
 
   return cloudVocabLoadPromise;
+}
+
+function computeVocabStats(vocabMap: Record<string, VocabEntry>): {
+  known: number;
+  learning: number;
+  ignored: number;
+  total: number;
+} {
+  let known = 0;
+  let learning = 0;
+  let ignored = 0;
+  for (const entry of Object.values(vocabMap)) {
+    if (entry.status === 'known') known++;
+    else if (entry.status === 'learning') learning++;
+    else if (entry.status === 'ignored') ignored++;
+  }
+  return { known, learning, ignored, total: known + learning + ignored };
+}
+
+function mergeLocalAnkiTelemetry(entry: VocabEntry, localEntry?: VocabEntry): VocabEntry {
+  if (!localEntry) return entry;
+  return {
+    ...entry,
+    ankiInterval: entry.ankiInterval ?? localEntry.ankiInterval,
+    ankiLapses: entry.ankiLapses ?? localEntry.ankiLapses,
+    isLeech: entry.isLeech ?? localEntry.isLeech,
+    ankiSyncedAt: entry.ankiSyncedAt ?? localEntry.ankiSyncedAt,
+  };
+}
+
+async function getEffectiveVocabMap(
+  forceRefresh = false
+): Promise<{ vocabMap: Record<string, VocabEntry>; source: 'cloud' | 'local' }> {
+  const localMap = await idbGetAllVocab();
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) {
+    cloudVocabCache = null;
+    return { vocabMap: localMap, source: 'local' };
+  }
+
+  try {
+    const cloudMap = await getCloudVocabCached(forceRefresh);
+    if (cloudMap !== null) {
+      const merged: Record<string, VocabEntry> = {};
+      for (const [word, cloudEntry] of Object.entries(cloudMap)) {
+        merged[word] = mergeLocalAnkiTelemetry(cloudEntry, localMap[word]);
+      }
+      return { vocabMap: merged, source: 'cloud' };
+    }
+  } catch {
+    // Cloud unavailable or offline — fall back cleanly to local IndexedDB cache
+  }
+  return { vocabMap: localMap, source: 'local' };
+}
+
+async function setVocabStatusInBackground(
+  rawWord: string,
+  status: WordStatus,
+  meta?: { reading?: string; meaning?: string }
+): Promise<VocabEntry> {
+  const word = rawWord.trim();
+  const now = Date.now();
+  const localMap = await idbGetAllVocab();
+  const existingLocal = localMap[word];
+
+  let currentCloudMap: Record<string, VocabEntry> | null = null;
+  try {
+    currentCloudMap = await getCloudVocabCached(false);
+  } catch {
+    currentCloudMap = null;
+  }
+
+  const existing = currentCloudMap?.[word] ?? existingLocal;
+  const entry: VocabEntry = mergeLocalAnkiTelemetry(
+    {
+      word,
+      reading: meta?.reading ?? existing?.reading ?? '',
+      meaning: meta?.meaning ?? existing?.meaning ?? '',
+      status,
+      encounters: (existing?.encounters ?? 0) + 1,
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      updatedAt: now,
+    },
+    existingLocal
+  );
+
+  if (currentCloudMap !== null) {
+    try {
+      await upsertCloudVocabEntry(entry);
+      currentCloudMap[word] = entry;
+    } catch {
+      // Offline / cloud unavailable — local IndexedDB still persists the update
+    }
+  }
+
+  await idbPutVocabEntry(entry);
+  void broadcastVocabUpdated();
+  return entry;
+}
+
+const ANKI_SYNC_ALARM_NAME = 'kotostream-anki-sync';
+let activeAnkiSyncPromise: Promise<AnkiSyncSummary> | null = null;
+
+async function runTwoWayAnkiSync(options?: {
+  onlyIfAutoEnabled?: boolean;
+}): Promise<AnkiSyncSummary | null> {
+  const settings = await getSettings();
+  if (
+    options?.onlyIfAutoEnabled &&
+    (!settings.anki.enabled || !settings.anki.twoWaySyncEnabled)
+  ) {
+    return null;
+  }
+
+  if (activeAnkiSyncPromise) {
+    return activeAnkiSyncPromise;
+  }
+
+  activeAnkiSyncPromise = (async () => {
+    const { vocabMap } = await getEffectiveVocabMap(false);
+    const { updates, summary } = await syncFromAnki(settings.anki, vocabMap);
+    if (updates.length > 0) {
+      await mergeVocabAnkiMetadata(updates);
+      cloudVocabCache = null;
+      void broadcastVocabUpdated();
+    }
+    return summary;
+  })().finally(() => {
+    activeAnkiSyncPromise = null;
+  });
+
+  return activeAnkiSyncPromise;
+}
+
+function ensureAnkiSyncAlarm() {
+  if (!chrome.alarms?.get || !chrome.alarms?.create) return;
+  try {
+    void chrome.alarms
+      .get(ANKI_SYNC_ALARM_NAME)
+      .then((existing) => {
+        if (!existing) {
+          chrome.alarms.create(ANKI_SYNC_ALARM_NAME, {
+            delayInMinutes: 15,
+            periodInMinutes: 15,
+          });
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore when alarms API is unavailable
+  }
+}
+
+ensureAnkiSyncAlarm();
+if (chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureAnkiSyncAlarm();
+  });
+}
+if (chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureAnkiSyncAlarm();
+  });
+}
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== ANKI_SYNC_ALARM_NAME) return;
+    void runTwoWayAnkiSync({ onlyIfAutoEnabled: true }).catch(() => {});
+  });
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -833,6 +1027,35 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
+// Global Alt+A shortcut: arm the 48 kHz tab audio buffer on the active video tab
+if (chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    if (command !== 'arm-audio-buffer') return;
+    void (async () => {
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab?.id) return;
+        const tabId = tab.id;
+        const state = await startTabCapture(tabId, 'buffer_only');
+        chrome.tabs
+          .sendMessage(tabId, {
+            type: 'CAPTURE_STATE_CHANGED',
+            state,
+            tabId,
+          } satisfies ExtensionMessage)
+          .catch(() => {});
+        chrome.tabs
+          .sendMessage(tabId, {
+            type: 'ARM_AUDIO_SHORTCUT',
+          } satisfies ExtensionMessage)
+          .catch(() => {});
+      } catch {
+        // Ignore command errors on non-capturable tabs
+      }
+    })();
+  });
+}
+
 chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendResponse) => {
   const handle = async () => {
     switch (message.type) {
@@ -1116,8 +1339,8 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_GET_MAP': {
         try {
-          const vocabMap = await getCloudVocabCached(Boolean(message.forceRefresh));
-          return { ok: true, vocabMap: vocabMap ?? {}, source: 'cloud' as const };
+          const { vocabMap, source } = await getEffectiveVocabMap(Boolean(message.forceRefresh));
+          return { ok: true, vocabMap, source };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -1125,19 +1348,21 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_GET_STATS': {
         try {
-          if (cloudVocabCache !== null) {
-            let known = 0;
-            let learning = 0;
-            let ignored = 0;
-            for (const entry of Object.values(cloudVocabCache)) {
-              if (entry.status === 'known') known++;
-              else if (entry.status === 'learning') learning++;
-              else if (entry.status === 'ignored') ignored++;
-            }
-            return { ok: true, stats: { known, learning, ignored, total: known + learning + ignored } };
+          const auth = await getStoredConvexAuth();
+          if (!auth?.sessionToken) {
+            const localMap = await idbGetAllVocab();
+            return { ok: true, stats: computeVocabStats(localMap), source: 'local' as const };
           }
-          const stats = await fetchCloudVocabStats();
-          return { ok: true, stats };
+          if (cloudVocabCache !== null) {
+            return { ok: true, stats: computeVocabStats(cloudVocabCache), source: 'cloud' as const };
+          }
+          try {
+            const stats = await fetchCloudVocabStats();
+            return { ok: true, stats, source: 'cloud' as const };
+          } catch {
+            const localMap = await idbGetAllVocab();
+            return { ok: true, stats: computeVocabStats(localMap), source: 'local' as const };
+          }
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -1145,25 +1370,11 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_SET_STATUS': {
         try {
-          const currentMap = await getCloudVocabCached(false);
-          if (currentMap === null) {
-            return { ok: false, notSignedIn: true };
-          }
-          const word = message.word.trim();
-          const now = Date.now();
-          const existing = currentMap[word];
-          const entry: VocabEntry = {
-            word,
-            reading: message.meta?.reading ?? existing?.reading ?? '',
-            meaning: message.meta?.meaning ?? existing?.meaning ?? '',
-            status: message.status,
-            encounters: (existing?.encounters ?? 0) + 1,
-            firstSeenAt: existing?.firstSeenAt ?? now,
-            updatedAt: now,
-          };
-          await upsertCloudVocabEntry(entry);
-          currentMap[word] = entry;
-          void broadcastVocabUpdated();
+          const entry = await setVocabStatusInBackground(
+            message.word,
+            message.status,
+            message.meta
+          );
           return { ok: true, entry };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1172,21 +1383,25 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_BULK_IMPORT': {
         try {
-          const currentMap = await getCloudVocabCached(false);
-          if (currentMap === null) {
-            return { ok: false, notSignedIn: true };
-          }
+          const localMap = await idbGetAllVocab();
+          const auth = await getStoredConvexAuth();
+          const currentCloudMap = auth?.sessionToken
+            ? await getCloudVocabCached(false).catch(() => null)
+            : null;
+          const baseMap = currentCloudMap ?? localMap;
+
           const now = Date.now();
           let added = 0;
           let updated = 0;
-          const toSync: VocabEntry[] = [];
+          const pendingByWord = new Map<string, VocabEntry>();
 
           for (const raw of message.entries) {
             const word = raw.word.trim();
             if (!word || raw.status === 'unknown') continue;
-            const existing = currentMap[word];
-            const readingChanged =
-              !existing?.reading && typeof raw.reading === 'string' && raw.reading.trim().length > 0;
+            const existing = pendingByWord.get(word) ?? baseMap[word];
+            const existingLocal = localMap[word];
+            const incomingReading = typeof raw.reading === 'string' ? raw.reading.trim() : '';
+            const readingChanged = !existing?.reading && incomingReading.length > 0;
             const statusChanged = !existing || existing.status !== raw.status;
             if (!existing) {
               added++;
@@ -1195,27 +1410,40 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
             }
             if (!statusChanged && !readingChanged) continue;
 
-            const nextEntry: VocabEntry = {
-              word,
-              reading: existing?.reading || (raw.reading ?? '').trim(),
-              meaning: existing?.meaning ?? '',
-              status: raw.status as WordStatus,
-              encounters: existing?.encounters ?? 1,
-              firstSeenAt: existing?.firstSeenAt ?? now,
-              updatedAt: now,
-            };
-            toSync.push(nextEntry);
+            const nextEntry: VocabEntry = mergeLocalAnkiTelemetry(
+              {
+                word,
+                reading: existing?.reading || incomingReading,
+                meaning: existing?.meaning ?? '',
+                status: raw.status as WordStatus,
+                encounters: existing?.encounters ?? 1,
+                firstSeenAt: existing?.firstSeenAt ?? now,
+                updatedAt: now,
+              },
+              existingLocal
+            );
+            pendingByWord.set(word, nextEntry);
           }
 
+          const toSync = Array.from(pendingByWord.values());
+          let source: 'cloud' | 'local' = currentCloudMap !== null ? 'cloud' : 'local';
+
           if (toSync.length > 0) {
-            await bulkSyncCloudVocab(toSync);
-            for (const entry of toSync) {
-              currentMap[entry.word] = entry;
+            if (currentCloudMap !== null) {
+              try {
+                await bulkSyncCloudVocab(toSync);
+                for (const entry of toSync) {
+                  currentCloudMap[entry.word] = entry;
+                }
+              } catch {
+                source = 'local';
+              }
             }
+            await idbBulkPutVocab(toSync);
             void broadcastVocabUpdated();
           }
 
-          return { ok: true, added, updated, persisted: true };
+          return { ok: true, added, updated, persisted: true, source };
         } catch (err) {
           return {
             ok: false,
@@ -1292,6 +1520,176 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
           }
           broadcastCardsUpdated();
           return { ok: true, deleted };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'ANALYZE_SUBTEXT': {
+        try {
+          const settings = await getSettings();
+          const analysis = await analyzeSubtext(message.sentence, settings, {
+            targetWord: message.targetWord,
+            contextBefore: message.contextBefore,
+            contextAfter: message.contextAfter,
+            showTitle: message.showTitle,
+            screenshotDataUrl: message.screenshotDataUrl,
+          });
+          return { ok: true, analysis };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Subtext analysis failed',
+          };
+        }
+      }
+
+      case 'REQUEST_ACOUSTIC_SYNC': {
+        try {
+          await ensureCaptureStateRestored();
+          const senderTabId = sender.tab?.id;
+          const existingContexts = await chrome.runtime.getContexts({
+            contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+          });
+          if (
+            existingContexts.length === 0 ||
+            activeCaptureTabId === null ||
+            (senderTabId !== undefined && senderTabId !== activeCaptureTabId)
+          ) {
+            return {
+              ok: false,
+              error:
+                'Audio buffer is not active. Press Alt+A to arm audio and play ~10 seconds of dialogue.',
+            };
+          }
+
+          const res = (await chrome.runtime.sendMessage({
+            type: 'OFFSCREEN_GET_RMS_HISTORY',
+            windowSec: 45,
+          } satisfies ExtensionMessage)) as { ok?: boolean; samples?: RmsFrameSample[] } | undefined;
+
+          const samples = Array.isArray(res?.samples) ? res.samples : [];
+          if (samples.length === 0) {
+            return {
+              ok: false,
+              error:
+                'Audio buffer is not active. Press Alt+A to arm audio and play ~10 seconds of dialogue.',
+            };
+          }
+
+          const result = estimateSubtitleOffset(samples, message.cues);
+          if (!result) {
+            return {
+              ok: false,
+              error:
+                'Not enough dialogue audio yet to lock onto subtitle timing. Play ~10 seconds of speech and try again.',
+            };
+          }
+
+          return { ok: true, result };
+        } catch (err) {
+          return {
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Audio buffer is not active. Press Alt+A to arm audio and play ~10 seconds of dialogue.',
+          };
+        }
+      }
+
+      case 'ANKI_GHOST_MINE': {
+        try {
+          const settings = await getSettings();
+          const result = await ghostMineCardToAnki(message.card, {
+            ...settings.anki,
+            autoUpgradeDuplicates:
+              message.autoUpgradeDuplicate ?? settings.anki.autoUpgradeDuplicates,
+          });
+
+          const wordKey = message.card.word.trim();
+          if (wordKey) {
+            try {
+              const { vocabMap } = await getEffectiveVocabMap(false);
+              const existing = vocabMap[wordKey];
+              if (!existing || existing.status === 'unknown') {
+                await setVocabStatusInBackground(wordKey, 'learning', {
+                  reading: message.card.reading,
+                  meaning: message.card.meaning,
+                });
+              }
+            } catch {
+              // Never fail ghost-mining on vocab status updates
+            }
+          }
+
+          // Best-effort cloud card mirror when signed in (never blocks or fails ghost-mining)
+          void (async () => {
+            try {
+              const auth = await getStoredConvexAuth();
+              if (!auth?.sessionToken) return;
+              const created = await createCloudMinedCard({
+                word: message.card.word,
+                surfaceWord: message.card.surfaceWord,
+                reading: message.card.reading,
+                meaning: message.card.meaning,
+                sentence: message.card.sentence,
+                translation: message.card.translation,
+                notes: message.card.notes,
+                cardType: message.card.cardType,
+                sourceTitle: message.card.sourceTitle,
+                sourceUrl: message.card.sourceUrl,
+                screenshotDataUrl: message.card.screenshotDataUrl,
+                screenshotFormat: message.card.screenshotFormat,
+                audioBase64: message.card.audioBase64,
+                audioMimeType: message.card.audioMimeType,
+                ankiNoteId: result.noteId ?? message.card.ankiNoteId,
+                ankiSentAt: result.sent ? Date.now() : message.card.ankiSentAt,
+              });
+              if (cloudCardsCache) {
+                cloudCardsCache = [created, ...cloudCardsCache];
+              }
+              broadcastCardsUpdated();
+            } catch {
+              // Ignore cloud errors during ghost-mining
+            }
+          })();
+
+          return { ok: true, ...result };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'ANKI_SYNC_NOW': {
+        try {
+          const summary = await runTwoWayAnkiSync();
+          return { ok: true, summary };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'ANKI_FLUSH_OUTBOX': {
+        try {
+          const settings = await getSettings();
+          const result = await flushAnkiOutbox(settings.anki);
+          return { ok: true, ...result };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'ANKI_GET_OUTBOX_COUNT': {
+        try {
+          const [count, lastSync] = await Promise.all([
+            getAnkiOutboxCount(),
+            getLastAnkiSyncSummary(),
+          ]);
+          return { ok: true, count, lastSync };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }

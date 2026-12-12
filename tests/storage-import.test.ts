@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resetMemoryIdbForTests } from '../src/core/idb-store';
 import {
   addMinedCard,
   bulkImportVocabEntries,
@@ -6,8 +7,10 @@ import {
   getMinedCardCount,
   getMinedCards,
   getVocabMap,
+  getVocabStats,
   markAllCardsSentToAnki,
   markCardSentToAnki,
+  mergeVocabAnkiMetadata,
   setWordStatus,
 } from '../src/core/storage';
 import type { MinedCard, VocabEntry } from '../src/types';
@@ -46,24 +49,36 @@ function installFakeChrome(opts: FakeChromeOptions = {}): Map<string, unknown> {
 
 const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
+beforeEach(() => {
+  resetMemoryIdbForTests();
+});
+
 afterEach(() => {
+  resetMemoryIdbForTests();
   (globalThis as { chrome?: unknown }).chrome = originalChrome;
 });
 
-describe('backend-only vocabulary storage (no local copy)', () => {
-  it('returns empty map and refuses writes when signed out without creating a local copy', async () => {
+describe('local-first vocabulary storage with cloud sync', () => {
+  it('persists reads, writes, stats, and bulk imports locally in IndexedDB when signed out without touching chrome.storage.local', async () => {
     const store = installFakeChrome({ signedIn: false });
     expect(await getVocabMap()).toEqual({});
 
     const importRes = await bulkImportVocabEntries([{ word: '食べる', status: 'known', reading: 'たべる' }]);
-    expect(importRes.persisted).toBe(false);
-    expect(importRes.error).toContain('Sign in');
+    expect(importRes).toEqual({ added: 1, updated: 0, persisted: true });
 
-    await expect(setWordStatus('食べる', 'known')).rejects.toThrow(/Sign in/);
+    const updated = await setWordStatus('行く', 'learning', { reading: 'いく' });
+    expect(updated).toMatchObject({ word: '行く', status: 'learning', reading: 'いく' });
+
+    const map = await getVocabMap();
+    expect(map['食べる']).toMatchObject({ status: 'known', reading: 'たべる' });
+    expect(map['行く']).toMatchObject({ status: 'learning', reading: 'いく' });
+    expect(await getVocabStats()).toEqual({ known: 1, learning: 1, ignored: 0, total: 2 });
+
+    // Critical invariant: no persistent local copy in chrome.storage.local
     expect(store.has('kotostream_vocab')).toBe(false);
   });
 
-  it('routes reads, single updates, and bulk imports through the background BE cache with zero local persistence', async () => {
+  it('routes reads, single updates, and bulk imports through the background BE cache and preserves local Anki telemetry', async () => {
     const backendCache: Record<string, VocabEntry> = {};
     const store = installFakeChrome({
       signedIn: true,
@@ -132,6 +147,25 @@ describe('backend-only vocabulary storage (no local copy)', () => {
     expect(map['うん']).toMatchObject({ status: 'ignored' });
     expect(map['行く']).toMatchObject({ status: 'learning', reading: 'いく' });
     expect(map['未読']).toBeUndefined();
+
+    // Merge local Anki telemetry and verify cloud refresh preserves it
+    await mergeVocabAnkiMetadata([
+      {
+        ...map['行く'],
+        ankiInterval: 14,
+        ankiLapses: 2,
+        isLeech: true,
+        ankiSyncedAt: 1700000000000,
+      },
+    ]);
+    const refreshed = await getVocabMap(true);
+    expect(refreshed['行く']).toMatchObject({
+      status: 'learning',
+      ankiInterval: 14,
+      ankiLapses: 2,
+      isLeech: true,
+      ankiSyncedAt: 1700000000000,
+    });
 
     // Critical invariant: no persistent local copy in chrome.storage.local
     expect(store.has('kotostream_vocab')).toBe(false);

@@ -8,7 +8,14 @@ import {
   type VocabEntry,
   type WordStatus,
 } from '../types';
+import { bulkSyncCloudVocab } from './cloud-vocab';
 import { getStoredConvexAuth } from './convex-auth';
+import {
+  idbBulkPutVocab,
+  idbGetAllVocab,
+  idbPutVocabEntry,
+  idbReplaceAllVocab,
+} from './idb-store';
 
 const STORAGE_KEYS = {
   SETTINGS: 'kotostream_settings',
@@ -107,14 +114,97 @@ export async function invalidateCloudVocabCache(): Promise<void> {
   }
 }
 
+function mergeAnkiTelemetry(entry: VocabEntry, localEntry?: VocabEntry): VocabEntry {
+  if (!localEntry) return entry;
+  const merged: VocabEntry = { ...entry };
+  if (merged.ankiInterval === undefined && localEntry.ankiInterval !== undefined) {
+    merged.ankiInterval = localEntry.ankiInterval;
+  }
+  if (merged.ankiLapses === undefined && localEntry.ankiLapses !== undefined) {
+    merged.ankiLapses = localEntry.ankiLapses;
+  }
+  if (merged.isLeech === undefined && localEntry.isLeech !== undefined) {
+    merged.isLeech = localEntry.isLeech;
+  }
+  if (merged.ankiSyncedAt === undefined && localEntry.ankiSyncedAt !== undefined) {
+    merged.ankiSyncedAt = localEntry.ankiSyncedAt;
+  }
+  return merged;
+}
+
+function computeVocabStats(vocabMap: Record<string, VocabEntry>): {
+  known: number;
+  learning: number;
+  ignored: number;
+  total: number;
+} {
+  let known = 0;
+  let learning = 0;
+  let ignored = 0;
+  for (const entry of Object.values(vocabMap)) {
+    if (entry.status === 'known') known++;
+    else if (entry.status === 'learning') learning++;
+    else if (entry.status === 'ignored') ignored++;
+  }
+  return { known, learning, ignored, total: known + learning + ignored };
+}
+
+function applyBulkEntriesToLocalMap(
+  entries: BulkVocabEntry[],
+  localMap: Record<string, VocabEntry>
+): { added: number; updated: number; toSave: VocabEntry[] } {
+  const now = Date.now();
+  let added = 0;
+  let updated = 0;
+  const pendingByWord = new Map<string, VocabEntry>();
+
+  for (const raw of entries) {
+    const word = raw.word.trim();
+    if (!word || raw.status === 'unknown') continue;
+    const existing = pendingByWord.get(word) ?? localMap[word];
+    const incomingReading = typeof raw.reading === 'string' ? raw.reading.trim() : '';
+    const readingChanged = !existing?.reading && incomingReading.length > 0;
+    const statusChanged = !existing || existing.status !== raw.status;
+
+    if (!existing) {
+      added++;
+    } else if (statusChanged || readingChanged) {
+      updated++;
+    }
+    if (!statusChanged && !readingChanged) continue;
+
+    const nextEntry: VocabEntry = mergeAnkiTelemetry(
+      {
+        word,
+        reading: existing?.reading || incomingReading,
+        meaning: existing?.meaning ?? '',
+        status: raw.status,
+        encounters: existing?.encounters ?? 1,
+        firstSeenAt: existing?.firstSeenAt ?? now,
+        updatedAt: now,
+      },
+      existing
+    );
+    pendingByWord.set(word, nextEntry);
+  }
+
+  return { added, updated, toSave: Array.from(pendingByWord.values()) };
+}
+
 /**
- * Reads vocabulary exclusively from the Convex backend (cached in background memory only).
- * Never reads or writes a persistent local copy in chrome.storage.local.
+ * Local-first vocabulary reader:
+ * - When signed in, fetches from Convex Cloud (via background worker cache), merges local Anki
+ *   telemetry fields (`ankiInterval`, `ankiLapses`, `isLeech`, `ankiSyncedAt`), and mirrors into
+ *   IndexedDB as an offline cache.
+ * - When signed out or offline, reads directly from local IndexedDB (`idb-store.ts`).
  */
 export async function getVocabMap(forceRefresh = false): Promise<Record<string, VocabEntry>> {
-  if (!hasChromeRuntimeMessaging()) return {};
+  const localMap = await idbGetAllVocab();
+  if (!hasChromeRuntimeMessaging()) return localMap;
+
   const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) return {};
+  if (!auth?.sessionToken) return localMap;
+
   try {
     const res = (await chrome.runtime.sendMessage({
       type: 'VOCAB_GET_MAP',
@@ -123,61 +213,93 @@ export async function getVocabMap(forceRefresh = false): Promise<Record<string, 
       | { ok: boolean; vocabMap?: Record<string, VocabEntry> | null; source?: 'cloud' | 'local' }
       | undefined;
     if (res?.ok && res.vocabMap) {
-      return res.vocabMap;
+      const merged: Record<string, VocabEntry> = {};
+      for (const [word, cloudEntry] of Object.entries(res.vocabMap)) {
+        merged[word] = mergeAnkiTelemetry(cloudEntry, localMap[word]);
+      }
+      await idbReplaceAllVocab(merged).catch(() => {});
+      return merged;
     }
   } catch {
-    // Background worker unavailable
+    // Background worker or cloud unavailable — fall back to local IndexedDB cache
   }
-  return {};
+  return localMap;
 }
 
 export async function getVocabStats(): Promise<{ known: number; learning: number; ignored: number; total: number }> {
-  const empty = { known: 0, learning: 0, ignored: 0, total: 0 };
-  if (!hasChromeRuntimeMessaging()) return empty;
-  const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) return empty;
-  try {
-    const res = (await chrome.runtime.sendMessage({
-      type: 'VOCAB_GET_STATS',
-    } satisfies ExtensionMessage)) as
-      | { ok: boolean; stats?: { known: number; learning: number; ignored: number; total: number } }
-      | undefined;
-    if (res?.ok && res.stats) {
-      return res.stats;
+  if (hasChromeRuntimeMessaging()) {
+    const auth = await getStoredConvexAuth();
+    if (auth?.sessionToken) {
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: 'VOCAB_GET_STATS',
+        } satisfies ExtensionMessage)) as
+          | { ok: boolean; stats?: { known: number; learning: number; ignored: number; total: number } }
+          | undefined;
+        if (res?.ok && res.stats) {
+          return res.stats;
+        }
+      } catch {
+        // Fall through to local IndexedDB stats
+      }
     }
-  } catch {
-    // Background worker unavailable
   }
-  return empty;
+  const localMap = await idbGetAllVocab();
+  return computeVocabStats(localMap);
 }
 
 /**
- * Updates a word's status directly in the Convex backend (and updates the in-memory cache).
+ * Updates a word's status locally-first:
+ * - When signed in, writes to Convex Cloud and mirrors into IndexedDB (preserving Anki telemetry).
+ * - When signed out or offline, writes directly to IndexedDB so KotoStream works 100% locally.
  */
 export async function setWordStatus(
   word: string,
   status: WordStatus,
   meta?: { reading?: string; meaning?: string }
 ): Promise<VocabEntry> {
-  if (!hasChromeRuntimeMessaging()) {
-    throw new Error('Sign in to KotoStream Cloud to update vocabulary.');
+  const trimmed = word.trim();
+  const localMap = await idbGetAllVocab();
+  const existingLocal = localMap[trimmed];
+
+  if (hasChromeRuntimeMessaging()) {
+    const auth = await getStoredConvexAuth();
+    if (auth?.sessionToken) {
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: 'VOCAB_SET_STATUS',
+          word: trimmed,
+          status,
+          meta,
+        } satisfies ExtensionMessage)) as
+          | { ok: boolean; entry?: VocabEntry; notSignedIn?: boolean; error?: string }
+          | undefined;
+        if (res?.ok && res.entry) {
+          const merged = mergeAnkiTelemetry(res.entry, existingLocal);
+          await idbPutVocabEntry(merged).catch(() => {});
+          return merged;
+        }
+      } catch {
+        // Fall back to local IndexedDB write when cloud/worker fails
+      }
+    }
   }
-  const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) {
-    throw new Error('Sign in to KotoStream Cloud to update vocabulary.');
-  }
-  const res = (await chrome.runtime.sendMessage({
-    type: 'VOCAB_SET_STATUS',
-    word,
-    status,
-    meta,
-  } satisfies ExtensionMessage)) as
-    | { ok: boolean; entry?: VocabEntry; notSignedIn?: boolean; error?: string }
-    | undefined;
-  if (res?.ok && res.entry) {
-    return res.entry;
-  }
-  throw new Error(res?.error || 'Failed to save word status to Convex Cloud.');
+
+  const now = Date.now();
+  const entry: VocabEntry = mergeAnkiTelemetry(
+    {
+      word: trimmed,
+      reading: meta?.reading ?? existingLocal?.reading ?? '',
+      meaning: meta?.meaning ?? existingLocal?.meaning ?? '',
+      status,
+      encounters: (existingLocal?.encounters ?? 0) + 1,
+      firstSeenAt: existingLocal?.firstSeenAt ?? now,
+      updatedAt: now,
+    },
+    existingLocal
+  );
+  await idbPutVocabEntry(entry);
+  return entry;
 }
 
 export async function bulkImportKnownWords(words: string[]): Promise<number> {
@@ -194,8 +316,9 @@ export interface BulkVocabEntry {
 }
 
 /**
- * Uploads vocabulary entries (e.g. Migaku imports) directly to the Convex backend.
- * Never persists a local copy in chrome.storage.local.
+ * Bulk imports vocabulary entries (e.g. Migaku imports):
+ * - When signed in, uploads to Convex Cloud and mirrors into local IndexedDB.
+ * - When signed out or offline, persists directly into local IndexedDB.
  */
 export async function bulkImportVocabEntries(entries: BulkVocabEntry[]): Promise<{
   added: number;
@@ -203,58 +326,125 @@ export async function bulkImportVocabEntries(entries: BulkVocabEntry[]): Promise
   persisted: boolean;
   error?: string;
 }> {
-  if (!hasChromeRuntimeMessaging()) {
-    return {
-      added: 0,
-      updated: 0,
-      persisted: false,
-      error: 'Sign in to KotoStream Cloud to import vocabulary.',
-    };
-  }
-  const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) {
-    return {
-      added: 0,
-      updated: 0,
-      persisted: false,
-      error: 'Sign in to KotoStream Cloud to import vocabulary.',
-    };
-  }
-  try {
-    const res = (await chrome.runtime.sendMessage({
-      type: 'VOCAB_BULK_IMPORT',
-      entries,
-    } satisfies ExtensionMessage)) as
-      | {
-          ok: boolean;
-          added?: number;
-          updated?: number;
-          persisted?: boolean;
-          notSignedIn?: boolean;
-          error?: string;
+  const localMap = await idbGetAllVocab();
+
+  if (hasChromeRuntimeMessaging()) {
+    const auth = await getStoredConvexAuth();
+    if (auth?.sessionToken) {
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: 'VOCAB_BULK_IMPORT',
+          entries,
+        } satisfies ExtensionMessage)) as
+          | {
+              ok: boolean;
+              added?: number;
+              updated?: number;
+              persisted?: boolean;
+              notSignedIn?: boolean;
+              error?: string;
+            }
+          | undefined;
+        if (res?.ok && !res.notSignedIn) {
+          const { toSave } = applyBulkEntriesToLocalMap(entries, localMap);
+          if (toSave.length > 0) {
+            await idbBulkPutVocab(toSave).catch(() => {});
+          }
+          return {
+            added: res.added ?? 0,
+            updated: res.updated ?? 0,
+            persisted: Boolean(res.persisted),
+            error: res.error,
+          };
         }
-      | undefined;
-    if (!res || res.notSignedIn) {
-      return {
-        added: 0,
-        updated: 0,
-        persisted: false,
-        error: 'Sign in to KotoStream Cloud to import vocabulary.',
-      };
+      } catch {
+        // Fall through to local IndexedDB import when offline or worker unavailable
+      }
     }
-    return {
-      added: res.added ?? 0,
-      updated: res.updated ?? 0,
-      persisted: Boolean(res.persisted),
-      error: res.error,
+  }
+
+  const { added, updated, toSave } = applyBulkEntriesToLocalMap(entries, localMap);
+  if (toSave.length > 0) {
+    await idbBulkPutVocab(toSave);
+  }
+  return {
+    added,
+    updated,
+    persisted: true,
+  };
+}
+
+/**
+ * Persists two-way AnkiConnect sync updates into local IndexedDB and pushes any word status
+ * changes to Convex Cloud when signed in (best-effort, never fails offline).
+ */
+export async function mergeVocabAnkiMetadata(entries: VocabEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+
+  const localMap = await idbGetAllVocab();
+  const toPut: VocabEntry[] = [];
+  const statusChangedForCloud: VocabEntry[] = [];
+
+  for (const incoming of entries) {
+    const word = incoming.word.trim();
+    if (!word) continue;
+    const existing = localMap[word];
+    const merged: VocabEntry = {
+      word,
+      reading: existing?.reading || incoming.reading || '',
+      meaning: existing?.meaning || incoming.meaning || '',
+      status: incoming.status,
+      encounters: Math.max(existing?.encounters ?? 0, incoming.encounters ?? 1),
+      firstSeenAt: existing?.firstSeenAt ?? incoming.firstSeenAt,
+      updatedAt: Math.max(existing?.updatedAt ?? 0, incoming.updatedAt),
+      ankiInterval: incoming.ankiInterval ?? existing?.ankiInterval,
+      ankiLapses: incoming.ankiLapses ?? existing?.ankiLapses,
+      isLeech: incoming.isLeech ?? existing?.isLeech,
+      ankiSyncedAt: incoming.ankiSyncedAt ?? existing?.ankiSyncedAt,
     };
-  } catch (err) {
-    return {
-      added: 0,
-      updated: 0,
-      persisted: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+
+    localMap[word] = merged;
+    toPut.push(merged);
+
+    if (merged.status !== 'unknown' && (!existing || existing.status !== merged.status)) {
+      statusChangedForCloud.push(merged);
+    }
+  }
+
+  if (toPut.length > 0) {
+    await idbBulkPutVocab(toPut);
+  }
+
+  if (statusChangedForCloud.length === 0) return;
+
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return;
+
+  let syncedViaWorker = false;
+  if (hasChromeRuntimeMessaging()) {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'VOCAB_BULK_IMPORT',
+        entries: statusChangedForCloud.map((e) => ({
+          word: e.word,
+          status: e.status,
+          reading: e.reading,
+        })),
+      } satisfies ExtensionMessage)) as { ok?: boolean; notSignedIn?: boolean } | undefined;
+      if (res?.ok && !res.notSignedIn) {
+        syncedViaWorker = true;
+      }
+    } catch {
+      // May be running inside the background service worker itself; try direct Convex sync below
+    }
+  }
+
+  if (!syncedViaWorker) {
+    try {
+      await bulkSyncCloudVocab(statusChangedForCloud);
+    } catch {
+      // Offline or unconfigured Convex — local IndexedDB already has the updates
+    }
   }
 }
 

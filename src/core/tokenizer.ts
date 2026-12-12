@@ -1,6 +1,7 @@
 import type { Token, VocabEntry, WordStatus } from '../types';
 import { deconjugate } from './deconjugator';
 import { hasLocalExact, lookupLocal, PARTICLE_SET } from './dictionary';
+import { mergeMweTokens } from './mwe';
 
 const KANJI_REGEX = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/;
 const JAPANESE_WORD_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBFー]/;
@@ -157,15 +158,57 @@ export function findCandidateCompounds(tokens: Token[]): string[] {
   return candidates;
 }
 
+const STATUS_RANK: Record<WordStatus, number> = {
+  known: 3,
+  learning: 2,
+  unknown: 1,
+  ignored: 0,
+};
+
+export type ReadingIndex = Map<string, VocabEntry[]>;
+
 /**
- * Looks up a word's VocabEntry across kanji and hiragana equivalents
- * (e.g. marking できる as Known also matches 出来る / 出来た, and vice versa).
+ * Builds a reading -> VocabEntry[] bucket index sorted by status priority
+ * ('known' > 'learning' > 'unknown' > 'ignored', preferring kana-only entries on ties).
+ * Storing buckets instead of a single entry prevents kanji homophones (e.g. 橋 vs 箸)
+ * from overwriting each other.
+ */
+export function buildReadingIndex(vocabMap: Record<string, VocabEntry>): ReadingIndex {
+  const index: ReadingIndex = new Map();
+  for (const entry of Object.values(vocabMap)) {
+    if (!entry.reading) continue;
+    let bucket = index.get(entry.reading);
+    if (!bucket) {
+      bucket = [];
+      index.set(entry.reading, bucket);
+    }
+    bucket.push(entry);
+  }
+  for (const bucket of index.values()) {
+    if (bucket.length > 1) {
+      bucket.sort((a, b) => {
+        const rankDiff = STATUS_RANK[b.status] - STATUS_RANK[a.status];
+        if (rankDiff !== 0) return rankDiff;
+        const aKana = containsKanji(a.word) ? 0 : 1;
+        const bKana = containsKanji(b.word) ? 0 : 1;
+        return bKana - aKana;
+      });
+    }
+  }
+  return index;
+}
+
+/**
+ * Looks up a word's VocabEntry across exact lemma matches and safe kanji/hiragana
+ * equivalents (e.g. marking できる as Known also matches 出来る / 出来た, and vice versa),
+ * while strictly preventing different kanji homophones (e.g. 橋 vs 箸, 熱い vs 厚い,
+ * 帰る vs 変える) from colliding via reading fallback.
  */
 export function findVocabEntry(
   candidates: string[],
   reading: string | undefined,
   vocabMap: Record<string, VocabEntry>,
-  readingIndex?: Map<string, VocabEntry>
+  readingIndex?: ReadingIndex
 ): { baseForm: string; entry: VocabEntry } | null {
   // 1. Exact key match on any candidate (surface or deconjugated dictionary form)
   for (const c of candidates) {
@@ -174,28 +217,52 @@ export function findVocabEntry(
     }
   }
 
-  // 2. Match via reading (e.g. 出来る has reading できる -> matches vocabMap['できる'])
-  if (reading && vocabMap[reading]) {
+  // Reading fallback is ONLY allowed when either the looked-up token/candidates
+  // are kana-only (no kanji) OR the matched VocabEntry.word is kana-only (no kanji).
+  const tokenIsKanaOnly = candidates.length > 0 && candidates.every((c) => !containsKanji(c));
+  const allowsReadingFallback = (entry: VocabEntry): boolean =>
+    tokenIsKanaOnly || !containsKanji(entry.word);
+
+  // 2. Match via reading (e.g. 出来る has reading できる -> matches kana-only vocabMap['できる'])
+  if (reading && vocabMap[reading] && allowsReadingFallback(vocabMap[reading])) {
     return { baseForm: reading, entry: vocabMap[reading] };
   }
 
-  // 3. Reverse reading match (e.g. できる matches vocabMap['出来る'] whose reading is 'できる')
+  // 3. Reverse reading match via buckets (e.g. できる matches vocabMap['出来る'] whose reading is 'できる')
   if (readingIndex) {
-    for (const c of candidates) {
-      const hit = readingIndex.get(c);
-      if (hit) return { baseForm: hit.word, entry: hit };
+    if (tokenIsKanaOnly) {
+      for (const c of candidates) {
+        const bucket = readingIndex.get(c);
+        if (bucket) {
+          const hit = bucket.find(allowsReadingFallback);
+          if (hit) return { baseForm: hit.word, entry: hit };
+        }
+      }
     }
     if (reading) {
-      const hit = readingIndex.get(reading);
-      if (hit) return { baseForm: hit.word, entry: hit };
+      const bucket = readingIndex.get(reading);
+      if (bucket) {
+        const hit = bucket.find(allowsReadingFallback);
+        if (hit) return { baseForm: hit.word, entry: hit };
+      }
     }
   } else {
-    const candidateSet = new Set(candidates);
-    if (reading) candidateSet.add(reading);
-    for (const entry of Object.values(vocabMap)) {
-      if (entry.reading && candidateSet.has(entry.reading)) {
-        return { baseForm: entry.word, entry };
+    const readingTargets = new Set<string>();
+    if (tokenIsKanaOnly) {
+      for (const c of candidates) readingTargets.add(c);
+    }
+    if (reading) readingTargets.add(reading);
+
+    if (readingTargets.size > 0) {
+      let best: VocabEntry | null = null;
+      for (const entry of Object.values(vocabMap)) {
+        if (!entry.reading || !readingTargets.has(entry.reading)) continue;
+        if (!allowsReadingFallback(entry)) continue;
+        if (!best || STATUS_RANK[entry.status] > STATUS_RANK[best.status]) {
+          best = entry;
+        }
       }
+      if (best) return { baseForm: best.word, entry: best };
     }
   }
 
@@ -204,7 +271,7 @@ export function findVocabEntry(
 
 /**
  * Tokenizes a Japanese sentence into interactive tokens with base forms,
- * optional readings, and word status.
+ * optional readings, word status, Anki leech/interval metadata, and MWE merging.
  * Adjacent kanji segments are merged ONLY when the combined compound is verified
  * to exist in a dictionary (verifiedCompounds, local dictionary, vocabMap, or readingCache).
  */
@@ -214,16 +281,7 @@ export function tokenizeJapanese(
   readingCache: Record<string, string> = {},
   verifiedCompounds: ReadonlySet<string> = new Set()
 ): Token[] {
-  // Build a fast reading -> VocabEntry index once per sentence (preferring 'known' > 'learning' > 'unknown')
-  const readingIndex = new Map<string, VocabEntry>();
-  const rank = (s: WordStatus) => (s === 'known' ? 3 : s === 'learning' ? 2 : s === 'unknown' ? 1 : 0);
-  for (const entry of Object.values(vocabMap)) {
-    if (!entry.reading) continue;
-    const prev = readingIndex.get(entry.reading);
-    if (!prev || rank(entry.status) > rank(prev.status)) {
-      readingIndex.set(entry.reading, entry);
-    }
-  }
+  const readingIndex = buildReadingIndex(vocabMap);
   const seg = getSegmenter();
   const rawSegments: Array<{ text: string; isWordLike: boolean }> = [];
 
@@ -349,7 +407,7 @@ export function tokenizeJapanese(
     merged.push(cur);
   }
 
-  return merged.map((item) => {
+  const tokens: Token[] = merged.map((item) => {
     if (!item.isWordLike) {
       return {
         surface: item.text,
@@ -370,7 +428,7 @@ export function tokenizeJapanese(
 
     const vocabMatch = findVocabEntry(candidates, resolvedReading, vocabMap, readingIndex);
 
-    let baseForm = vocabMatch?.baseForm ?? localEntry?.word ?? item.text;
+    const baseForm = vocabMatch?.baseForm ?? localEntry?.word ?? item.text;
     const vocabHit = vocabMatch?.entry;
 
     const hasKanji = containsKanji(item.text);
@@ -383,7 +441,7 @@ export function tokenizeJapanese(
       status = 'ignored';
     }
 
-    return {
+    const token: Token = {
       surface: item.text,
       baseForm,
       reading: hasKanji ? reading : undefined,
@@ -391,5 +449,10 @@ export function tokenizeJapanese(
       hasKanji,
       status,
     };
+    if (vocabHit?.isLeech) token.isLeech = true;
+    if (vocabHit?.ankiInterval !== undefined) token.ankiInterval = vocabHit.ankiInterval;
+    return token;
   });
+
+  return mergeMweTokens(tokens, vocabMap, readingIndex);
 }

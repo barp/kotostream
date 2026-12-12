@@ -1,19 +1,23 @@
 import tokensCss from '../../styles/tokens.css?raw';
 import overlayCss from './overlay.css?raw';
 import type {
+  AcousticSyncResult,
   AppSettings,
   CaptureState,
   DictionaryEntry,
   FuriganaMode,
+  MinedCard,
   SavedSubtitleTrack,
   ScreenshotFormat,
   SubtitleLine,
+  SubtextAnalysis,
   Token,
   VocabEntry,
   WordStatus,
 } from '../../types';
 import { findCandidateCompounds, findVocabEntry, tokenizeJapanese } from '../../core/tokenizer';
 import { buildTokensFromMorphemes, type KuromojiMorpheme } from '../../core/mecab-tokenizer';
+import { analyzeCueDifficulty, type CueDifficulty } from '../../core/mwe';
 import { deconjugate } from '../../core/deconjugator';
 import { lookupLocal } from '../../core/dictionary';
 import { parseSubtitleFile, findActiveSubtitlesAtTime, findCueIndexNearTime } from '../../core/subtitle-parser';
@@ -86,6 +90,11 @@ export class OverlayManager {
   private toolbarCollapsed = false;
 
   private activeToken: Token | null = null;
+  private activePopoverEntry: DictionaryEntry | null = null;
+  private activePopoverWord: string | null = null;
+  private activePopoverReading = '';
+  private activePopoverMatchedAlias: string | null = null;
+  private activePopoverStatus: WordStatus = 'unknown';
   /** Cue id of the line the open popover's word belongs to (keeps ks-selected across re-renders) */
   private activePopoverCueId: string | null = null;
   private popoverTriggerEl: HTMLElement | null = null;
@@ -96,6 +105,20 @@ export class OverlayManager {
   private popoverPlayingAudio = false;
   private popoverAudioSeq = 0;
   private miningInProgress = false;
+  private ghostMiningWords = new Set<string>();
+  private autoSyncInProgress = false;
+  private lastCueDifficulty: CueDifficulty | null = null;
+  private lastRenderedTokens: Token[] = [];
+  private lastRenderedRows: Array<{ text: string; tokens: Token[]; cue?: SubtitleLine }> = [];
+  private subtextOpen = false;
+  private subtextRequestSeq = 0;
+  private lastSubtextState: {
+    sentence: string;
+    targetToken: Token | null;
+    analysis: SubtextAnalysis | null;
+    audioRange: { startTimeSec?: number; endTimeSec?: number; durationMs: number };
+  } | null = null;
+  private fullscreenIdleTimer: number | null = null;
   private activeRowSentence: string | null = null;
   private activeCuesForCurrentSub: SubtitleLine[] = [];
   private activeRowRange: { startSec: number; endSec: number } | null = null;
@@ -120,10 +143,12 @@ export class OverlayManager {
   private furiganaBtn!: HTMLButtonElement;
   private syncGroupEl!: HTMLSpanElement;
   private syncLabelBtn!: HTMLButtonElement;
+  private autoSyncBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLSpanElement;
   private subtitleWrapEl!: HTMLDivElement;
   private subtitleBoxEl!: HTMLDivElement;
   private popoverEl!: HTMLDivElement;
+  private subtextEl!: HTMLDivElement;
   private sidebarEl!: HTMLDivElement;
   private sidebarFollowHeaderBtn!: HTMLButtonElement;
   private sidebarSearchWrapEl!: HTMLDivElement;
@@ -139,6 +164,7 @@ export class OverlayManager {
     this.adapter = adapter;
     this.settings = settings;
     this.vocabMap = vocabMap;
+    this.toolbarCollapsed = Boolean(settings.overlay.toolbarCollapsed);
 
     this.clipCapture = new ClipCaptureController({
       getVideo: () => this.video,
@@ -177,6 +203,7 @@ export class OverlayManager {
           <button type="button" class="ks-btn" data-action="sync-minus" title="Show subtitles 0.5s earlier">-0.5s</button>
           <button type="button" class="ks-btn" data-action="sync-reset" title="Click to reset sync offset to 0s">0.0s</button>
           <button type="button" class="ks-btn" data-action="sync-plus" title="Delay subtitles by 0.5s">+0.5s</button>
+          <button type="button" class="ks-btn ks-btn-autosync" data-action="sync-auto" title="Auto-sync subtitles to dialogue audio" aria-label="Auto-sync subtitles to dialogue audio">${OVERLAY_ICONS.zap} Auto</button>
         </span>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
         <button type="button" class="ks-btn" data-action="toggle-sidebar" title="Subtitle browser — browse past &amp; upcoming lines (Alt+S)" aria-expanded="false">Subtitles</button>
@@ -197,6 +224,7 @@ export class OverlayManager {
     this.furiganaBtn = this.toolbarEl.querySelector('[data-action="toggle-furigana"]')!;
     this.syncGroupEl = this.toolbarEl.querySelector('.ks-sync-group')!;
     this.syncLabelBtn = this.toolbarEl.querySelector('[data-action="sync-reset"]')!;
+    this.autoSyncBtn = this.toolbarEl.querySelector('[data-action="sync-auto"]')!;
     this.statusPillEl = this.toolbarEl.querySelector('.ks-status-pill')!;
 
     this.fileInputEl = document.createElement('input');
@@ -220,6 +248,14 @@ export class OverlayManager {
     this.popoverEl.setAttribute('aria-label', 'Dictionary definition');
     this.popoverEl.tabIndex = -1;
     this.shadow.appendChild(this.popoverEl);
+
+    // Subtext Lens Floating Card (X Hotkey)
+    this.subtextEl = document.createElement('div');
+    this.subtextEl.className = 'ks-subtext-lens';
+    this.subtextEl.setAttribute('role', 'dialog');
+    this.subtextEl.setAttribute('aria-label', 'Subtext Lens');
+    this.subtextEl.tabIndex = -1;
+    this.shadow.appendChild(this.subtextEl);
 
     // Sidebar — Migaku-style full transcript browser (past + upcoming lines) & Library
     this.sidebarEl = document.createElement('div');
@@ -276,6 +312,7 @@ export class OverlayManager {
     });
 
     this.bindEvents();
+    this.applyToolbarCollapsedDom();
     this.updateFuriganaLabel();
   }
 
@@ -285,11 +322,34 @@ export class OverlayManager {
     }
   };
 
+  private isEditableEventTarget(e: KeyboardEvent): boolean {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const target = (path[0] ?? e.target) as HTMLElement | null;
+    if (!target || !(target instanceof HTMLElement)) return false;
+    return (
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable ||
+      Boolean(target.closest('[contenteditable="true"]'))
+    );
+  }
+
   private handleDocumentKeyDown = (e: KeyboardEvent) => {
     if (!this.settings.enabled || this.cardModal.isOpen) return;
     if (e.isComposing || e.keyCode === 229) return;
 
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const actualTarget = (path[0] ?? e.target) as HTMLElement | null;
+
     if (e.key === 'Escape') {
+      if (actualTarget === this.sidebarSearchInputEl) return;
+      if (this.subtextOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSubtextLens();
+        return;
+      }
       if (this.popoverEl.classList.contains('ks-open')) {
         e.preventDefault();
         e.stopPropagation();
@@ -306,18 +366,70 @@ export class OverlayManager {
       }
     }
 
-    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+    if (this.isEditableEventTarget(e)) return;
 
-    const target = e.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT' ||
-        target.isContentEditable)
-    ) {
-      return;
+    const noModifiers = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+
+    if (noModifiers) {
+      // Popover Power-User Hotkeys (1-4 status, M instant ghost-mine)
+      if (this.popoverEl.classList.contains('ks-open') && this.activeToken) {
+        if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          const statusByKey: Record<string, WordStatus> = {
+            '1': 'known',
+            '2': 'learning',
+            '3': 'unknown',
+            '4': 'ignored',
+          };
+          void this.applyPopoverWordStatus(statusByKey[e.key]);
+          return;
+        }
+        if (e.code === 'KeyM') {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          void this.triggerGhostMineFromHotkey();
+          return;
+        }
+      }
+
+      const hasSubtitleContext =
+        Boolean(this.currentSubtitle?.text.trim()) ||
+        this.popoverEl.classList.contains('ks-open') ||
+        this.loadedFileSubtitles.length > 0 ||
+        this.subtitleHistory.length > 0;
+
+      // Zero-Click 1T Ghost-Mining (M)
+      if (e.code === 'KeyM' && hasSubtitleContext) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        void this.triggerGhostMineFromHotkey();
+        return;
+      }
+
+      // Subtext Lens toggle (X)
+      if (e.code === 'KeyX') {
+        if (this.subtextOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          this.closeSubtextLens();
+          return;
+        }
+        if (hasSubtitleContext) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          void this.openSubtextLens();
+          return;
+        }
+      }
     }
+
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
 
     switch (e.code) {
       case 'KeyF':
@@ -347,8 +459,7 @@ export class OverlayManager {
     }
   };
 
-  private toggleToolbarCollapsed(force?: boolean) {
-    this.toolbarCollapsed = force ?? !this.toolbarCollapsed;
+  private applyToolbarCollapsedDom() {
     this.toolbarEl.classList.toggle('ks-collapsed', this.toolbarCollapsed);
     this.toolbarToggleBtn.innerHTML = this.toolbarCollapsed
       ? OVERLAY_ICONS.chevronLeft
@@ -363,6 +474,56 @@ export class OverlayManager {
     }
   }
 
+  private toggleToolbarCollapsed(force?: boolean, persist = true) {
+    this.toolbarCollapsed = force ?? !this.toolbarCollapsed;
+    this.applyToolbarCollapsedDom();
+    if (persist) {
+      this.settings = {
+        ...this.settings,
+        overlay: { ...this.settings.overlay, toolbarCollapsed: this.toolbarCollapsed },
+      };
+      void saveSettings(this.settings);
+    }
+  }
+
+  private clearFullscreenIdleTimer() {
+    if (this.fullscreenIdleTimer !== null) {
+      clearTimeout(this.fullscreenIdleTimer);
+      this.fullscreenIdleTimer = null;
+    }
+  }
+
+  private resetFullscreenIdleTimer() {
+    this.clearFullscreenIdleTimer();
+    this.toolbarEl.classList.remove('ks-toolbar-idle');
+    if (!document.fullscreenElement) return;
+
+    this.fullscreenIdleTimer = window.setTimeout(() => {
+      this.fullscreenIdleTimer = null;
+      if (!document.fullscreenElement) return;
+      if (
+        this.sidebarEl.classList.contains('ks-open') ||
+        this.popoverEl.classList.contains('ks-open') ||
+        this.subtextOpen ||
+        this.cardModal.isOpen ||
+        this.toolbarEl.matches(':hover') ||
+        this.toolbarEl.matches(':focus-within')
+      ) {
+        return;
+      }
+      this.toolbarEl.classList.add('ks-toolbar-idle');
+    }, 3000);
+  }
+
+  private handleDocumentMouseMove = () => {
+    if (!document.fullscreenElement) return;
+    this.resetFullscreenIdleTimer();
+  };
+
+  private handleFullscreenChange = () => {
+    this.resetFullscreenIdleTimer();
+  };
+
   private updateSidebarToolbarStates(open: boolean) {
     const libraryOpen = open && this.sidebarMode === 'library';
     const browserOpen = open && this.sidebarMode === 'browser';
@@ -376,8 +537,18 @@ export class OverlayManager {
   private setSidebarOpen(open: boolean) {
     this.sidebarEl.classList.toggle('ks-open', open);
     this.subtitleWrapEl.classList.toggle('ks-sidebar-open', open);
+    this.subtextEl.classList.toggle('ks-sidebar-open', open);
     this.toastEl.classList.toggle('ks-sidebar-open', open);
     this.updateSidebarToolbarStates(open);
+    if (!open && document.fullscreenElement) {
+      this.resetFullscreenIdleTimer();
+    } else if (open) {
+      this.toolbarEl.classList.remove('ks-toolbar-idle');
+    }
+
+    if (this.subtextOpen) {
+      window.requestAnimationFrame(() => this.positionSubtextLens());
+    }
 
     if (this.popoverEl.classList.contains('ks-open')) {
       if (this.popoverTriggerMeta?.fromPanel && (!open || this.sidebarMode === 'library')) {
@@ -446,6 +617,9 @@ export class OverlayManager {
         Boolean(this.popoverTriggerMeta?.fromPanel)
       );
     }
+    if (this.subtextOpen) {
+      this.positionSubtextLens();
+    }
   };
 
   private syncToolbarOverflowMask() {
@@ -461,16 +635,23 @@ export class OverlayManager {
     if (this.docListenersAttached) return;
     this.docListenersAttached = true;
     document.addEventListener('click', this.handleDocumentClick);
-    document.addEventListener('keydown', this.handleDocumentKeyDown);
+    document.addEventListener('keydown', this.handleDocumentKeyDown, true);
+    document.addEventListener('mousemove', this.handleDocumentMouseMove, { passive: true });
+    document.addEventListener('fullscreenchange', this.handleFullscreenChange);
     window.addEventListener('resize', this.handleWindowResize);
     window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
+    this.resetFullscreenIdleTimer();
   }
 
   private detachDocumentListeners() {
     if (!this.docListenersAttached) return;
     this.docListenersAttached = false;
+    this.clearFullscreenIdleTimer();
+    this.toolbarEl.classList.remove('ks-toolbar-idle');
     document.removeEventListener('click', this.handleDocumentClick);
-    document.removeEventListener('keydown', this.handleDocumentKeyDown);
+    document.removeEventListener('keydown', this.handleDocumentKeyDown, true);
+    document.removeEventListener('mousemove', this.handleDocumentMouseMove);
+    document.removeEventListener('fullscreenchange', this.handleFullscreenChange);
     window.removeEventListener('resize', this.handleWindowResize);
   }
 
@@ -481,7 +662,13 @@ export class OverlayManager {
       if (e.altKey || e.key === 'Escape') return;
       e.stopPropagation();
     };
-    for (const surface of [this.toolbarEl, this.popoverEl, this.sidebarEl, this.subtitleBoxEl]) {
+    for (const surface of [
+      this.toolbarEl,
+      this.popoverEl,
+      this.subtextEl,
+      this.sidebarEl,
+      this.subtitleBoxEl,
+    ]) {
       surface.addEventListener('keydown', isolateHostPlayerKeys);
       surface.addEventListener('keyup', isolateHostPlayerKeys);
     }
@@ -562,7 +749,10 @@ export class OverlayManager {
           void this.adjustSubtitleOffset(0.5);
           break;
         case 'sync-reset':
-          void this.adjustSubtitleOffset(-this.subtitleOffsetSec);
+          void this.setSubtitleOffset(0);
+          break;
+        case 'sync-auto':
+          void this.runAcousticAutoSync();
           break;
         case 'load-file':
           this.fileInputEl.click();
@@ -807,6 +997,7 @@ export class OverlayManager {
       container.appendChild(this.host);
       this.mountedContainer = container;
     }
+    this.resetFullscreenIdleTimer();
   }
 
   public mount(video: HTMLVideoElement) {
@@ -864,9 +1055,14 @@ export class OverlayManager {
     }
     this.cardModal.close(true);
     this.closePopover();
+    this.closeSubtextLens();
     this.setSidebarOpen(false);
+    this.lastCueDifficulty = null;
+    this.lastRenderedTokens = [];
+    this.lastRenderedRows = [];
     this.toastEl.classList.remove('ks-visible');
     this.subtitleBoxEl.classList.add('ks-empty');
+    this.subtitleBoxEl.classList.remove('ks-line-known-faded');
     this.subtitleBoxEl.innerHTML = '';
     if (this.video) {
       this.video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
@@ -918,12 +1114,16 @@ export class OverlayManager {
     this.currentSubtitle = null;
     this.committedSubtitle = null;
     this.activeCuesForCurrentSub = [];
+    this.lastCueDifficulty = null;
+    this.lastRenderedTokens = [];
+    this.lastRenderedRows = [];
     this.browserActiveIds = new Set();
     this.browserLinesCache = null;
     this.browserWindowRange = null;
     this.browserWindowCenterIdx = null;
     this.syncGroupEl.classList.remove('ks-visible');
     this.subtitleBoxEl.classList.add('ks-empty');
+    this.subtitleBoxEl.classList.remove('ks-line-known-faded');
     this.subtitleBoxEl.innerHTML = '';
     this.updateCaptureButtonAppearance();
     if (this.sidebarEl.classList.contains('ks-open') && this.sidebarMode === 'browser') {
@@ -939,10 +1139,14 @@ export class OverlayManager {
         this.currentSubtitle = null;
         this.committedSubtitle = null;
         this.activeCuesForCurrentSub = [];
+        this.lastCueDifficulty = null;
+        this.lastRenderedTokens = [];
+        this.lastRenderedRows = [];
         if (!this.popoverEl.classList.contains('ks-open')) {
           this.activeRowRange = null;
         }
         this.subtitleBoxEl.classList.add('ks-empty');
+        this.subtitleBoxEl.classList.remove('ks-line-known-faded');
         this.subtitleBoxEl.innerHTML = '';
       }
       return;
@@ -1032,14 +1236,87 @@ export class OverlayManager {
     this.showToast(`Synced “${track.fileName}” to this episode!`);
   }
 
-  private async adjustSubtitleOffset(deltaSec: number) {
-    this.subtitleOffsetSec = Math.round((this.subtitleOffsetSec + deltaSec) * 10) / 10;
+  private async setSubtitleOffset(offsetSec: number, toastMessage?: string) {
+    this.subtitleOffsetSec = Math.round(offsetSec * 100) / 100;
     this.updateSyncLabel();
     this.syncFileSubtitleToVideo();
     if (this.activeTrackId) {
       await updateSubtitleTrackOffset(this.activeTrackId, this.subtitleOffsetSec);
     }
-    this.showToast(`Subtitle sync: ${this.formatOffset(this.subtitleOffsetSec)}`);
+    this.showToast(toastMessage ?? `Subtitle sync: ${this.formatOffset(this.subtitleOffsetSec)}`);
+  }
+
+  private async adjustSubtitleOffset(deltaSec: number) {
+    const next = Math.round((this.subtitleOffsetSec + deltaSec) * 10) / 10;
+    await this.setSubtitleOffset(next);
+  }
+
+  private async runAcousticAutoSync() {
+    if (this.autoSyncInProgress) return;
+    const cues = this.loadedFileSubtitles
+      .filter((c) => c.videoTimeSec !== undefined)
+      .map((c) => ({
+        startSec: c.videoTimeSec as number,
+        endSec: c.endTimeSec ?? (c.videoTimeSec as number) + 2.5,
+      }));
+
+    if (cues.length === 0) {
+      this.showToast('Load a timed subtitle track first to auto-sync.');
+      return;
+    }
+
+    this.autoSyncInProgress = true;
+    this.autoSyncBtn.disabled = true;
+    this.autoSyncBtn.classList.add('ks-syncing');
+    try {
+      const raw = await safeSendMessage<{
+        ok?: boolean;
+        result?: AcousticSyncResult | null;
+        offsetSec?: number;
+        confidence?: number;
+        matchedCues?: number;
+        samplesUsed?: number;
+        error?: string;
+      }>({
+        type: 'REQUEST_ACOUSTIC_SYNC',
+        cues,
+      });
+
+      const result: AcousticSyncResult | null =
+        raw?.result ??
+        (typeof raw?.offsetSec === 'number' && typeof raw?.confidence === 'number'
+          ? {
+              offsetSec: raw.offsetSec,
+              confidence: raw.confidence,
+              matchedCues: raw.matchedCues ?? 0,
+              samplesUsed: raw.samplesUsed ?? 0,
+            }
+          : null);
+
+      if (result && result.confidence >= 0.4) {
+        const sign = result.offsetSec >= 0 ? '+' : '';
+        const confPct = Math.round(result.confidence * 100);
+        await this.setSubtitleOffset(
+          result.offsetSec,
+          `⚡ Synced ${sign}${result.offsetSec.toFixed(2)}s (${confPct}% conf)`
+        );
+      } else if (result && result.confidence < 0.4) {
+        const confPct = Math.round(result.confidence * 100);
+        this.showToast(
+          `Sync confidence too low (${confPct}%) — play ~10s of dialogue and retry.`
+        );
+      } else if (raw?.error) {
+        this.showToast(raw.error);
+      } else {
+        this.showToast('Arm audio with Alt+A and play ~10s of dialogue to auto-sync.');
+      }
+    } catch {
+      this.showToast('Auto-sync failed — arm audio with Alt+A and play ~10s of dialogue.');
+    } finally {
+      this.autoSyncInProgress = false;
+      this.autoSyncBtn.disabled = false;
+      this.autoSyncBtn.classList.remove('ks-syncing');
+    }
   }
 
   private updateSyncLabel() {
@@ -1048,7 +1325,8 @@ export class OverlayManager {
 
   private formatOffset(sec: number): string {
     const sign = sec > 0 ? '+' : '';
-    return `${sign}${sec.toFixed(1)}s`;
+    const needsHundredths = Math.abs(sec * 10 - Math.round(sec * 10)) > 0.01;
+    return `${sign}${sec.toFixed(needsHundredths ? 2 : 1)}s`;
   }
 
   private async emitVideoTimeSync(
@@ -1146,10 +1424,14 @@ export class OverlayManager {
       this.currentSubtitle = null;
       this.committedSubtitle = null;
       this.activeCuesForCurrentSub = [];
+      this.lastCueDifficulty = null;
+      this.lastRenderedTokens = [];
+      this.lastRenderedRows = [];
       if (!this.popoverEl.classList.contains('ks-open')) {
         this.activeRowRange = null;
       }
       this.subtitleBoxEl.classList.add('ks-empty');
+      this.subtitleBoxEl.classList.remove('ks-line-known-faded');
       this.subtitleBoxEl.innerHTML = '';
     }
   }
@@ -1159,11 +1441,18 @@ export class OverlayManager {
     const prevFurigana = this.settings.overlay.furiganaMode;
     const prevHighlightUnknown = this.settings.overlay.highlightUnknown;
     const prevHighlightLearning = this.settings.overlay.highlightLearning;
+    const prevHighlightLeeches = this.settings.overlay.highlightAnkiLeeches;
 
     this.settings = settings;
     if (!settings.enabled) {
       this.unmount();
       return;
+    }
+    if (
+      settings.overlay.toolbarCollapsed !== undefined &&
+      settings.overlay.toolbarCollapsed !== this.toolbarCollapsed
+    ) {
+      this.toggleToolbarCollapsed(settings.overlay.toolbarCollapsed, false);
     }
     this.applyOverlayStyles();
     this.updateFuriganaLabel();
@@ -1177,7 +1466,8 @@ export class OverlayManager {
       this.sidebarMode === 'browser' &&
       (prevFurigana !== settings.overlay.furiganaMode ||
         prevHighlightUnknown !== settings.overlay.highlightUnknown ||
-        prevHighlightLearning !== settings.overlay.highlightLearning)
+        prevHighlightLearning !== settings.overlay.highlightLearning ||
+        prevHighlightLeeches !== settings.overlay.highlightAnkiLeeches)
     ) {
       this.renderSubtitleBrowser();
     }
@@ -1378,7 +1668,11 @@ export class OverlayManager {
   private renderCurrentSubtitle() {
     if (!this.currentSubtitle || !this.currentSubtitle.text.trim()) {
       this.subtitleBoxEl.classList.add('ks-empty');
+      this.subtitleBoxEl.classList.remove('ks-line-known-faded');
       this.subtitleBoxEl.innerHTML = '';
+      this.lastCueDifficulty = null;
+      this.lastRenderedTokens = [];
+      this.lastRenderedRows = [];
       return;
     }
 
@@ -1389,12 +1683,15 @@ export class OverlayManager {
       .slice(-2);
 
     this.subtitleBoxEl.classList.remove('ks-empty');
+    this.subtitleBoxEl.classList.remove('ks-line-known-faded');
     this.subtitleBoxEl.innerHTML = '';
 
     const furiganaMode = this.settings.overlay.furiganaMode;
     const isTwoSpeakers = lines.length >= 2;
     const displayedCues = this.activeCuesForCurrentSub.slice(-lines.length);
     const allTokens: Token[] = [];
+    const renderedRows: Array<{ text: string; tokens: Token[]; cue?: SubtitleLine }> = [];
+    const rowBuilds: Array<{ rowEl: HTMLDivElement; difficulty: CueDifficulty }> = [];
 
     lines.forEach((lineText, rowIdx) => {
       const rowEl = document.createElement('div');
@@ -1421,7 +1718,10 @@ export class OverlayManager {
       if (!cachedMorphemes) {
         this.requestMeCabTokenization(lineText, this.currentSubtitle?.id);
       }
+      const rowDifficulty = analyzeCueDifficulty(tokens);
       allTokens.push(...tokens);
+      renderedRows.push({ text: lineText, tokens, cue: displayedCues[rowIdx] });
+      rowBuilds.push({ rowEl, difficulty: rowDifficulty });
 
       for (const token of tokens) {
         const span = document.createElement('span');
@@ -1440,9 +1740,28 @@ export class OverlayManager {
         ) {
           span.classList.add('ks-selected');
         }
+        const isOneTarget =
+          this.settings.overlay.highlightOneTarget &&
+          rowDifficulty.kind === '1T' &&
+          rowDifficulty.oneTargetToken !== undefined &&
+          token.isWord &&
+          token.status === 'unknown' &&
+          token.baseForm === rowDifficulty.oneTargetToken.baseForm;
+        const isLeech = Boolean(
+          this.settings.overlay.highlightAnkiLeeches && token.isWord && token.isLeech
+        );
+
+        if (isOneTarget) {
+          span.classList.add('ks-token-1t');
+        }
+        if (isLeech) {
+          span.classList.add('ks-token-leech');
+        }
         if (
-          (token.status === 'unknown' && !this.settings.overlay.highlightUnknown) ||
-          (token.status === 'learning' && !this.settings.overlay.highlightLearning)
+          !isOneTarget &&
+          !isLeech &&
+          ((token.status === 'unknown' && !this.settings.overlay.highlightUnknown) ||
+            (token.status === 'learning' && !this.settings.overlay.highlightLearning))
         ) {
           span.classList.add('ks-no-highlight');
         }
@@ -1500,6 +1819,27 @@ export class OverlayManager {
 
       this.subtitleBoxEl.appendChild(rowEl);
     });
+
+    const overallDifficulty = analyzeCueDifficulty(allTokens);
+    this.lastCueDifficulty = overallDifficulty;
+    this.lastRenderedTokens = allTokens;
+    this.lastRenderedRows = renderedRows;
+
+    if (this.settings.overlay.fadeKnownLines) {
+      if (overallDifficulty.kind === 'i+0') {
+        this.subtitleBoxEl.classList.add('ks-line-known-faded');
+      } else if (rowBuilds.length > 1) {
+        for (const { rowEl, difficulty } of rowBuilds) {
+          if (difficulty.kind === 'i+0') {
+            rowEl.classList.add('ks-line-known-faded');
+          }
+        }
+      }
+    }
+
+    if (this.subtextOpen) {
+      window.requestAnimationFrame(() => this.positionSubtextLens());
+    }
 
     this.prefetchSubtitleWords(allTokens);
   }
@@ -1792,6 +2132,71 @@ export class OverlayManager {
     return match ?? this.brandBtn;
   }
 
+  private async applyPopoverWordStatus(status: WordStatus) {
+    const token = this.activeToken;
+    const word = this.activePopoverWord;
+    if (!token || !word) return;
+    if (this.activePopoverStatus === status) return;
+
+    const entry = this.activePopoverEntry;
+    const reading = this.activePopoverReading;
+    const matchedAlias = this.activePopoverMatchedAlias;
+    const dictMeaning = entry?.senses[0]?.definitions.slice(0, 3).join('; ') ?? '';
+    const meaning = dictMeaning || token.mweMeaning || '';
+
+    // Optimistically update local vocabMap immediately so signed-out / offline never stalls UI
+    const now = Date.now();
+    const existing = this.vocabMap[word];
+    this.vocabMap[word] = {
+      ...existing,
+      word,
+      reading: reading || existing?.reading || '',
+      meaning: meaning || existing?.meaning || '',
+      status,
+      encounters: (existing?.encounters ?? 0) + 1,
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      updatedAt: now,
+    };
+
+    try {
+      const updated = await setWordStatus(word, status, { reading, meaning });
+      this.vocabMap[word] = updated;
+    } catch {
+      // Keep local in-memory update even if storage persistence fails
+    }
+
+    if (matchedAlias && matchedAlias !== word) {
+      const existingAlias = this.vocabMap[matchedAlias];
+      this.vocabMap[matchedAlias] = {
+        ...existingAlias,
+        word: matchedAlias,
+        reading: reading || existingAlias?.reading || '',
+        meaning: meaning || existingAlias?.meaning || '',
+        status,
+        encounters: (existingAlias?.encounters ?? 0) + 1,
+        firstSeenAt: existingAlias?.firstSeenAt ?? now,
+        updatedAt: now,
+      };
+      try {
+        const aliasUpdated = await setWordStatus(matchedAlias, status, { reading, meaning });
+        this.vocabMap[matchedAlias] = aliasUpdated;
+      } catch {
+        // Keep local in-memory update
+      }
+    }
+
+    this.activePopoverStatus = status;
+    this.renderCurrentSubtitle();
+    this.refreshBrowserLineStatuses();
+    if (
+      this.popoverEl.classList.contains('ks-open') &&
+      this.activeToken?.surface === token.surface
+    ) {
+      this.renderPopoverContent({ ...token, status }, entry, false);
+    }
+    this.showToast(`Marked「${word}」as ${status}`, 2200);
+  }
+
   private renderPopoverContent(token: Token, entry: DictionaryEntry | null, loading: boolean) {
     // Capture focus target inside popover before replacing innerHTML so keyboard focus is never dropped
     const activeEl = this.shadow.activeElement instanceof HTMLElement ? this.shadow.activeElement : null;
@@ -1804,6 +2209,8 @@ export class OverlayManager {
         restoreSelector = '[data-pop-audio="play"]';
       } else if (activeEl.hasAttribute('data-pop-close')) {
         restoreSelector = '[data-pop-close]';
+      } else if (activeEl.dataset.mine === 'ghost') {
+        restoreSelector = '[data-mine="ghost"]';
       } else if (activeEl.dataset.mine) {
         restoreSelector = '[data-mine="card"]';
       }
@@ -1817,10 +2224,33 @@ export class OverlayManager {
     const matchedVocab = findVocabEntry(lookupCandidates, reading || undefined, this.vocabMap);
     const currentStatus = matchedVocab?.entry.status ?? token.status;
 
+    this.activePopoverEntry = entry;
+    this.activePopoverWord = word;
+    this.activePopoverReading = reading;
+    this.activePopoverMatchedAlias =
+      matchedVocab && matchedVocab.baseForm !== word ? matchedVocab.baseForm : null;
+    this.activePopoverStatus = currentStatus;
+
+    const isLeech = Boolean(token.isLeech || matchedVocab?.entry.isLeech);
+    const ankiInterval = token.ankiInterval ?? matchedVocab?.entry.ankiInterval;
+    const ankiBadgeHtml = isLeech
+      ? `<span class="ks-badge ks-badge-leech">Anki Leech</span>`
+      : typeof ankiInterval === 'number' && ankiInterval > 0
+        ? `<span class="ks-badge ks-badge-anki">Anki · ${Math.round(ankiInterval)}d</span>`
+        : '';
+
     const badgesHtml = [
+      ankiBadgeHtml,
       ...(entry?.jlpt ?? []).map((j) => `<span class="ks-badge">${escapeHtml(j)}</span>`),
       entry?.isCommon ? `<span class="ks-badge common">Common</span>` : '',
     ].join('');
+
+    const mweBannerHtml = token.isMwe
+      ? `<div class="ks-pop-mwe">
+           <span class="ks-badge ks-badge-mwe">${escapeHtml(token.mweJlpt ? `Grammar · ${token.mweJlpt}` : 'Grammar')}</span>
+           ${token.mweMeaning ? `<span class="ks-pop-mwe-meaning">${escapeHtml(token.mweMeaning)}</span>` : ''}
+         </div>`
+      : '';
 
     let sensesHtml = '';
     if (loading) {
@@ -1835,11 +2265,14 @@ export class OverlayManager {
           </div>`
         )
         .join('');
+    } else if (token.isMwe && token.mweMeaning) {
+      sensesHtml = `<div class="ks-sense"><span class="ks-pos">grammar expression</span><div class="ks-def">${escapeHtml(token.mweMeaning)}</div></div>`;
     } else {
       sensesHtml = `<div class="ks-def ks-muted-msg">No dictionary entry found for “${escapeHtml(token.surface)}”.</div>`;
     }
 
     this.popoverEl.innerHTML = `
+      ${mweBannerHtml}
       <div class="ks-pop-header">
         <div>
           <div class="ks-pop-word">${escapeHtml(word)}</div>
@@ -1853,13 +2286,14 @@ export class OverlayManager {
       </div>
       <div class="ks-pop-senses" aria-live="polite">${sensesHtml}</div>
       <div class="ks-status-row" role="group" aria-label="Word mastery status">
-        <button type="button" class="ks-status-btn ${currentStatus === 'unknown' ? 'active-unknown' : ''}" data-set-status="unknown" aria-pressed="${currentStatus === 'unknown'}">Unknown</button>
-        <button type="button" class="ks-status-btn ${currentStatus === 'learning' ? 'active-learning' : ''}" data-set-status="learning" aria-pressed="${currentStatus === 'learning'}">Learning</button>
-        <button type="button" class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known" aria-pressed="${currentStatus === 'known'}">Known</button>
-        <button type="button" class="ks-status-btn ${currentStatus === 'ignored' ? 'active-ignored' : ''}" data-set-status="ignored" aria-pressed="${currentStatus === 'ignored'}">Ignored</button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known" aria-pressed="${currentStatus === 'known'}" title="Mark as Known (1)">Known<kbd class="ks-pop-kbd">1</kbd></button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'learning' ? 'active-learning' : ''}" data-set-status="learning" aria-pressed="${currentStatus === 'learning'}" title="Mark as Learning (2)">Learning<kbd class="ks-pop-kbd">2</kbd></button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'unknown' ? 'active-unknown' : ''}" data-set-status="unknown" aria-pressed="${currentStatus === 'unknown'}" title="Mark as Unknown (3)">Unknown<kbd class="ks-pop-kbd">3</kbd></button>
+        <button type="button" class="ks-status-btn ${currentStatus === 'ignored' ? 'active-ignored' : ''}" data-set-status="ignored" aria-pressed="${currentStatus === 'ignored'}" title="Ignore word (4)">Ignored<kbd class="ks-pop-kbd">4</kbd></button>
       </div>
       <div class="ks-pop-actions">
-        <button type="button" class="ks-btn ks-btn-primary" data-mine="card">${this.settings.anki.enabled ? 'Mine Card + Anki' : 'Mine Card'}</button>
+        <button type="button" class="ks-btn ks-btn-primary" data-mine="ghost" title="Ghost-mine straight to Anki without pausing (M)">${OVERLAY_ICONS.zap} Ghost Mine <kbd class="ks-pop-kbd">M</kbd></button>
+        <button type="button" class="ks-btn" data-mine="card" title="Open Card Creator modal">${this.settings.anki.enabled ? 'Edit Card' : 'Mine Card'}</button>
       </div>
     `;
 
@@ -1871,26 +2305,10 @@ export class OverlayManager {
     }
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-status]').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const status = btn.dataset.setStatus as WordStatus;
-        if (currentStatus === status) return;
-        const meaning = entry?.senses[0]?.definitions.slice(0, 3).join('; ') ?? '';
-        const updated = await setWordStatus(word, status, { reading, meaning });
-        this.vocabMap[word] = updated;
-        if (matchedVocab && matchedVocab.baseForm !== word) {
-          const aliasUpdated = await setWordStatus(matchedVocab.baseForm, status, { reading, meaning });
-          this.vocabMap[matchedVocab.baseForm] = aliasUpdated;
-        }
-        this.renderCurrentSubtitle();
-        this.refreshBrowserLineStatuses();
-        if (
-          this.popoverEl.classList.contains('ks-open') &&
-          this.activeToken?.surface === token.surface
-        ) {
-          this.renderPopoverContent({ ...token, status }, entry, false);
-        }
-        this.showToast(`Marked “${word}” as ${status}`);
+        void this.applyPopoverWordStatus(status);
       });
     });
 
@@ -1950,6 +2368,12 @@ export class OverlayManager {
       }
     });
 
+    const ghostBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-mine="ghost"]');
+    ghostBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.triggerGhostMineFromHotkey();
+    });
+
     const mineBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-mine="card"]');
     mineBtn?.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1957,17 +2381,19 @@ export class OverlayManager {
       mineBtn.textContent = this.settings.anki.openPreviewBeforeSaving ? 'Preparing…' : 'Mining…';
       await this.startMineWorkflow(token.surface, word, reading, entry);
       mineBtn.disabled = false;
-      mineBtn.textContent = this.settings.anki.enabled ? 'Mine Card + Anki' : 'Mine Card';
+      mineBtn.textContent = this.settings.anki.enabled ? 'Edit Card' : 'Mine Card';
     });
   }
 
-  private async captureVideoFrame(): Promise<{
+  private async captureVideoFrameWithOptions(options: {
+    format: ScreenshotFormat;
+    maxHeight: number;
+    quality: number;
+  }): Promise<{
     dataUrl?: string;
     format?: ScreenshotFormat;
     meta?: string;
   }> {
-    if (!this.settings.anki.includeScreenshot) return {};
-
     // Ensure we capture the currently connected, visible <video> (sites like Prime Video can swap <video> elements)
     let video = this.video;
     if (!video || !video.isConnected || video.getBoundingClientRect().width < 40) {
@@ -1990,11 +2416,7 @@ export class OverlayManager {
 
     const shot = await captureCleanVideoScreenshot(
       video,
-      {
-        format: this.settings.anki.screenshotFormat,
-        maxHeight: this.settings.anki.screenshotMaxHeight,
-        quality: this.settings.anki.screenshotQuality,
-      },
+      options,
       () => {
         for (const { el } of savedHostStyles) {
           el.style.setProperty('display', 'none', 'important');
@@ -2020,6 +2442,19 @@ export class OverlayManager {
       format: shot.format,
       meta: `${shot.width}×${shot.height} ${shot.format.toUpperCase()} (${shot.method === 'canvas' ? 'clean frame' : 'DRM video crop'})`,
     };
+  }
+
+  private async captureVideoFrame(): Promise<{
+    dataUrl?: string;
+    format?: ScreenshotFormat;
+    meta?: string;
+  }> {
+    if (!this.settings.anki.includeScreenshot) return {};
+    return this.captureVideoFrameWithOptions({
+      format: this.settings.anki.screenshotFormat,
+      maxHeight: this.settings.anki.screenshotMaxHeight,
+      quality: this.settings.anki.screenshotQuality,
+    });
   }
 
   private getSurroundingSubtitleContext(currentSentence: string): {
@@ -2113,6 +2548,519 @@ export class OverlayManager {
     return { durationMs: 4500 };
   }
 
+  private getAudioRangeForCue(cue?: SubtitleLine | null): {
+    startTimeSec?: number;
+    endTimeSec?: number;
+    durationMs: number;
+  } {
+    const targetCue = cue ?? this.currentSubtitle;
+    const subStart = targetCue?.videoTimeSec;
+    if (subStart !== undefined) {
+      const offset = targetCue?.source === 'file' ? this.subtitleOffsetSec : 0;
+      const startSec = Math.max(0, subStart + offset);
+      const rawEnd =
+        targetCue?.endTimeSec !== undefined && targetCue.endTimeSec > subStart
+          ? targetCue.endTimeSec + offset
+          : Math.max(startSec + 2.5, this.video?.currentTime ?? startSec + 2.5);
+      const endSec = Math.max(startSec + 0.5, rawEnd);
+      return {
+        startTimeSec: startSec,
+        endTimeSec: endSec,
+        durationMs: Math.min(15000, Math.max(1800, Math.round((endSec - startSec) * 1000) + 700)),
+      };
+    }
+    return { durationMs: 4500 };
+  }
+
+  private async triggerGhostMineFromHotkey(): Promise<void> {
+    // 1. If dictionary popover is open, mine that exact hovered/clicked word and close popover cleanly
+    if (this.popoverEl.classList.contains('ks-open') && this.activeToken) {
+      const token = this.activeToken;
+      const entry = this.activePopoverEntry;
+      const sentence =
+        this.activeRowSentence ??
+        this.currentSubtitle?.text.replace(/\n+/g, ' ').trim() ??
+        token.surface;
+      const audioRange = this.getActiveAudioRange();
+      this.closePopover();
+      await this.ghostMineTarget({ token, entry, sentence, audioRange });
+      return;
+    }
+
+    // 2. Otherwise mine from the active subtitle cue without pausing or opening any modal
+    if (!this.currentSubtitle || !this.currentSubtitle.text.trim()) {
+      this.showToast('No active subtitle line to ghost-mine.', 2200);
+      return;
+    }
+
+    const difficulty = this.lastCueDifficulty ?? analyzeCueDifficulty(this.lastRenderedTokens);
+    let targetToken: Token | undefined;
+    if (difficulty.kind === '1T' && difficulty.oneTargetToken) {
+      targetToken = difficulty.oneTargetToken;
+    } else {
+      targetToken = this.lastRenderedTokens.find((t) => t.isWord && t.status === 'unknown');
+    }
+
+    if (!targetToken) {
+      this.showToast('Line is already 100% known — hover a word + press M to mine it.', 2500);
+      return;
+    }
+
+    const matchingRow = this.lastRenderedRows.find((r) =>
+      r.tokens.some((t) => t.surface === targetToken.surface && t.baseForm === targetToken.baseForm)
+    );
+    const sentence =
+      matchingRow?.text ?? this.currentSubtitle.text.replace(/\n+/g, ' ').trim();
+    const audioRange = this.getAudioRangeForCue(matchingRow?.cue ?? this.currentSubtitle);
+
+    await this.ghostMineTarget({
+      token: targetToken,
+      entry: null,
+      sentence,
+      audioRange,
+    });
+  }
+
+  private async ghostMineTarget(opts: {
+    token: Token | null;
+    entry?: DictionaryEntry | null;
+    sentence: string;
+    audioRange: { startTimeSec?: number; endTimeSec?: number; durationMs: number };
+    extraNotes?: string;
+  }): Promise<void> {
+    const { token, sentence, audioRange, extraNotes } = opts;
+    const lockKey = token?.baseForm || token?.surface || sentence.slice(0, 24);
+    if (this.ghostMiningWords.has(lockKey)) return;
+    this.ghostMiningWords.add(lockKey);
+
+    const displayWord = opts.entry?.word || token?.baseForm || token?.surface || sentence.slice(0, 18);
+    this.showToast(`Ghost-mining「${displayWord}」…`, 4000);
+
+    try {
+      const cachedEntry =
+        opts.entry ??
+        (token
+          ? this.entryCache.get(token.baseForm) ??
+            this.entryCache.get(token.surface) ??
+            lookupLocal(token.baseForm) ??
+            lookupLocal(token.surface)
+          : null);
+
+      const needDictLookup = Boolean(token && !cachedEntry);
+      const wantScreenshot = this.settings.anki.includeScreenshot;
+      const wantAudio = this.settings.anki.includeAudio;
+      const wantTranslation =
+        this.settings.anki.autoTranslate && this.settings.anki.translationProvider !== 'off';
+
+      const [shotRes, audioRes, dictRes, transRes] = await Promise.allSettled([
+        wantScreenshot ? this.captureVideoFrame() : Promise.resolve({}),
+        wantAudio
+          ? safeSendMessage<{ audioBase64?: string; mimeType?: string; durationSec?: number }>({
+              type: 'REQUEST_RECENT_AUDIO',
+              durationMs: audioRange.durationMs,
+              startTimeSec: audioRange.startTimeSec,
+              endTimeSec: audioRange.endTimeSec,
+            })
+          : Promise.resolve(undefined),
+        needDictLookup && token
+          ? safeSendMessage<{ entry?: DictionaryEntry | null }>({
+              type: 'LOOKUP_WORD',
+              word: token.baseForm,
+              surface: token.surface,
+            })
+          : Promise.resolve({ entry: cachedEntry }),
+        wantTranslation
+          ? this.fetchSentenceTranslation(sentence, displayWord)
+          : Promise.resolve({ translation: '', providerUsed: 'off' }),
+      ]);
+
+      const shot =
+        shotRes.status === 'fulfilled'
+          ? (shotRes.value as { dataUrl?: string; format?: ScreenshotFormat })
+          : {};
+      const audio = audioRes.status === 'fulfilled' ? audioRes.value : undefined;
+      const dictEntry =
+        dictRes.status === 'fulfilled' ? (dictRes.value?.entry ?? cachedEntry) : cachedEntry;
+      const translation =
+        transRes.status === 'fulfilled' ? transRes.value?.translation?.trim() ?? '' : '';
+
+      if (dictEntry && token) {
+        this.entryCache.set(token.baseForm, dictEntry);
+        if (dictEntry.reading) {
+          this.readingCache[token.baseForm] = dictEntry.reading;
+          this.readingCache[token.surface] = dictEntry.reading;
+        }
+      }
+
+      const resolvedWord = dictEntry?.word || token?.baseForm || token?.surface || sentence.slice(0, 32);
+      const resolvedReading = dictEntry?.reading || token?.reading || '';
+      const dictMeaning = dictEntry?.senses
+        .slice(0, 3)
+        .map((s) => s.definitions.slice(0, 3).join('; '))
+        .join('\n');
+      const resolvedMeaning =
+        token?.isMwe && token.mweMeaning
+          ? dictMeaning
+            ? `${token.mweMeaning}\n${dictMeaning}`
+            : token.mweMeaning
+          : dictMeaning || '(No definition)';
+
+      const now = Date.now();
+      const card: MinedCard = {
+        id: `ghost_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        word: resolvedWord,
+        surfaceWord: token?.surface ?? resolvedWord,
+        reading: resolvedReading,
+        meaning: resolvedMeaning,
+        sentence,
+        translation: translation || undefined,
+        notes: extraNotes?.trim() || undefined,
+        cardType: this.settings.anki.cardType,
+        sourceTitle: this.adapter.getMediaTitle(),
+        sourceUrl: window.location.href,
+        hasScreenshot: Boolean(shot.dataUrl),
+        screenshotDataUrl: shot.dataUrl,
+        screenshotFormat: shot.format,
+        hasAudio: Boolean(audio?.audioBase64),
+        audioBase64: audio?.audioBase64,
+        audioMimeType: audio?.mimeType,
+        createdAt: now,
+      };
+
+      // Update local vocabMap immediately so the subtitle re-renders live without waiting
+      const existing = this.vocabMap[card.word];
+      this.vocabMap[card.word] = {
+        ...existing,
+        word: card.word,
+        reading: card.reading || existing?.reading || '',
+        meaning: card.meaning || existing?.meaning || '',
+        status: 'learning',
+        encounters: (existing?.encounters ?? 0) + 1,
+        firstSeenAt: existing?.firstSeenAt ?? now,
+        updatedAt: now,
+      };
+      if (token && token.baseForm !== card.word) {
+        const aliasExisting = this.vocabMap[token.baseForm];
+        this.vocabMap[token.baseForm] = {
+          ...aliasExisting,
+          word: token.baseForm,
+          reading: card.reading || aliasExisting?.reading || '',
+          meaning: card.meaning || aliasExisting?.meaning || '',
+          status: 'learning',
+          encounters: (aliasExisting?.encounters ?? 0) + 1,
+          firstSeenAt: aliasExisting?.firstSeenAt ?? now,
+          updatedAt: now,
+        };
+      }
+      this.renderCurrentSubtitle();
+      this.refreshBrowserLineStatuses();
+
+      // Persist word status locally-first (IndexedDB + Cloud if signed in) in parallel with Anki ghost-mine
+      void setWordStatus(card.word, 'learning', {
+        reading: card.reading,
+        meaning: card.meaning,
+      }).catch(() => {});
+
+      const rawResp = await safeSendMessage<{
+        ok?: boolean;
+        result?: {
+          sent: boolean;
+          queued: boolean;
+          upgraded?: boolean;
+          outboxCount?: number;
+          error?: string;
+        };
+        sent?: boolean;
+        queued?: boolean;
+        upgraded?: boolean;
+        outboxCount?: number;
+        error?: string;
+      }>({
+        type: 'ANKI_GHOST_MINE',
+        card,
+        autoUpgradeDuplicate: this.settings.anki.autoUpgradeDuplicates,
+      });
+
+      const res = rawResp?.result ?? rawResp;
+      if (res?.sent && res.upgraded) {
+        this.showToast(`↑ Upgraded Anki note「${card.word}」`, 2500);
+      } else if (res?.sent) {
+        this.showToast(`⚡ Ghost-mined「${card.word}」→ Anki`, 2500);
+      } else if (res?.queued) {
+        const count = typeof res.outboxCount === 'number' ? res.outboxCount : 1;
+        this.showToast(`📥 Queued「${card.word}」for Anki (${count} waiting)`, 2500);
+      } else if (!this.settings.anki.enabled) {
+        this.showToast(`Marked「${card.word}」learning (enable Anki in Settings to export)`, 2500);
+      } else {
+        const errMsg = res?.error || rawResp?.error || 'Could not reach AnkiConnect';
+        this.showToast(`Anki mine failed for「${card.word}」: ${errMsg}`, 2500);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ghost-mine failed';
+      this.showToast(`Ghost-mine failed: ${msg}`, 2500);
+    } finally {
+      this.ghostMiningWords.delete(lockKey);
+    }
+  }
+
+  private positionSubtextLens() {
+    if (!this.subtextOpen) return;
+    const subRect = this.subtitleBoxEl.getBoundingClientRect();
+    if (subRect.height > 0 && subRect.top > 0) {
+      const bottomPx = Math.max(84, window.innerHeight - subRect.top + 14);
+      const maxH = Math.max(200, Math.min(440, subRect.top - 78));
+      this.subtextEl.style.bottom = `${bottomPx}px`;
+      this.subtextEl.style.maxHeight = `${maxH}px`;
+    } else {
+      this.subtextEl.style.bottom = '';
+      this.subtextEl.style.maxHeight = '';
+    }
+  }
+
+  private closeSubtextLens() {
+    if (!this.subtextOpen) return;
+    this.subtextOpen = false;
+    this.subtextRequestSeq++;
+    this.subtextEl.classList.remove('ks-open');
+    this.lastSubtextState = null;
+    if (document.fullscreenElement) {
+      this.resetFullscreenIdleTimer();
+    }
+  }
+
+  private async openSubtextLens() {
+    let sentence = '';
+    let targetToken: Token | null = null;
+    let audioRange = this.getAudioRangeForCue(this.currentSubtitle);
+
+    if (this.popoverEl.classList.contains('ks-open') && this.activeToken) {
+      targetToken = this.activeToken;
+      sentence =
+        this.activeRowSentence ??
+        this.currentSubtitle?.text.replace(/\n+/g, ' ').trim() ??
+        targetToken.surface;
+      audioRange = this.getActiveAudioRange();
+      this.closePopover();
+    } else if (this.currentSubtitle?.text.trim()) {
+      sentence = this.currentSubtitle.text.replace(/\n+/g, ' ').trim();
+      const diff = this.lastCueDifficulty ?? analyzeCueDifficulty(this.lastRenderedTokens);
+      targetToken =
+        diff.oneTargetToken ??
+        diff.unknownTokens[0] ??
+        diff.learningTokens[0] ??
+        this.lastRenderedTokens.find((t) => t.isWord && t.status !== 'ignored') ??
+        null;
+    } else if (this.subtitleHistory.length > 0) {
+      const recent = this.subtitleHistory[0];
+      sentence = recent.text.replace(/\n+/g, ' ').trim();
+      audioRange = this.getAudioRangeForCue(recent);
+    }
+
+    if (!sentence) {
+      this.showToast('No active subtitle line to analyze.', 2200);
+      return;
+    }
+
+    const reqSeq = ++this.subtextRequestSeq;
+    this.subtextOpen = true;
+    this.toolbarEl.classList.remove('ks-toolbar-idle');
+    this.lastSubtextState = { sentence, targetToken, analysis: null, audioRange };
+    this.subtextEl.classList.toggle('ks-sidebar-open', this.sidebarEl.classList.contains('ks-open'));
+    this.subtextEl.classList.add('ks-open');
+    this.renderSubtextLens({ loading: true, sentence });
+    this.positionSubtextLens();
+
+    const { contextBefore, contextAfter } = this.getSurroundingSubtitleContext(sentence);
+    const showTitle = this.adapter.getMediaTitle();
+
+    let screenshotDataUrl: string | undefined;
+    try {
+      const shot = await this.captureVideoFrameWithOptions({
+        format: 'webp',
+        maxHeight: 720,
+        quality: 0.82,
+      });
+      screenshotDataUrl = shot.dataUrl;
+    } catch {
+      // Screenshot is optional — proceed with text context
+    }
+
+    if (reqSeq !== this.subtextRequestSeq || !this.subtextOpen) return;
+
+    try {
+      const raw = await safeSendMessage<{
+        ok?: boolean;
+        analysis?: SubtextAnalysis;
+        whoToWhom?: string;
+        registerShift?: string;
+        whyItStings?: string;
+        literalVsActual?: string;
+        providerUsed?: string;
+        model?: string;
+        cached?: boolean;
+        error?: string;
+      }>({
+        type: 'ANALYZE_SUBTEXT',
+        sentence,
+        targetWord: targetToken?.baseForm,
+        contextBefore,
+        contextAfter,
+        showTitle,
+        screenshotDataUrl,
+      });
+
+      if (reqSeq !== this.subtextRequestSeq || !this.subtextOpen) return;
+
+      const analysis: SubtextAnalysis | null =
+        raw?.analysis ??
+        (raw && (raw.whoToWhom || raw.registerShift || raw.whyItStings)
+          ? {
+              whoToWhom: raw.whoToWhom ?? '',
+              registerShift: raw.registerShift ?? '',
+              whyItStings: raw.whyItStings ?? '',
+              literalVsActual: raw.literalVsActual,
+              providerUsed: raw.providerUsed,
+              model: raw.model,
+              cached: raw.cached,
+            }
+          : null);
+
+      if (analysis && (analysis.whoToWhom || analysis.registerShift || analysis.whyItStings)) {
+        this.lastSubtextState = { sentence, targetToken, analysis, audioRange };
+        this.renderSubtextLens({ loading: false, sentence, analysis, targetToken });
+        window.requestAnimationFrame(() => this.positionSubtextLens());
+      } else {
+        const errMsg =
+          raw?.error ||
+          'Sign in to KotoStream Cloud or add an OpenRouter API key in Settings to use Subtext Lens.';
+        this.renderSubtextLens({ loading: false, sentence, error: errMsg });
+        window.requestAnimationFrame(() => this.positionSubtextLens());
+      }
+    } catch (err) {
+      if (reqSeq !== this.subtextRequestSeq || !this.subtextOpen) return;
+      const errMsg = err instanceof Error ? err.message : 'Failed to analyze scene subtext.';
+      this.renderSubtextLens({ loading: false, sentence, error: errMsg });
+      window.requestAnimationFrame(() => this.positionSubtextLens());
+    }
+  }
+
+  private renderSubtextLens(state: {
+    loading: boolean;
+    sentence: string;
+    analysis?: SubtextAnalysis;
+    targetToken?: Token | null;
+    error?: string;
+  }) {
+    const headerHtml = `
+      <div class="ks-subtext-header">
+        <div class="ks-subtext-title">${OVERLAY_ICONS.subtext}<span>Subtext Lens</span></div>
+        <div class="ks-subtext-header-right">
+          <kbd class="ks-pop-kbd">X</kbd>
+          <button type="button" class="ks-btn ks-btn-icon" data-subtext-close aria-label="Close Subtext Lens" title="Close (X / Esc)">${OVERLAY_ICONS.close}</button>
+        </div>
+      </div>
+      <div class="ks-subtext-quote">${escapeHtml(state.sentence)}</div>
+    `;
+
+    if (state.loading) {
+      this.subtextEl.innerHTML = `
+        ${headerHtml}
+        <div class="ks-subtext-body">
+          <div class="ks-subtext-loading" aria-live="polite">
+            <div class="ks-subtext-loading-label">${OVERLAY_ICONS.sparkles} Analyzing scene subtext…</div>
+            <div class="ks-shimmer-line"></div>
+            <div class="ks-shimmer-line mid"></div>
+            <div class="ks-shimmer-line short"></div>
+          </div>
+        </div>
+      `;
+    } else if (state.error || !state.analysis) {
+      this.subtextEl.innerHTML = `
+        ${headerHtml}
+        <div class="ks-subtext-body">
+          <div class="ks-subtext-error">${escapeHtml(state.error ?? 'Could not analyze subtext.')}</div>
+        </div>
+        <div class="ks-subtext-footer">
+          <span class="ks-subtext-meta">Press X or Esc to dismiss</span>
+          <button type="button" class="ks-btn" data-subtext-retry>Retry</button>
+        </div>
+      `;
+    } else {
+      const a = state.analysis;
+      const metaParts = [
+        a.cached ? 'Cached' : '',
+        a.model ? a.model.split('/').pop() ?? a.model : '',
+      ].filter(Boolean);
+      const targetHint = state.targetToken?.baseForm
+        ? `「${state.targetToken.baseForm}」`
+        : '';
+
+      this.subtextEl.innerHTML = `
+        ${headerHtml}
+        <div class="ks-subtext-body">
+          <div class="ks-subtext-section">
+            <div class="ks-subtext-label">Who → Whom</div>
+            <div class="ks-subtext-value">${escapeHtml(a.whoToWhom || '—')}</div>
+          </div>
+          <div class="ks-subtext-section">
+            <div class="ks-subtext-label">Register &amp; Tone</div>
+            <div class="ks-subtext-value">${escapeHtml(a.registerShift || '—')}</div>
+          </div>
+          <div class="ks-subtext-section">
+            <div class="ks-subtext-label">Why It Stings</div>
+            <div class="ks-subtext-value">${escapeHtml(a.whyItStings || '—')}</div>
+          </div>
+          ${
+            a.literalVsActual
+              ? `<div class="ks-subtext-section">
+                   <div class="ks-subtext-label">Literal vs Actual</div>
+                   <div class="ks-subtext-value">${escapeHtml(a.literalVsActual)}</div>
+                 </div>`
+              : ''
+          }
+        </div>
+        <div class="ks-subtext-footer">
+          <span class="ks-subtext-meta">${escapeHtml(metaParts.join(' · ') || 'Scene nuance')}</span>
+          <button type="button" class="ks-btn ks-btn-primary" data-subtext-mine>${OVERLAY_ICONS.zap} Mine ${escapeHtml(targetHint)} with Subtext → Anki</button>
+        </div>
+      `;
+    }
+
+    const closeBtn = this.subtextEl.querySelector<HTMLButtonElement>('[data-subtext-close]');
+    closeBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeSubtextLens();
+    });
+
+    const retryBtn = this.subtextEl.querySelector<HTMLButtonElement>('[data-subtext-retry]');
+    retryBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.openSubtextLens();
+    });
+
+    const mineSubtextBtn = this.subtextEl.querySelector<HTMLButtonElement>('[data-subtext-mine]');
+    mineSubtextBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const ctx = this.lastSubtextState;
+      if (!ctx?.analysis) return;
+      const a = ctx.analysis;
+      const noteLines = [
+        `Who → Whom: ${a.whoToWhom}`,
+        `Register & Tone: ${a.registerShift}`,
+        `Why It Stings: ${a.whyItStings}`,
+        ...(a.literalVsActual ? [`Literal vs Actual: ${a.literalVsActual}`] : []),
+      ];
+      this.closeSubtextLens();
+      void this.ghostMineTarget({
+        token: ctx.targetToken,
+        entry: null,
+        sentence: ctx.sentence,
+        audioRange: ctx.audioRange,
+        extraNotes: noteLines.join('\n'),
+      });
+    });
+  }
+
   private async startMineWorkflow(
     surfaceWord: string,
     word: string,
@@ -2132,7 +3080,9 @@ export class OverlayManager {
         entry?.senses
           .slice(0, 3)
           .map((s) => s.definitions.slice(0, 3).join('; '))
-          .join('\n') || '(No definition)';
+          .join('\n') ||
+        this.activeToken?.mweMeaning ||
+        '(No definition)';
 
       const returnFocusEl = this.popoverTriggerEl;
       this.cardReturnMeta = this.popoverTriggerMeta;
@@ -2151,6 +3101,10 @@ export class OverlayManager {
       this.popoverEl.classList.remove('ks-open');
       this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
       this.activeToken = null;
+      this.activePopoverEntry = null;
+      this.activePopoverWord = null;
+      this.activePopoverReading = '';
+      this.activePopoverMatchedAlias = null;
       this.activePopoverCueId = null;
       this.popoverTriggerEl = null;
       this.popoverTriggerMeta = null;
@@ -2226,31 +3180,70 @@ export class OverlayManager {
   }
 
   private async commitCardDraft(d: CardDraft) {
-    const card = await addMinedCard({
-      word: d.word.trim() || d.surfaceWord,
-      surfaceWord: d.surfaceWord,
-      reading: d.reading.trim(),
-      meaning: d.meaning.trim() || '(No definition)',
-      sentence: d.sentence.trim(),
-      translation: d.translation.trim() || undefined,
-      notes: d.notes.trim() || undefined,
-      cardType: d.cardType,
-      sourceTitle: d.sourceTitle.trim() || this.adapter.getMediaTitle(),
-      sourceUrl: d.sourceUrl,
-      screenshotDataUrl: d.screenshotDataUrl,
-      screenshotFormat: d.screenshotFormat,
-      audioBase64: d.audioBase64,
-      audioMimeType: d.audioMimeType,
-    });
+    const cleanWord = d.word.trim() || d.surfaceWord;
+    const cleanReading = d.reading.trim();
+    const cleanMeaning = d.meaning.trim() || '(No definition)';
+    const now = Date.now();
+
+    let card: MinedCard;
+    let savedToCloud = false;
+    try {
+      card = await addMinedCard({
+        word: cleanWord,
+        surfaceWord: d.surfaceWord,
+        reading: cleanReading,
+        meaning: cleanMeaning,
+        sentence: d.sentence.trim(),
+        translation: d.translation.trim() || undefined,
+        notes: d.notes.trim() || undefined,
+        cardType: d.cardType,
+        sourceTitle: d.sourceTitle.trim() || this.adapter.getMediaTitle(),
+        sourceUrl: d.sourceUrl,
+        screenshotDataUrl: d.screenshotDataUrl,
+        screenshotFormat: d.screenshotFormat,
+        audioBase64: d.audioBase64,
+        audioMimeType: d.audioMimeType,
+      });
+      savedToCloud = true;
+    } catch (err) {
+      if (!this.settings.anki.enabled) {
+        throw err;
+      }
+      card = {
+        id: `local_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        word: cleanWord,
+        surfaceWord: d.surfaceWord,
+        reading: cleanReading,
+        meaning: cleanMeaning,
+        sentence: d.sentence.trim(),
+        translation: d.translation.trim() || undefined,
+        notes: d.notes.trim() || undefined,
+        cardType: d.cardType,
+        sourceTitle: d.sourceTitle.trim() || this.adapter.getMediaTitle(),
+        sourceUrl: d.sourceUrl,
+        hasScreenshot: Boolean(d.screenshotDataUrl),
+        screenshotDataUrl: d.screenshotDataUrl,
+        screenshotFormat: d.screenshotFormat,
+        hasAudio: Boolean(d.audioBase64),
+        audioBase64: d.audioBase64,
+        audioMimeType: d.audioMimeType,
+        createdAt: now,
+      };
+      void setWordStatus(card.word, 'learning', {
+        reading: card.reading,
+        meaning: card.meaning,
+      }).catch(() => {});
+    }
 
     this.vocabMap[card.word] = {
+      ...this.vocabMap[card.word],
       word: card.word,
       reading: card.reading,
       meaning: card.meaning,
       status: 'learning',
       encounters: (this.vocabMap[card.word]?.encounters ?? 0) + 1,
-      firstSeenAt: this.vocabMap[card.word]?.firstSeenAt ?? Date.now(),
-      updatedAt: Date.now(),
+      firstSeenAt: this.vocabMap[card.word]?.firstSeenAt ?? now,
+      updatedAt: now,
     };
     this.renderCurrentSubtitle();
     this.refreshBrowserLineStatuses();
@@ -2258,11 +3251,17 @@ export class OverlayManager {
     if (this.settings.anki.enabled) {
       try {
         const noteId = await exportCardToAnki(card, this.settings.anki);
-        await markCardSentToAnki(card.id, noteId);
+        if (savedToCloud) {
+          await markCardSentToAnki(card.id, noteId);
+        }
         this.showToast(`Created “${card.word}” → Exported to Anki!`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'AnkiConnect unavailable';
-        this.showToast(`Saved to history (Anki failed: ${msg})`);
+        this.showToast(
+          savedToCloud
+            ? `Saved to history (Anki failed: ${msg})`
+            : `Anki export failed: ${msg}`
+        );
       }
     } else {
       this.showToast(`Saved “${card.word}” to Mined Cards!`);
@@ -2319,6 +3318,10 @@ export class OverlayManager {
     this.popoverEl.classList.remove('ks-open');
     this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
     this.activeToken = null;
+    this.activePopoverEntry = null;
+    this.activePopoverWord = null;
+    this.activePopoverReading = '';
+    this.activePopoverMatchedAlias = null;
     this.activePopoverCueId = null;
     this.popoverTriggerEl = null;
     this.popoverTriggerMeta = null;
@@ -2330,6 +3333,9 @@ export class OverlayManager {
         this.resolveFocusReturnTarget(triggerEl, triggerMeta)?.focus();
       }
       this.resumeVideoIfPausedByOverlay();
+      if (document.fullscreenElement) {
+        this.resetFullscreenIdleTimer();
+      }
     }
   }
 
@@ -2612,9 +3618,16 @@ export class OverlayManager {
       ) {
         span.classList.add('ks-selected');
       }
+      const isLeech = Boolean(
+        this.settings.overlay.highlightAnkiLeeches && token.isWord && token.isLeech
+      );
+      if (isLeech) {
+        span.classList.add('ks-token-leech');
+      }
       if (
-        (token.status === 'unknown' && !this.settings.overlay.highlightUnknown) ||
-        (token.status === 'learning' && !this.settings.overlay.highlightLearning)
+        !isLeech &&
+        ((token.status === 'unknown' && !this.settings.overlay.highlightUnknown) ||
+          (token.status === 'learning' && !this.settings.overlay.highlightLearning))
       ) {
         span.classList.add('ks-no-highlight');
       }
@@ -2886,13 +3899,13 @@ export class OverlayManager {
     this.toastEl.classList.remove('ks-visible');
   }
 
-  public showToast(message: string) {
+  public showToast(message: string, durationMs = 3000) {
     if (!this.settings.enabled) return;
     this.toastEl.textContent = message;
     this.toastEl.classList.add('ks-visible');
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('ks-visible');
-    }, 3000);
+    }, durationMs);
   }
 }

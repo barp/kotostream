@@ -1,15 +1,23 @@
 import { ConvexError, v } from 'convex/values';
-import { internal } from './_generated/api';
+import { api, internal } from './_generated/api';
 import { action } from './_generated/server';
 import {
+  buildSubtextSystemPrompt,
+  buildSubtextUserMessageContent,
   buildTranslationSystemPrompt,
   buildTranslationUserPrompt,
   cleanLlmTranslation,
+  computeSubtextCacheKey,
   computeTranslationCacheKey,
+  parseSubtextJson,
+  sanitizeScreenshotDataUrl,
 } from './lib/aiHelpers';
 import { resolveConfiguredTranslationModel } from './lib/plans';
 
 const MAX_SENTENCE_CHARS = 500;
+const MAX_CONTEXT_LINE_CHARS = 300;
+const MAX_SHOW_TITLE_CHARS = 200;
+const MAX_TARGET_WORD_CHARS = 100;
 
 export interface TranslateSentenceResult {
   translation: string;
@@ -17,6 +25,26 @@ export interface TranslateSentenceResult {
   model: string;
   cached: boolean;
   remaining: number;
+}
+
+export interface AnalyzeSubtextResult {
+  whoToWhom: string;
+  registerShift: string;
+  whyItStings: string;
+  literalVsActual?: string;
+  providerUsed: 'kotostream_cloud' | 'none';
+  model: string;
+  cached: boolean;
+  remaining?: number;
+}
+
+function capContextLines(lines: string[] | undefined, maxCount: number, fromEnd: boolean): string[] | undefined {
+  if (!lines || lines.length === 0) return undefined;
+  const cleaned = lines
+    .map((l) => l.trim().slice(0, MAX_CONTEXT_LINE_CHARS))
+    .filter(Boolean);
+  if (cleaned.length === 0) return undefined;
+  return fromEnd ? cleaned.slice(-maxCount) : cleaned.slice(0, maxCount);
 }
 
 export const translateSentence = action({
@@ -46,23 +74,15 @@ export const translateSentence = action({
     }
 
     const targetLang = (args.targetLang?.trim() || 'en').slice(0, 16);
-
-    // 1. Atomically enforce rate limit + monthly quota
-    const quota = await ctx.runMutation(internal.internal.consumeTranslationQuota, {
-      tokenIdentifier: identity.tokenIdentifier,
-      email: identity.email,
-      name: identity.name,
-    });
-
     const model = resolveConfiguredTranslationModel(process.env.TRANSLATION_MODEL);
     const translationCtx = {
-      targetWord: args.targetWord,
-      contextBefore: args.contextBefore,
-      contextAfter: args.contextAfter,
-      showTitle: args.showTitle,
+      targetWord: args.targetWord?.trim().slice(0, MAX_TARGET_WORD_CHARS) || undefined,
+      contextBefore: capContextLines(args.contextBefore, 3, true),
+      contextAfter: capContextLines(args.contextAfter, 1, false),
+      showTitle: args.showTitle?.trim().slice(0, MAX_SHOW_TITLE_CHARS) || undefined,
     };
 
-    // 2. Check shared translation cache first
+    // 1. Check shared translation cache BEFORE consuming quota
     const cacheKey = await computeTranslationCacheKey({
       sentence: cleanedSentence,
       targetLang,
@@ -73,14 +93,22 @@ export const translateSentence = action({
     const cachedDoc = await ctx.runQuery(internal.internal.getCachedTranslation, { cacheKey });
     if (cachedDoc) {
       await ctx.runMutation(internal.internal.touchCachedTranslation, { id: cachedDoc._id });
+      const account = await ctx.runQuery(api.account.getMe, {});
       return {
         translation: cachedDoc.translation,
         providerUsed: 'kotostream_cloud',
         model: cachedDoc.model,
         cached: true,
-        remaining: quota.remaining,
+        remaining: account?.usage?.translationsRemaining ?? 0,
       };
     }
+
+    // 2. Cache miss: atomically enforce rate limit + monthly quota
+    const quota = await ctx.runMutation(internal.internal.consumeTranslationQuota, {
+      tokenIdentifier: identity.tokenIdentifier,
+      email: identity.email,
+      name: identity.name,
+    });
 
     // 3. Call OpenRouter using the server-side API key
     const apiKey = process.env.OPENROUTER_API_KEY?.trim();
@@ -151,6 +179,172 @@ export const translateSentence = action({
       throw new ConvexError({
         code: 'UPSTREAM_ERROR',
         message: err instanceof Error ? err.message : 'Translation request failed.',
+      });
+    }
+  },
+});
+
+export const analyzeSubtext = action({
+  args: {
+    sentence: v.string(),
+    targetWord: v.optional(v.string()),
+    contextBefore: v.optional(v.array(v.string())),
+    contextAfter: v.optional(v.array(v.string())),
+    showTitle: v.optional(v.string()),
+    screenshotDataUrl: v.optional(v.string()),
+    targetLang: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<AnalyzeSubtextResult> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      throw new ConvexError({ code: 'UNAUTHORIZED', message: 'Sign in to use KotoStream Cloud Subtext Lens.' });
+    }
+
+    const cleanedSentence = args.sentence.trim();
+    if (!cleanedSentence) {
+      return {
+        whoToWhom: '',
+        registerShift: '',
+        whyItStings: '',
+        providerUsed: 'none',
+        model: '',
+        cached: false,
+      };
+    }
+    if (cleanedSentence.length > MAX_SENTENCE_CHARS) {
+      throw new ConvexError({
+        code: 'INVALID_INPUT',
+        message: `Sentence exceeds maximum length of ${MAX_SENTENCE_CHARS} characters.`,
+      });
+    }
+
+    const targetLang = (args.targetLang?.trim() || 'en').slice(0, 16);
+    const model = resolveConfiguredTranslationModel(process.env.TRANSLATION_MODEL);
+    const subtextCtx = {
+      targetWord: args.targetWord?.trim().slice(0, MAX_TARGET_WORD_CHARS) || undefined,
+      contextBefore: capContextLines(args.contextBefore, 3, true),
+      contextAfter: capContextLines(args.contextAfter, 2, false),
+      showTitle: args.showTitle?.trim().slice(0, MAX_SHOW_TITLE_CHARS) || undefined,
+    };
+    const safeScreenshot = sanitizeScreenshotDataUrl(args.screenshotDataUrl);
+
+    // 1. Check shared cache FIRST using a dedicated `subtext:v1:` key BEFORE burning quota
+    const cacheKey = await computeSubtextCacheKey({
+      sentence: cleanedSentence,
+      targetLang,
+      model,
+      ctx: subtextCtx,
+      screenshotDataUrl: safeScreenshot,
+    });
+
+    const cachedDoc = await ctx.runQuery(internal.internal.getCachedTranslation, { cacheKey });
+    if (cachedDoc) {
+      const parsedCached = parseSubtextJson(cachedDoc.translation);
+      if (parsedCached.whoToWhom || parsedCached.registerShift || parsedCached.whyItStings) {
+        await ctx.runMutation(internal.internal.touchCachedTranslation, { id: cachedDoc._id });
+        return {
+          whoToWhom: parsedCached.whoToWhom,
+          registerShift: parsedCached.registerShift,
+          whyItStings: parsedCached.whyItStings,
+          ...(parsedCached.literalVsActual ? { literalVsActual: parsedCached.literalVsActual } : {}),
+          providerUsed: 'kotostream_cloud',
+          model: cachedDoc.model,
+          cached: true,
+        };
+      }
+    }
+
+    // 2. Cache miss: enforce rate limit + monthly quota
+    const quota = await ctx.runMutation(internal.internal.consumeTranslationQuota, {
+      tokenIdentifier: identity.tokenIdentifier,
+      email: identity.email,
+      name: identity.name,
+    });
+
+    const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+    if (!apiKey) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'SERVER_MISCONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured on the Convex deployment.',
+      });
+    }
+
+    const requestOpenRouter = async (screenshot?: string): Promise<Response> => {
+      const payload: Record<string, unknown> = {
+        model,
+        temperature: 0.3,
+        max_tokens: 420,
+        messages: [
+          { role: 'system', content: buildSubtextSystemPrompt(targetLang) },
+          { role: 'user', content: buildSubtextUserMessageContent(cleanedSentence, subtextCtx, screenshot) },
+        ],
+      };
+
+      if (model.includes('gemini-2.5-flash')) {
+        payload.reasoning = { effort: 'none' };
+      }
+
+      return fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'KotoStream Cloud',
+        },
+        body: JSON.stringify(payload),
+      });
+    };
+
+    try {
+      let res = await requestOpenRouter(safeScreenshot);
+
+      // If a configured model rejects image_url input, gracefully retry text-only
+      if (!res.ok && safeScreenshot && (res.status === 400 || res.status === 404 || res.status === 422)) {
+        res = await requestOpenRouter(undefined);
+      }
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`OpenRouter subtext error (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = json.choices?.[0]?.message?.content ?? '';
+      const parsed = parseSubtextJson(raw);
+
+      if (parsed.whoToWhom || parsed.registerShift || parsed.whyItStings) {
+        await ctx.runMutation(internal.internal.putCachedTranslation, {
+          cacheKey,
+          translation: JSON.stringify(parsed),
+          model,
+          targetLang,
+        });
+      }
+
+      return {
+        whoToWhom: parsed.whoToWhom,
+        registerShift: parsed.registerShift,
+        whyItStings: parsed.whyItStings,
+        ...(parsed.literalVsActual ? { literalVsActual: parsed.literalVsActual } : {}),
+        providerUsed: 'kotostream_cloud',
+        model,
+        cached: false,
+        remaining: quota.remaining,
+      };
+    } catch (err) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'UPSTREAM_ERROR',
+        message: err instanceof Error ? err.message : 'Subtext analysis request failed.',
       });
     }
   },

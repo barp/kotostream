@@ -245,6 +245,15 @@ async function init() {
       void getVocabMap().then((v) => overlay.updateVocabMap(v));
       sendResponse({ ok: true });
       return false;
+    } else if (message.type === 'ARM_AUDIO_SHORTCUT') {
+      if (!isEnabled) {
+        sendResponse({ ok: false });
+        return false;
+      }
+      tryMount();
+      overlay.showToast('🎙 48 kHz audio buffer armed — play dialogue for clips & auto-sync!', 2500);
+      sendResponse({ ok: true });
+      return false;
     }
     return false;
   });

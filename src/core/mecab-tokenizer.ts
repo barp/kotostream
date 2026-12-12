@@ -1,7 +1,15 @@
 import type { Token, VocabEntry, WordStatus } from '../types';
 import { deconjugate } from './deconjugator';
 import { hasLocalExact, lookupLocal, PARTICLE_SET } from './dictionary';
-import { containsKanji, enumerateParticleChains, EXPRESSION_PARTICLES, findVocabEntry, isJapaneseWord } from './tokenizer';
+import { mergeMweTokens } from './mwe';
+import {
+  buildReadingIndex,
+  containsKanji,
+  enumerateParticleChains,
+  EXPRESSION_PARTICLES,
+  findVocabEntry,
+  isJapaneseWord,
+} from './tokenizer';
 
 export interface KuromojiMorpheme {
   surface_form: string;
@@ -37,16 +45,7 @@ export function buildTokensFromMorphemes(
   readingCache: Record<string, string> = {},
   verifiedCompounds: ReadonlySet<string> = new Set()
 ): Token[] {
-  // Fast reading -> VocabEntry index for kanji/hiragana equivalence (できる <-> 出来る)
-  const readingIndex = new Map<string, VocabEntry>();
-  const rank = (s: WordStatus) => (s === 'known' ? 3 : s === 'learning' ? 2 : s === 'unknown' ? 1 : 0);
-  for (const entry of Object.values(vocabMap)) {
-    if (!entry.reading) continue;
-    const prev = readingIndex.get(entry.reading);
-    if (!prev || rank(entry.status) > rank(prev.status)) {
-      readingIndex.set(entry.reading, entry);
-    }
-  }
+  const readingIndex = buildReadingIndex(vocabMap);
 
   const isVerifiedCompound = (word: string): boolean => {
     if (
@@ -149,11 +148,14 @@ export function buildTokensFromMorphemes(
         const nextBasic = next.basic_form && next.basic_form !== '*' ? next.basic_form : next.surface_form;
 
         // Auxiliary verbs (た, だ, たら, ない, ねえ, ます, う, よう, たい, ぬ, ん)
-        // Do NOT attach sentence-final copulas (だろ/でしょ/です/だ after 基本形) onto a finished verb
+        // Do NOT attach sentence-final copulas (だろ/でしょ/です/だ after 基本形) onto a finished verb,
+        // and do NOT attach ざる when it starts the grammar pattern ざるを得ない.
         const isSentenceCopula =
           SEPARATE_COPULA_SURFACES.has(next.surface_form) &&
           !(next.surface_form === 'だ' && lastForm !== '基本形' && !lastSurface.endsWith('ば'));
-        const isAuxiliary = next.pos === '助動詞' && !isSentenceCopula;
+        const isZaruWoEnai =
+          next.surface_form === 'ざる' && morphemes[i + 2]?.surface_form === 'を';
+        const isAuxiliary = next.pos === '助動詞' && !isSentenceCopula && !isZaruWoEnai;
 
         // Verb suffixes & non-independent verbs (られ, れ, させ, せ, ちまお, ちゃっ, いる, てる, しまう, おく)
         const isAttachedVerb =
@@ -335,7 +337,7 @@ export function buildTokensFromMorphemes(
     finalUnits.push(cur);
   }
 
-  return finalUnits.map((u) => {
+  const tokens: Token[] = finalUnits.map((u) => {
     if (!u.isWord) {
       return {
         surface: u.surface,
@@ -382,7 +384,7 @@ export function buildTokensFromMorphemes(
       status = 'ignored';
     }
 
-    return {
+    const token: Token = {
       surface: u.surface,
       baseForm,
       reading: hasKanji ? displayReading : undefined,
@@ -390,5 +392,10 @@ export function buildTokensFromMorphemes(
       hasKanji,
       status,
     };
+    if (vocabHit?.isLeech) token.isLeech = true;
+    if (vocabHit?.ankiInterval !== undefined) token.ankiInterval = vocabHit.ankiInterval;
+    return token;
   });
+
+  return mergeMweTokens(tokens, vocabMap, readingIndex);
 }

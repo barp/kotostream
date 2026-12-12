@@ -1,6 +1,14 @@
-import type { AppSettings } from '../types';
+import type { AppSettings, SubtextAnalysis } from '../types';
 import { api } from '../../convex/_generated/api';
-import { getAuthenticatedConvexHttpClient } from '../core/convex-auth';
+import {
+  buildSubtextSystemPrompt,
+  buildSubtextUserMessageContent,
+  parseSubtextJson,
+  sanitizeScreenshotDataUrl,
+} from '../../convex/lib/aiHelpers';
+import { getAuthenticatedConvexHttpClient, getStoredConvexAuth } from '../core/convex-auth';
+
+export { parseSubtextJson };
 
 export interface TranslationResult {
   translation: string;
@@ -12,6 +20,10 @@ export interface TranslationContext {
   contextBefore?: string[];
   contextAfter?: string[];
   showTitle?: string;
+}
+
+export interface SubtextContext extends TranslationContext {
+  screenshotDataUrl?: string;
 }
 
 /**
@@ -178,4 +190,130 @@ async function translateWithOpenRouter(
   }
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
   return cleanLlmTranslation(json.choices?.[0]?.message?.content ?? '');
+}
+
+/**
+ * Analyzes the pragmatic subtext, speaker/listener dynamics, and register shifts
+ * of a Japanese line using surrounding dialogue and an optional video frame.
+ * Prefers KotoStream Cloud (Convex `translate:analyzeSubtext`) when signed in,
+ * falling back cleanly to direct BYOK OpenRouter when an API key is configured.
+ */
+export async function analyzeSubtext(
+  sentence: string,
+  settings: AppSettings,
+  ctx: SubtextContext = {}
+): Promise<SubtextAnalysis> {
+  const cleaned = sentence.trim();
+  if (!cleaned) {
+    return { whoToWhom: '', registerShift: '', whyItStings: '', providerUsed: 'none' };
+  }
+
+  const targetLang = settings.anki.translationTargetLang || 'en';
+  const safeScreenshot = sanitizeScreenshotDataUrl(ctx.screenshotDataUrl);
+  const openRouterApiKey = settings.stt.apiKey.trim();
+
+  // 1. Prefer KotoStream Cloud Convex action whenever signed in
+  const storedAuth = await getStoredConvexAuth();
+  if (storedAuth?.sessionToken) {
+    const convexClient = await getAuthenticatedConvexHttpClient();
+    if (convexClient) {
+      try {
+        const res = await convexClient.action(api.translate.analyzeSubtext, {
+          sentence: cleaned,
+          targetLang,
+          targetWord: ctx.targetWord,
+          contextBefore: ctx.contextBefore,
+          contextAfter: ctx.contextAfter,
+          showTitle: ctx.showTitle,
+          screenshotDataUrl: safeScreenshot,
+        });
+        if (res && (res.whoToWhom || res.registerShift || res.whyItStings)) {
+          return {
+            whoToWhom: res.whoToWhom,
+            registerShift: res.registerShift,
+            whyItStings: res.whyItStings,
+            ...(res.literalVsActual ? { literalVsActual: res.literalVsActual } : {}),
+            providerUsed: res.providerUsed || 'kotostream_cloud',
+            model: res.model,
+            cached: res.cached,
+          };
+        }
+      } catch (err) {
+        if (!openRouterApiKey) {
+          throw err;
+        }
+        // Fall through to BYOK OpenRouter when the user has their own API key configured
+      }
+    }
+  }
+
+  // 2. Fall back to direct OpenRouter multimodal call when user has their own OpenRouter key
+  if (settings.stt.provider === 'openrouter' && openRouterApiKey) {
+    const model = settings.anki.translationModel?.trim() || 'openai/gpt-4.1-mini';
+    return analyzeSubtextWithOpenRouter(openRouterApiKey, cleaned, targetLang, model, ctx, safeScreenshot);
+  }
+
+  throw new Error('Sign in to KotoStream Cloud or configure an OpenRouter API key in Settings to use Subtext Lens.');
+}
+
+async function analyzeSubtextWithOpenRouter(
+  apiKey: string,
+  sentence: string,
+  targetLang: string,
+  model: string,
+  ctx: TranslationContext,
+  screenshotDataUrl?: string
+): Promise<SubtextAnalysis> {
+  const resolvedModel = model.trim() || 'openai/gpt-4.1-mini';
+
+  const sendRequest = async (screenshot?: string): Promise<Response> => {
+    const payload: Record<string, unknown> = {
+      model: resolvedModel,
+      temperature: 0.3,
+      max_tokens: 420,
+      messages: [
+        { role: 'system', content: buildSubtextSystemPrompt(targetLang) },
+        { role: 'user', content: buildSubtextUserMessageContent(sentence, ctx, screenshot) },
+      ],
+    };
+
+    if (resolvedModel.includes('gemini-2.5-flash')) {
+      payload.reasoning = { effort: 'none' };
+    }
+
+    return fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'X-Title': 'KotoStream',
+      },
+      body: JSON.stringify(payload),
+    });
+  };
+
+  let res = await sendRequest(screenshotDataUrl);
+
+  // If the chosen BYOK model does not accept image_url content, retry once text-only
+  if (!res.ok && screenshotDataUrl && (res.status === 400 || res.status === 404 || res.status === 422)) {
+    res = await sendRequest(undefined);
+  }
+
+  if (!res.ok) {
+    throw new Error(`OpenRouter subtext error: ${res.status}`);
+  }
+
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const raw = json.choices?.[0]?.message?.content ?? '';
+  const parsed = parseSubtextJson(raw);
+
+  return {
+    whoToWhom: parsed.whoToWhom,
+    registerShift: parsed.registerShift,
+    whyItStings: parsed.whyItStings,
+    ...(parsed.literalVsActual ? { literalVsActual: parsed.literalVsActual } : {}),
+    providerUsed: 'openrouter',
+    model: resolvedModel,
+    cached: false,
+  };
 }

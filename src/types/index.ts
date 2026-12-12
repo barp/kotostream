@@ -37,6 +37,14 @@ export interface OverlaySettings {
   backgroundOpacity: number;
   highlightUnknown: boolean;
   highlightLearning: boolean;
+  /** Softly fade i+0 lines (all tokens known) so eyes stay on the video */
+  fadeKnownLines: boolean;
+  /** Subtle amber highlight when a subtitle cue has exactly 1 unknown target (1T) */
+  highlightOneTarget: boolean;
+  /** Highlight words that recently lapsed / are leeches in Anki */
+  highlightAnkiLeeches: boolean;
+  /** Persist collapsed state of the floating toolbar */
+  toolbarCollapsed?: boolean;
 }
 
 /**
@@ -75,6 +83,14 @@ export interface AnkiSettings {
   translationProvider: TranslationProvider;
   translationModel: string;
   translationTargetLang: string;
+  /** Upgrade existing duplicate notes in Anki with screenshot/audio/sentence instead of failing */
+  autoUpgradeDuplicates: boolean;
+  /** Pull card maturity and leech/lapse status back from AnkiConnect into vocabEntries */
+  twoWaySyncEnabled: boolean;
+  /** Anki interval (days) at or above which a card auto-graduates to Known */
+  matureIntervalDays: number;
+  /** Lapse count threshold at or above which a card is flagged as a Leech */
+  leechLapseThreshold: number;
   fieldMapping: AnkiFieldMapping;
 }
 
@@ -140,6 +156,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     backgroundOpacity: 0.78,
     highlightUnknown: true,
     highlightLearning: true,
+    fadeKnownLines: false,
+    highlightOneTarget: true,
+    highlightAnkiLeeches: true,
+    toolbarCollapsed: false,
   },
   anki: {
     enabled: false,
@@ -161,6 +181,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     translationProvider: 'openrouter',
     translationModel: 'openai/gpt-4.1-mini',
     translationTargetLang: 'en',
+    autoUpgradeDuplicates: true,
+    twoWaySyncEnabled: true,
+    matureIntervalDays: 21,
+    leechLapseThreshold: 2,
     fieldMapping: {
       targetWord: 'Target Word',
       reading: 'Reading',
@@ -200,6 +224,16 @@ export interface Token {
   isWord: boolean;
   hasKanji: boolean;
   status: WordStatus;
+  /** True when this token represents a matched multi-word expression or grammar pattern */
+  isMwe?: boolean;
+  /** Concise gloss for matched MWE / grammar patterns */
+  mweMeaning?: string;
+  /** Optional JLPT level tag (e.g. 'N2', 'N1') for matched MWE patterns */
+  mweJlpt?: string;
+  /** True when the word is flagged as a recent Anki lapse / leech */
+  isLeech?: boolean;
+  /** Current Anki interval in days (from two-way AnkiConnect sync) */
+  ankiInterval?: number;
 }
 
 export interface SpeakerSegment {
@@ -233,6 +267,54 @@ export interface VocabEntry {
   encounters: number;
   firstSeenAt: number;
   updatedAt: number;
+  /** Latest known Anki interval in days (from two-way AnkiConnect sync) */
+  ankiInterval?: number;
+  /** Total Anki lapses for this word */
+  ankiLapses?: number;
+  /** True when card is currently a leech or in relearning after a lapse */
+  isLeech?: boolean;
+  /** Timestamp of last AnkiConnect sync for this entry */
+  ankiSyncedAt?: number;
+}
+
+export interface SubtextAnalysis {
+  whoToWhom: string;
+  registerShift: string;
+  whyItStings: string;
+  literalVsActual?: string;
+  providerUsed?: string;
+  model?: string;
+  cached?: boolean;
+}
+
+export interface PendingAnkiCard {
+  id: string;
+  card: MinedCard;
+  createdAt: number;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface AnkiSyncSummary {
+  syncedAt: number;
+  cardsScanned: number;
+  graduatedKnown: number;
+  markedLearning: number;
+  leechesDetected: number;
+  flushedOutbox: number;
+  error?: string;
+}
+
+export interface RmsFrameSample {
+  videoTimeSec: number;
+  rms: number;
+}
+
+export interface AcousticSyncResult {
+  offsetSec: number;
+  confidence: number;
+  matchedCues: number;
+  samplesUsed: number;
 }
 
 export interface MinedCard {
@@ -422,4 +504,23 @@ export type ExtensionMessage =
     }
   | { type: 'CARDS_MARK_ANKI_SENT'; cardId: string; ankiNoteId?: number }
   | { type: 'CARDS_DELETE'; cardId: string }
-  | { type: 'CARDS_UPDATED' };
+  | { type: 'CARDS_UPDATED' }
+  | {
+      type: 'ANALYZE_SUBTEXT';
+      sentence: string;
+      targetWord?: string;
+      contextBefore?: string[];
+      contextAfter?: string[];
+      showTitle?: string;
+      screenshotDataUrl?: string;
+    }
+  | { type: 'OFFSCREEN_GET_RMS_HISTORY'; windowSec?: number }
+  | {
+      type: 'REQUEST_ACOUSTIC_SYNC';
+      cues: Array<{ startSec: number; endSec: number }>;
+    }
+  | { type: 'ANKI_SYNC_NOW' }
+  | { type: 'ANKI_FLUSH_OUTBOX' }
+  | { type: 'ANKI_GET_OUTBOX_COUNT' }
+  | { type: 'ANKI_GHOST_MINE'; card: MinedCard; autoUpgradeDuplicate?: boolean }
+  | { type: 'ARM_AUDIO_SHORTCUT' };
