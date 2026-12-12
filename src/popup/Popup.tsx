@@ -5,7 +5,9 @@ import type {
   ExtensionMessage,
   JimakuEntry,
   JimakuFile,
+  PodcastEpisodeSummary,
 } from '../types';
+import { base64ToUint8 } from '../core/audio-dsp';
 import { getMinedCardCount, getSettings, getVocabStats, saveSettings, saveSubtitleTrack } from '../core/storage';
 import { parseMediaTitle } from '../core/title-parser';
 import { parseSubtitleFile } from '../core/subtitle-parser';
@@ -116,6 +118,103 @@ function parseFlushOutboxResponse(res: unknown): {
   return { flushed, remaining, error };
 }
 
+interface PopupLocalAudio {
+  base64: string;
+  mimeType: string;
+  codec?: 'opus' | 'wav';
+  durationSec?: number;
+  title?: string;
+  fileName?: string;
+}
+
+function extractPopupLocalAudio(raw: unknown): PopupLocalAudio | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const base64 =
+    typeof obj.base64 === 'string' && obj.base64.trim()
+      ? obj.base64.trim()
+      : typeof obj.audioBase64 === 'string' && obj.audioBase64.trim()
+        ? obj.audioBase64.trim()
+        : '';
+  if (!base64) return null;
+  const mimeType =
+    typeof obj.mimeType === 'string' && obj.mimeType.trim()
+      ? obj.mimeType.trim()
+      : typeof obj.audioMimeType === 'string' && obj.audioMimeType.trim()
+        ? obj.audioMimeType.trim()
+        : 'audio/wav';
+  const codec = obj.codec === 'opus' || obj.codec === 'wav' ? obj.codec : undefined;
+  return {
+    base64,
+    mimeType,
+    codec,
+    durationSec:
+      typeof obj.durationSec === 'number' && Number.isFinite(obj.durationSec)
+        ? obj.durationSec
+        : undefined,
+    title: typeof obj.title === 'string' ? obj.title : undefined,
+    fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+  };
+}
+
+function downloadPopupLocalAudio(audio: PopupLocalAudio, fallbackTitle = 'kotostream-anki-booster-72h'): string {
+  const isOgg = audio.codec === 'opus' || /ogg|opus/i.test(audio.mimeType);
+  const ext = isOgg ? 'ogg' : 'wav';
+  const safeBase = (audio.fileName || audio.title || fallbackTitle)
+    .toLowerCase()
+    .replace(/\.(ogg|wav|opus)$/i, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'kotostream-anki-booster-72h';
+  const fileName =
+    audio.fileName && /\.(ogg|wav|opus)$/i.test(audio.fileName)
+      ? audio.fileName
+      : `${safeBase}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+
+  const decoded = base64ToUint8(audio.base64);
+  if (!decoded || decoded.length === 0) {
+    throw new Error('Audio payload was empty.');
+  }
+  const copy = new Uint8Array(decoded.length);
+  copy.set(decoded);
+  const mime = audio.mimeType || (isOgg ? 'audio/ogg;codecs=opus' : 'audio/wav');
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return fileName;
+}
+
+function parseBoosterResponse(res: unknown): {
+  episode?: PodcastEpisodeSummary;
+  localOnly?: boolean;
+  audio?: PopupLocalAudio;
+  title?: string;
+  error?: string;
+} {
+  if (!res || typeof res !== 'object') {
+    return { error: 'Could not reach background service.' };
+  }
+  const obj = res as Record<string, unknown>;
+  const episode =
+    obj.episode && typeof obj.episode === 'object' && typeof (obj.episode as Record<string, unknown>).id === 'string'
+      ? (obj.episode as PodcastEpisodeSummary)
+      : undefined;
+  const localOnly = Boolean(obj.localOnly);
+  const audio =
+    extractPopupLocalAudio(obj.audio) ??
+    (localOnly ? extractPopupLocalAudio(obj) : null) ??
+    undefined;
+  const title = typeof obj.title === 'string' ? obj.title : audio?.title;
+  const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
+  return { episode, localOnly, audio, title, error };
+}
+
 export const Popup: React.FC = () => {
   const [tabId, setTabId] = useState<number | undefined>();
   const [tabUrl, setTabUrl] = useState<string>('');
@@ -150,6 +249,8 @@ export const Popup: React.FC = () => {
   const [outboxCount, setOutboxCount] = useState(0);
   const [flushingOutbox, setFlushingOutbox] = useState(false);
   const [outboxError, setOutboxError] = useState('');
+  const [buildingBooster, setBuildingBooster] = useState(false);
+  const [boosterFeedback, setBoosterFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const jimakuReqSeqRef = React.useRef(0);
 
   const handleSaveJimakuKeyInline = async (e: React.FormEvent) => {
@@ -384,6 +485,14 @@ export const Popup: React.FC = () => {
         setCaptureTabId(capRes.activeTabId ?? ('tabId' in capRes.state ? capRes.state.tabId : null));
       }
 
+      const activeTabUrl = activeTab?.url ?? '';
+      const activeTabRestricted =
+        !activeTabUrl ||
+        activeTabUrl.startsWith('chrome://') ||
+        activeTabUrl.startsWith('chrome-extension://') ||
+        activeTabUrl.startsWith('edge://') ||
+        activeTabUrl.startsWith('about:');
+
       if (loadedSettings.enabled) {
         await detectMediaForTab(
           activeTab?.id,
@@ -391,6 +500,43 @@ export const Popup: React.FC = () => {
           activeTab?.title,
           loadedSettings.subtitles.jimakuApiKey
         );
+
+        // Auto-arm 48 kHz DRM-safe sentence audio buffer automatically on popup open
+        // (opening the popup grants Chrome activeTab permission, so zero manual clicks needed!)
+        const currentStatus = capRes?.state?.status ?? 'idle';
+        const currentTab = capRes?.activeTabId ?? (capRes?.state && 'tabId' in capRes.state ? capRes.state.tabId : null);
+        const alreadyActiveHere =
+          currentTab === activeTab?.id &&
+          (currentStatus === 'buffering' ||
+            currentStatus === 'listening' ||
+            currentStatus === 'transcribing' ||
+            currentStatus === 'prescanning');
+        const activeOnOtherTab =
+          currentTab !== null &&
+          currentTab !== activeTab?.id &&
+          currentStatus !== 'idle' &&
+          currentStatus !== 'error';
+
+        if (
+          !cancelled &&
+          loadedSettings.anki.includeAudio &&
+          activeTab?.id &&
+          !activeTabRestricted &&
+          !alreadyActiveHere &&
+          !activeOnOtherTab
+        ) {
+          const autoBuf = (await chrome.runtime
+            .sendMessage({
+              type: 'START_AUDIO_BUFFER',
+              tabId: activeTab.id,
+              silent: true,
+            } satisfies ExtensionMessage)
+            .catch(() => undefined)) as CaptureState | undefined;
+          if (!cancelled && autoBuf?.status && autoBuf.status !== 'idle' && autoBuf.status !== 'error') {
+            setCaptureState(autoBuf);
+            setCaptureTabId(activeTab.id);
+          }
+        }
       }
     };
 
@@ -686,6 +832,47 @@ export const Popup: React.FC = () => {
       setOutboxError('Anki is closed — open Anki with AnkiConnect and try again.');
     } finally {
       setFlushingOutbox(false);
+    }
+  };
+
+  const handleBuildAnkiBooster = async () => {
+    if (buildingBooster) return;
+    setBuildingBooster(true);
+    setBoosterFeedback(null);
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        setBoosterFeedback({ type: 'error', text: 'Extension runtime unavailable.' });
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'PODCAST_PUBLISH_ANKI_BOOSTER',
+        hoursBack: 72,
+      } satisfies ExtensionMessage);
+      const parsed = parseBoosterResponse(res);
+      if (parsed.episode) {
+        setBoosterFeedback({
+          type: 'success',
+          text: `Published to KotoFM RSS (${formatSecClock(parsed.episode.durationSec)} · ${parsed.episode.lineCount} lines)`,
+        });
+      } else if (parsed.localOnly && parsed.audio) {
+        const fileName = downloadPopupLocalAudio(parsed.audio, parsed.title);
+        setBoosterFeedback({
+          type: 'success',
+          text: `Downloaded ${fileName}`,
+        });
+      } else {
+        setBoosterFeedback({
+          type: 'error',
+          text: parsed.error || 'No mined audio clips from the last 72h yet.',
+        });
+      }
+    } catch (err) {
+      setBoosterFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to build Anki Booster Mix.',
+      });
+    } finally {
+      setBuildingBooster(false);
     }
   };
 
@@ -1164,6 +1351,97 @@ export const Popup: React.FC = () => {
                 width: `${(stats.learning / Math.max(1, stats.known + stats.learning)) * 100}%`,
               }}
             />
+          </div>
+        )}
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px',
+          padding: '8px 10px',
+          borderRadius: '12px',
+          background: 'var(--ks-surface)',
+          border: '1px solid var(--ks-border)',
+          boxShadow: 'var(--ks-specular)',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+            <span
+              className="nav-tile-icon"
+              style={{ width: '26px', height: '26px', borderRadius: '8px' }}
+              aria-hidden="true"
+            >
+              <VolumeIcon size={13} />
+            </span>
+            <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+              <span
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--ks-text)',
+                  lineHeight: 1.2,
+                }}
+              >
+                Anki Booster Mix
+              </span>
+              <span
+                style={{
+                  fontSize: '10.5px',
+                  color: 'var(--ks-text-muted)',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                72h mined + leeches · KotoFM / local audio
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-subtle-accent btn-xs"
+            disabled={buildingBooster}
+            onClick={() => void handleBuildAnkiBooster()}
+            title="Build a 72h Anki Booster commute audio mix (publishes to KotoFM RSS when signed in, or downloads locally)"
+            style={{ minHeight: '26px', padding: '4px 10px', fontSize: '11px' }}
+          >
+            {buildingBooster ? 'Building…' : 'Build Mix'}
+          </button>
+        </div>
+        {boosterFeedback && (
+          <div
+            role={boosterFeedback.type === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            style={{
+              fontSize: '10.5px',
+              lineHeight: 1.35,
+              padding: '5px 8px',
+              borderRadius: '7px',
+              background:
+                boosterFeedback.type === 'success' ? 'var(--ks-known-bg)' : 'var(--ks-danger-bg)',
+              border: `1px solid ${
+                boosterFeedback.type === 'success'
+                  ? 'var(--ks-known-border)'
+                  : 'var(--ks-danger-border)'
+              }`,
+              color:
+                boosterFeedback.type === 'success'
+                  ? 'var(--ks-known-text)'
+                  : 'var(--ks-danger-text)',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {boosterFeedback.text}
           </div>
         )}
       </div>

@@ -45,6 +45,10 @@ export interface OverlaySettings {
   highlightAnkiLeeches: boolean;
   /** Persist collapsed state of the floating toolbar */
   toolbarCollapsed?: boolean;
+  /** Show live % Known & 1T radar badges on Netflix & YouTube browse grids */
+  showBrowseRadar: boolean;
+  /** Default the dictionary popover to i+0 Japanese-only monolingual glosses */
+  monolingualGlossDefault: boolean;
 }
 
 /**
@@ -160,6 +164,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     highlightOneTarget: true,
     highlightAnkiLeeches: true,
     toolbarCollapsed: false,
+    showBrowseRadar: true,
+    monolingualGlossDefault: false,
   },
   anki: {
     enabled: false,
@@ -214,7 +220,85 @@ export interface DictionaryEntry {
   senses: DictionarySense[];
   jlpt?: string[];
   isCommon?: boolean;
-  source: 'local' | 'jisho';
+  source: 'local' | 'yomitan' | 'jisho';
+  dictionaryName?: string;
+}
+
+export interface YomitanDictMeta {
+  id: string;
+  title: string;
+  revision: string;
+  entryCount: number;
+  importedAt: number;
+}
+
+export interface FlashbackMemory {
+  id: string;
+  word: string;
+  reading: string;
+  sentence: string;
+  translation?: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  screenshotUrl?: string;
+  screenshotDataUrl?: string;
+  audioUrl?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  createdAt: number;
+}
+
+export interface MonolingualGloss {
+  word: string;
+  glossJp: string;
+  exampleJp?: string;
+  knownBand?: string;
+  providerUsed?: string;
+  model?: string;
+  cached?: boolean;
+}
+
+export interface EpisodeProfile {
+  mediaKey: string;
+  title: string;
+  titleNorm: string;
+  platform: 'netflix' | 'youtube' | 'prime' | 'other';
+  totalWords: number;
+  cueCount: number;
+  /** Non-expressive lemma frequency histogram (zero subtitle text) */
+  lemmas: Record<string, number>;
+  /** Deduplicated lemma sets per cue for fast client-side 1T calculation */
+  cueLemmaLists: string[][];
+  updatedAt: number;
+}
+
+export interface EpisodeRadarScore {
+  mediaKey: string;
+  title: string;
+  knownPercent: number;
+  oneTargetCount: number;
+  unknownUniqueCount: number;
+  totalWords: number;
+  cueCount: number;
+}
+
+export interface PodcastEpisodeSummary {
+  id: string;
+  kind: 'condensed' | 'anki_booster';
+  title: string;
+  showTitle: string;
+  durationSec: number;
+  lineCount: number;
+  bytes: number;
+  mimeType: string;
+  audioUrl?: string;
+  createdAt: number;
+}
+
+export interface PodcastFeedInfo {
+  token: string;
+  rssUrl: string;
+  episodes: PodcastEpisodeSummary[];
 }
 
 export interface Token {
@@ -364,7 +448,7 @@ export type CaptureState =
 
 export type ExtensionMessage =
   | { type: 'START_CAPTURE'; tabId?: number }
-  | { type: 'START_AUDIO_BUFFER'; tabId?: number }
+  | { type: 'START_AUDIO_BUFFER'; tabId?: number; silent?: boolean }
   | { type: 'STOP_CAPTURE'; tabId?: number }
   | { type: 'GET_CAPTURE_STATE'; tabId?: number }
   | { type: 'CAPTURE_STATE_CHANGED'; state: CaptureState; tabId?: number }
@@ -523,4 +607,32 @@ export type ExtensionMessage =
   | { type: 'ANKI_FLUSH_OUTBOX' }
   | { type: 'ANKI_GET_OUTBOX_COUNT' }
   | { type: 'ANKI_GHOST_MINE'; card: MinedCard; autoUpgradeDuplicate?: boolean }
-  | { type: 'ARM_AUDIO_SHORTCUT' };
+  | { type: 'ARM_AUDIO_SHORTCUT' }
+  | { type: 'GET_FLASHBACKS'; word: string; excludeSourceUrl?: string }
+  | {
+      type: 'GENERATE_MONOLINGUAL_GLOSS';
+      word: string;
+      reading?: string;
+      sentence: string;
+      knownSample?: string[];
+      knownCount?: number;
+    }
+  | { type: 'YOMITAN_LIST_DICTS' }
+  | { type: 'YOMITAN_DELETE_DICT'; dictId: string }
+  | { type: 'UPSERT_EPISODE_PROFILE'; profile: EpisodeProfile }
+  | { type: 'QUERY_EPISODE_PROFILES'; mediaKeys?: string[]; titleNorms?: string[] }
+  | {
+      type: 'OFFSCREEN_EXPORT_CONDENSED_AUDIO';
+      cues: Array<{ startSec: number; endSec: number }>;
+      title?: string;
+    }
+  | { type: 'PODCAST_GET_FEED' }
+  | { type: 'PODCAST_ROTATE_TOKEN' }
+  | {
+      type: 'PODCAST_PUBLISH_CONDENSED';
+      title: string;
+      showTitle: string;
+      cues: Array<{ startSec: number; endSec: number }>;
+    }
+  | { type: 'PODCAST_PUBLISH_ANKI_BOOSTER'; title?: string; hoursBack?: number }
+  | { type: 'PODCAST_DELETE_EPISODE'; episodeId: string };

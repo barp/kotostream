@@ -1,11 +1,13 @@
-import type { PendingAnkiCard, VocabEntry } from '../types';
+import type { EpisodeProfile, FlashbackMemory, PendingAnkiCard, VocabEntry } from '../types';
 
 const DB_NAME = 'kotostream_local_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_VOCAB = 'vocab';
 const STORE_ANKI_OUTBOX = 'ankiOutbox';
 const STORE_SYNC_META = 'syncMeta';
+const STORE_FLASHBACKS = 'flashbacks';
+const STORE_EPISODE_PROFILES = 'episodeProfiles';
 
 interface SyncMetaRecord {
   key: string;
@@ -16,6 +18,8 @@ interface SyncMetaRecord {
 const memVocab = new Map<string, VocabEntry>();
 const memOutbox = new Map<string, PendingAnkiCard>();
 const memMeta = new Map<string, unknown>();
+const memFlashbacks = new Map<string, FlashbackMemory>();
+const memEpisodeProfiles = new Map<string, EpisodeProfile>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let idbDisabled = false;
@@ -58,6 +62,27 @@ function openDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_SYNC_META)) {
           db.createObjectStore(STORE_SYNC_META, { keyPath: 'key' });
+        }
+        let flashbackStore: IDBObjectStore;
+        if (!db.objectStoreNames.contains(STORE_FLASHBACKS)) {
+          flashbackStore = db.createObjectStore(STORE_FLASHBACKS, { keyPath: 'id' });
+        } else {
+          flashbackStore = request.transaction!.objectStore(STORE_FLASHBACKS);
+        }
+        if (!flashbackStore.indexNames.contains('by_word')) {
+          flashbackStore.createIndex('by_word', 'word', { unique: false });
+        }
+        if (!flashbackStore.indexNames.contains('by_created')) {
+          flashbackStore.createIndex('by_created', 'createdAt', { unique: false });
+        }
+        let episodeProfileStore: IDBObjectStore;
+        if (!db.objectStoreNames.contains(STORE_EPISODE_PROFILES)) {
+          episodeProfileStore = db.createObjectStore(STORE_EPISODE_PROFILES, { keyPath: 'mediaKey' });
+        } else {
+          episodeProfileStore = request.transaction!.objectStore(STORE_EPISODE_PROFILES);
+        }
+        if (!episodeProfileStore.indexNames.contains('by_title_norm')) {
+          episodeProfileStore.createIndex('by_title_norm', 'titleNorm', { unique: false });
         }
       };
 
@@ -115,6 +140,8 @@ export function resetMemoryIdbForTests(): void {
   memVocab.clear();
   memOutbox.clear();
   memMeta.clear();
+  memFlashbacks.clear();
+  memEpisodeProfiles.clear();
   dbPromise = null;
   idbDisabled = false;
 }
@@ -356,5 +383,215 @@ export async function idbSetMeta<T = unknown>(key: string, value: T): Promise<vo
     await txDone(tx);
   } catch {
     memMeta.set(key, cloneValue(value));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Flashback Memory Store (v2)
+// ---------------------------------------------------------------------------
+
+function filterAndSortFlashbacks(
+  items: FlashbackMemory[],
+  word: string,
+  excludeSourceUrl?: string,
+  limit = 10
+): FlashbackMemory[] {
+  if (limit <= 0) return [];
+  const excluded = excludeSourceUrl?.trim() || undefined;
+  return items
+    .filter((item) => item.word === word && (!excluded || item.sourceUrl !== excluded))
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, limit);
+}
+
+export async function idbSaveFlashback(memory: FlashbackMemory): Promise<void> {
+  const db = await openDb();
+  if (!db) {
+    memFlashbacks.set(memory.id, cloneValue(memory));
+    return;
+  }
+
+  try {
+    const tx = db.transaction(STORE_FLASHBACKS, 'readwrite');
+    tx.objectStore(STORE_FLASHBACKS).put(memory);
+    await txDone(tx);
+  } catch {
+    memFlashbacks.set(memory.id, cloneValue(memory));
+  }
+}
+
+export async function idbGetFlashbacksByWord(
+  word: string,
+  excludeSourceUrl?: string,
+  limit = 10
+): Promise<FlashbackMemory[]> {
+  const targetWord = word.trim();
+  if (!targetWord || limit <= 0) return [];
+
+  const db = await openDb();
+  if (!db) {
+    return filterAndSortFlashbacks(
+      Array.from(memFlashbacks.values()).map((m) => cloneValue(m)),
+      targetWord,
+      excludeSourceUrl,
+      limit
+    );
+  }
+
+  try {
+    const tx = db.transaction(STORE_FLASHBACKS, 'readonly');
+    const index = tx.objectStore(STORE_FLASHBACKS).index('by_word');
+    const matches = await requestToPromise<FlashbackMemory[]>(
+      index.getAll(IDBKeyRange.only(targetWord))
+    );
+    return filterAndSortFlashbacks(matches, targetWord, excludeSourceUrl, limit);
+  } catch {
+    return filterAndSortFlashbacks(
+      Array.from(memFlashbacks.values()).map((m) => cloneValue(m)),
+      targetWord,
+      excludeSourceUrl,
+      limit
+    );
+  }
+}
+
+export async function idbListRecentFlashbacks(
+  sinceMs: number,
+  limit = 50
+): Promise<FlashbackMemory[]> {
+  if (limit <= 0) return [];
+
+  const db = await openDb();
+  if (!db) {
+    return Array.from(memFlashbacks.values())
+      .filter((m) => m.createdAt >= sinceMs)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit)
+      .map((m) => cloneValue(m));
+  }
+
+  try {
+    const tx = db.transaction(STORE_FLASHBACKS, 'readonly');
+    const index = tx.objectStore(STORE_FLASHBACKS).index('by_created');
+    const matches = await requestToPromise<FlashbackMemory[]>(
+      index.getAll(IDBKeyRange.lowerBound(sinceMs))
+    );
+    return matches.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+  } catch {
+    return Array.from(memFlashbacks.values())
+      .filter((m) => m.createdAt >= sinceMs)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit)
+      .map((m) => cloneValue(m));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Episode Profiles Store (v2 — Browse Radar)
+// ---------------------------------------------------------------------------
+
+export async function idbUpsertEpisodeProfile(profile: EpisodeProfile): Promise<void> {
+  const db = await openDb();
+  if (!db) {
+    memEpisodeProfiles.set(profile.mediaKey, cloneValue(profile));
+    return;
+  }
+
+  try {
+    const tx = db.transaction(STORE_EPISODE_PROFILES, 'readwrite');
+    tx.objectStore(STORE_EPISODE_PROFILES).put(profile);
+    await txDone(tx);
+  } catch {
+    memEpisodeProfiles.set(profile.mediaKey, cloneValue(profile));
+  }
+}
+
+export async function idbListAllEpisodeProfiles(): Promise<EpisodeProfile[]> {
+  const db = await openDb();
+  if (!db) {
+    return Array.from(memEpisodeProfiles.values())
+      .map((p) => cloneValue(p))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  try {
+    const tx = db.transaction(STORE_EPISODE_PROFILES, 'readonly');
+    const all = await requestToPromise<EpisodeProfile[]>(
+      tx.objectStore(STORE_EPISODE_PROFILES).getAll()
+    );
+    return all.sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch {
+    return Array.from(memEpisodeProfiles.values())
+      .map((p) => cloneValue(p))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+}
+
+export async function idbQueryEpisodeProfiles(
+  mediaKeys?: string[],
+  titleNorms?: string[]
+): Promise<EpisodeProfile[]> {
+  if (mediaKeys === undefined && titleNorms === undefined) {
+    return idbListAllEpisodeProfiles();
+  }
+
+  const keys = Array.from(new Set((mediaKeys ?? []).map((k) => k.trim()).filter(Boolean)));
+  const norms = Array.from(new Set((titleNorms ?? []).map((t) => t.trim()).filter(Boolean)));
+  if (keys.length === 0 && norms.length === 0) {
+    return [];
+  }
+
+  const queryMemory = (): EpisodeProfile[] => {
+    const keySet = new Set(keys);
+    const normSet = new Set(norms);
+    const out: EpisodeProfile[] = [];
+    for (const profile of memEpisodeProfiles.values()) {
+      if (keySet.has(profile.mediaKey) || normSet.has(profile.titleNorm)) {
+        out.push(cloneValue(profile));
+      }
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  };
+
+  const db = await openDb();
+  if (!db) {
+    return queryMemory();
+  }
+
+  try {
+    const tx = db.transaction(STORE_EPISODE_PROFILES, 'readonly');
+    const store = tx.objectStore(STORE_EPISODE_PROFILES);
+    const normIndex = store.index('by_title_norm');
+
+    const byKey = new Map<string, EpisodeProfile>();
+
+    const keyPromises = keys.map((key) =>
+      requestToPromise<EpisodeProfile | undefined>(store.get(key))
+    );
+    const normPromises = norms.map((norm) =>
+      requestToPromise<EpisodeProfile[]>(normIndex.getAll(IDBKeyRange.only(norm)))
+    );
+
+    const [keyResults, normResults] = await Promise.all([
+      Promise.all(keyPromises),
+      Promise.all(normPromises),
+    ]);
+
+    for (const profile of keyResults) {
+      if (profile?.mediaKey) {
+        byKey.set(profile.mediaKey, profile);
+      }
+    }
+    for (const group of normResults) {
+      for (const profile of group) {
+        if (profile?.mediaKey) {
+          byKey.set(profile.mediaKey, profile);
+        }
+      }
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch {
+    return queryMemory();
   }
 }

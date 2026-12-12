@@ -1,6 +1,7 @@
-import type { ExtensionMessage } from '../types';
+import type { ExtensionMessage, SavedSubtitleTrack } from '../types';
 import { getSettings, getVocabMap } from '../core/storage';
 import { parseMediaTitle } from '../core/title-parser';
+import { buildEpisodeProfile, extractMediaKeyFromUrl } from '../core/episode-profile';
 import { primeVideoAdapter } from './adapters/prime';
 import { youtubeAdapter } from './adapters/youtube';
 import { netflixAdapter } from './adapters/netflix';
@@ -9,6 +10,7 @@ import type { SiteAdapter } from './adapters/base';
 import { OverlayManager } from './overlay/OverlayManager';
 import { startVideoPrescan, stopVideoPrescan } from './prescan';
 import { NetflixSubtitleController } from './netflix-subtitles-loader';
+import { BrowseRadarController } from './browse-radar';
 
 const ADAPTERS: SiteAdapter[] = [
   primeVideoAdapter,
@@ -33,8 +35,73 @@ async function init() {
   const adapter = selectAdapter();
   const [settings, vocabMap] = await Promise.all([getSettings(), getVocabMap()]);
   let isEnabled = settings.enabled;
+  let showBrowseRadar = settings.overlay.showBrowseRadar;
   const overlay = new OverlayManager(adapter, settings, vocabMap);
+  const browseRadar = new BrowseRadarController();
   let netflixSubs: NetflixSubtitleController | null = null;
+
+  // Start Browse Radar immediately on Netflix & YouTube (including /browse and / home grids without a <video>)
+  if (adapter.id === 'netflix' || adapter.id === 'youtube') {
+    browseRadar.start(vocabMap, isEnabled && showBrowseRadar);
+  }
+
+  // Non-blocking Episode Profiling whenever a timed subtitle track is loaded on any video page
+  let lastProfileSignature = '';
+  let profileTimer: number | null = null;
+  const scheduleEpisodeProfileUpsert = (track: SavedSubtitleTrack) => {
+    if (!track.cues || track.cues.length === 0) return;
+    if (profileTimer !== null) {
+      window.clearTimeout(profileTimer);
+      profileTimer = null;
+    }
+
+    const capturedUrl = window.location.href;
+    const runProfile = () => {
+      if (!chrome.runtime?.id) return;
+      const { mediaKey, platform } = extractMediaKeyFromUrl(capturedUrl);
+      if (!mediaKey || mediaKey === 'other:') return;
+
+      const signature = `${mediaKey}::${track.id}::${track.cues.length}`;
+      if (signature === lastProfileSignature) return;
+      lastProfileSignature = signature;
+
+      const title =
+        adapter.getMediaTitle() || track.title || track.fileName || document.title || 'Episode';
+      try {
+        const profile = buildEpisodeProfile({
+          mediaKey,
+          title,
+          platform,
+          cues: track.cues,
+        });
+        if (profile.totalWords <= 0 || profile.cueCount <= 0) return;
+        chrome.runtime
+          .sendMessage({
+            type: 'UPSERT_EPISODE_PROFILE',
+            profile,
+          } satisfies ExtensionMessage)
+          .catch(() => {});
+      } catch {
+        // Non-critical telemetry/radar indexing — fail silently
+      }
+    };
+
+    profileTimer = window.setTimeout(() => {
+      profileTimer = null;
+      const ric = (
+        window as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === 'function') {
+        ric(runProfile, { timeout: 2000 });
+      } else {
+        runProfile();
+      }
+    }, 300);
+  };
+
+  overlay.setOnTrackLoaded(scheduleEpisodeProfileUpsert);
 
   const tryMount = () => {
     if (!isEnabled) return;
@@ -189,7 +256,9 @@ async function init() {
       }
       void getSettings().then((s) => {
         const synced = { ...s, enabled: message.enabled };
+        showBrowseRadar = synced.overlay.showBrowseRadar;
         overlay.updateSettings(synced);
+        browseRadar.setEnabled(isEnabled && showBrowseRadar);
         if (isEnabled) {
           tryMount();
         }
@@ -242,7 +311,10 @@ async function init() {
       sendResponse({ ok: true });
       return false;
     } else if (message.type === 'VOCAB_UPDATED') {
-      void getVocabMap().then((v) => overlay.updateVocabMap(v));
+      void getVocabMap().then((v) => {
+        overlay.updateVocabMap(v);
+        browseRadar.updateVocab(v);
+      });
       sendResponse({ ok: true });
       return false;
     } else if (message.type === 'ARM_AUDIO_SHORTCUT') {
@@ -264,7 +336,9 @@ async function init() {
     if (changes.kotostream_settings) {
       void getSettings().then((s) => {
         isEnabled = s.enabled;
+        showBrowseRadar = s.overlay.showBrowseRadar;
         overlay.updateSettings(s);
+        browseRadar.setEnabled(isEnabled && showBrowseRadar);
         if (isEnabled) {
           tryMount();
         }

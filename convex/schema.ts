@@ -18,6 +18,18 @@ export const wordStatusValidator = v.union(
   v.literal('ignored')
 );
 
+export const podcastEpisodeKindValidator = v.union(
+  v.literal('condensed'),
+  v.literal('anki_booster')
+);
+
+export const episodePlatformValidator = v.union(
+  v.literal('netflix'),
+  v.literal('youtube'),
+  v.literal('prime'),
+  v.literal('other')
+);
+
 export default defineSchema({
   users: defineTable({
     tokenIdentifier: v.string(),
@@ -88,7 +100,45 @@ export default defineSchema({
     ankiNoteId: v.optional(v.number()),
     ankiSentAt: v.optional(v.number()),
     createdAt: v.number(),
+  })
+    .index('by_user_created', ['userId', 'createdAt'])
+    .index('by_user_word', ['userId', 'word']),
+
+  podcastFeedTokens: defineTable({
+    userId: v.id('users'),
+    token: v.string(),
+    createdAt: v.number(),
+    rotatedAt: v.number(),
+  })
+    .index('by_user', ['userId'])
+    .index('by_token', ['token']),
+
+  podcastEpisodes: defineTable({
+    userId: v.id('users'),
+    kind: podcastEpisodeKindValidator,
+    title: v.string(),
+    showTitle: v.string(),
+    durationSec: v.number(),
+    lineCount: v.number(),
+    audioStorageId: v.id('_storage'),
+    mimeType: v.string(),
+    bytes: v.number(),
+    createdAt: v.number(),
   }).index('by_user_created', ['userId', 'createdAt']),
+
+  episodeProfiles: defineTable({
+    mediaKey: v.string(),
+    title: v.string(),
+    titleNorm: v.string(),
+    platform: episodePlatformValidator,
+    totalWords: v.number(),
+    cueCount: v.number(),
+    lemmasJson: v.string(),
+    cueLemmaListsJson: v.string(),
+    updatedAt: v.number(),
+  })
+    .index('by_media_key', ['mediaKey'])
+    .index('by_title_norm', ['titleNorm']),
 
   rateLimitBuckets: defineTable({
     key: v.string(),

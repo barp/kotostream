@@ -12,6 +12,19 @@ export interface ParsedSubtextFields {
   literalVsActual?: string;
 }
 
+export interface ParsedMonolingualGloss {
+  glossJp: string;
+  exampleJp?: string;
+}
+
+export interface MonolingualPromptInput {
+  word: string;
+  reading?: string;
+  sentence: string;
+  knownSample?: string[];
+  knownCount?: number;
+}
+
 export type OpenRouterUserContent =
   | string
   | Array<
@@ -462,4 +475,195 @@ export function parseSubtextJson(raw: string): ParsedSubtextFields {
     registerShift: 'Contextual speech register',
     whyItStings: compact,
   };
+}
+
+/**
+ * Buckets a learner's known vocabulary count into a coarse tier for prompt difficulty
+ * adaptation and shared `translationCache` hit-rate efficiency.
+ */
+export function getKnownVocabBand(knownCount?: number): string {
+  if (knownCount === undefined || !Number.isFinite(knownCount) || knownCount < 0) {
+    return 'general';
+  }
+  if (knownCount < 500) return 'n5_starter';
+  if (knownCount < 1500) return 'n4_basic';
+  if (knownCount < 3500) return 'n3_intermediate';
+  if (knownCount < 7000) return 'n2_upper';
+  return 'n1_advanced';
+}
+
+/**
+ * Computes a deterministic cache key for i+0 monolingual Japanese gloss requests,
+ * prefixed with `mono:v1:` so it is isolated from translations and subtext entries.
+ */
+export async function computeMonolingualCacheKey(params: {
+  word: string;
+  reading?: string;
+  sentence: string;
+  model: string;
+  knownCount?: number;
+}): Promise<string> {
+  const normalized = JSON.stringify({
+    v: 1,
+    w: params.word.trim(),
+    r: params.reading?.trim() ?? '',
+    s: params.sentence.trim(),
+    m: params.model.trim(),
+    b: getKnownVocabBand(params.knownCount),
+  });
+  const bytes = new TextEncoder().encode(normalized);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `mono:v1:${hex}`;
+}
+
+export function buildMonolingualSystemPrompt(knownCount?: number): string {
+  const band = getKnownVocabBand(knownCount);
+  const levelGuidance =
+    band === 'n5_starter' || band === 'n4_basic'
+      ? 'JLPT N5〜N4レベルのとてもやさしい基本語彙と短い文だけを使って説明してください。難しい漢語や硬い辞書表現は避けてください。'
+      : band === 'n3_intermediate'
+        ? 'JLPT N4〜N3レベルのわかりやすい日常日本語だけで説明してください。専門用語や難しい類義語は避けてください。'
+        : '自然でわかりやすいやさしい日本語だけで簡潔に説明してください。循環定義（対象語をそのまま使うこと）は避けてください。';
+
+  return [
+    'あなたは日本語学習者向けの「i+0 モノリンガル（国語辞典）グロス」作成アシスタントです。',
+    '与えられた文脈における対象語の意味を、英語やローマ字を一切使わず、日本語だけで短くわかりやすく説明してください。',
+    levelGuidance,
+    '出力は必ず次のスキーマの有効なJSONオブジェクトのみにしてください（Markdownのコードブロックや前置き・後書きは一切不要）：',
+    '{',
+    '  "glossJp": "この文脈での意味をやわらかい日本語1文（25〜70文字程度）で説明。",',
+    '  "exampleJp": "同じ意味を使った自然で短い日本語の例文1文（任意）。"',
+    '}',
+    'ルール：',
+    '- 英語・ローマ字・翻訳は一切含めないこと。',
+    '- 対象語そのものを説明文の中で繰り返さず、よりやさしい言い換えで説明すること。',
+    '- 必ず文脈の文における語義に合わせること。',
+  ].join('\n');
+}
+
+export function buildMonolingualUserPrompt(params: MonolingualPromptInput): string {
+  const parts: string[] = [];
+  const word = params.word.trim();
+  const reading = params.reading?.trim();
+  parts.push(reading && reading !== word ? `対象語: ${word}（読み: ${reading}）` : `対象語: ${word}`);
+  parts.push(`文脈の文: ${params.sentence.trim()}`);
+
+  if (params.knownCount !== undefined && Number.isFinite(params.knownCount) && params.knownCount >= 0) {
+    parts.push(`学習者の既知語数: 約${Math.floor(params.knownCount)}語（帯域: ${getKnownVocabBand(params.knownCount)}）`);
+  }
+
+  const sample = (params.knownSample ?? [])
+    .map((w) => w.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+  if (sample.length > 0) {
+    parts.push(`学習者が知っている語の例（このレベルのやさしい語で説明）: ${sample.join('、')}`);
+  }
+
+  return parts.join('\n');
+}
+
+function extractMonolingualFromRecord(rec: Record<string, unknown>): ParsedMonolingualGloss | null {
+  const glossJp = readStringField(rec, [
+    'glossJp',
+    'gloss_jp',
+    'gloss',
+    'definitionJp',
+    'definition',
+    'meaningJp',
+    'meaning',
+    'explanation',
+  ]);
+  const exampleJp = readStringField(rec, [
+    'exampleJp',
+    'example_jp',
+    'example',
+    'sampleJp',
+    'sample',
+  ]);
+
+  if (!glossJp) return null;
+
+  return exampleJp ? { glossJp, exampleJp } : { glossJp };
+}
+
+/**
+ * Robustly parses i+0 monolingual gloss JSON from LLM output.
+ * Handles clean JSON, markdown code fences, prose-wrapped JSON, labeled plain text,
+ * and plain Japanese text fallback without throwing.
+ */
+export function parseMonolingualGlossJson(raw: string): ParsedMonolingualGloss {
+  const stripped = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!stripped) {
+    return { glossJp: '' };
+  }
+
+  // 1. Direct JSON parse or outermost `{...}` extraction
+  const candidates: string[] = [stripped];
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = stripped.slice(firstBrace, lastBrace + 1);
+    if (sliced !== stripped) {
+      candidates.push(sliced);
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const extracted = extractMonolingualFromRecord(parsed as Record<string, unknown>);
+        if (extracted) {
+          return extracted;
+        }
+      }
+    } catch {
+      // Fall through to plain-text fallback
+    }
+  }
+
+  // 2. Labeled plain-text fallback (e.g. "意味: ..." / "例文: ...")
+  let labeledGloss = '';
+  let labeledExample = '';
+  const lines = stripped
+    .split(/\r?\n+/)
+    .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    const glossMatch = line.match(/^(?:glossJp|gloss_jp|gloss|意味|説明|定義)\s*[:：]\s*(.+)$/i);
+    if (glossMatch && !labeledGloss) {
+      labeledGloss = glossMatch[1].trim().replace(/^["「]|["」]$/g, '').trim();
+      continue;
+    }
+    const exampleMatch = line.match(/^(?:exampleJp|example_jp|example|例文|例)\s*[:：]\s*(.+)$/i);
+    if (exampleMatch && !labeledExample) {
+      labeledExample = exampleMatch[1].trim().replace(/^["「]|["」]$/g, '').trim();
+    }
+  }
+
+  if (labeledGloss) {
+    return labeledExample ? { glossJp: labeledGloss, exampleJp: labeledExample } : { glossJp: labeledGloss };
+  }
+
+  // 3. Plain Japanese text fallback (strip accidental wrapping quotes)
+  const firstLine = (lines[0] ?? stripped)
+    .replace(/^["「]|["」]$/g, '')
+    .trim()
+    .slice(0, 300);
+
+  if (labeledExample && firstLine) {
+    return { glossJp: firstLine, exampleJp: labeledExample };
+  }
+
+  return { glossJp: firstLine };
 }

@@ -29,6 +29,8 @@ export interface ClipCaptureHost {
   getCaptureState: () => CaptureState;
   emitVideoTimeSync: (force: boolean, seeked: boolean) => Promise<void> | void;
   showToast: (msg: string) => void;
+  /** Optional zero-click local HTML5 <video> audio fallback when tabCapture is not armed */
+  getLocalFallbackAudio?: (range: AudioRangeRequest) => SentenceAudioResult | null;
 }
 
 function hasFullCoverage(
@@ -125,7 +127,16 @@ export class ClipCaptureController {
     if (!isBuffering || !video || !rangeKnown || initialMatchesRange) {
       // Even when not buffering or partial, sliceRecentAudioWav only returns exact-range audio
       // overlapping [startTimeSec, endTimeSec], so returning initial preserves valid audio.
-      return initial?.audioBase64 ? initial : undefined;
+      if (initial?.audioBase64) return initial;
+      if (!isBuffering && this.host.getLocalFallbackAudio) {
+        const localAudio = this.host.getLocalFallbackAudio({
+          durationMs: range.durationMs,
+          startTimeSec: rangeKnown ? rawStart : undefined,
+          endTimeSec: rangeKnown ? effectiveEndSec : undefined,
+        });
+        if (localAudio?.audioBase64) return localAudio;
+      }
+      return undefined;
     }
 
     const capturePromise = this.captureMissingSentenceAudio(

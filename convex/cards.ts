@@ -100,6 +100,72 @@ export const listPage = query({
 });
 
 /**
+ * Déjà Vu Flashbacks: fetches recent previously mined cards for a given word
+ * (excluding the current page URL when provided) with signed screenshot & audio URLs.
+ */
+export const getFlashbacksByWord = query({
+  args: {
+    word: v.string(),
+    excludeSourceUrl: v.optional(v.string()),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_token', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique();
+    if (!user) return [];
+
+    const word = args.word.trim();
+    if (!word) return [];
+
+    const cap = Math.max(0, Math.min(Math.floor(args.limit ?? 3), 5));
+    if (cap === 0) return [];
+
+    const rows = await ctx.db
+      .query('minedCards')
+      .withIndex('by_user_word', (q) => q.eq('userId', user._id).eq('word', word))
+      .order('desc')
+      .take(12);
+
+    const excludeUrl = args.excludeSourceUrl?.trim();
+    const filtered = excludeUrl
+      ? rows.filter((doc) => doc.sourceUrl.trim() !== excludeUrl)
+      : rows;
+
+    const selected = filtered.slice(0, cap);
+
+    return Promise.all(
+      selected.map(async (doc) => {
+        const screenshotUrl = doc.screenshotStorageId
+          ? (await ctx.storage.getUrl(doc.screenshotStorageId)) ?? undefined
+          : undefined;
+        const audioUrl = doc.audioStorageId
+          ? (await ctx.storage.getUrl(doc.audioStorageId)) ?? undefined
+          : undefined;
+
+        return {
+          id: String(doc._id),
+          word: doc.word,
+          reading: doc.reading,
+          sentence: doc.sentence,
+          ...(doc.translation ? { translation: doc.translation } : {}),
+          sourceTitle: doc.sourceTitle,
+          sourceUrl: doc.sourceUrl,
+          ...(screenshotUrl ? { screenshotUrl } : {}),
+          ...(audioUrl ? { audioUrl } : {}),
+          ...(doc.audioMimeType ? { audioMimeType: doc.audioMimeType } : {}),
+          createdAt: doc.createdAt,
+        };
+      })
+    );
+  },
+});
+
+/**
  * Records a mined card entry with optional Convex File Storage media references.
  */
 export const create = mutation({

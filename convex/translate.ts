@@ -2,13 +2,18 @@ import { ConvexError, v } from 'convex/values';
 import { api, internal } from './_generated/api';
 import { action } from './_generated/server';
 import {
+  buildMonolingualSystemPrompt,
+  buildMonolingualUserPrompt,
   buildSubtextSystemPrompt,
   buildSubtextUserMessageContent,
   buildTranslationSystemPrompt,
   buildTranslationUserPrompt,
   cleanLlmTranslation,
+  computeMonolingualCacheKey,
   computeSubtextCacheKey,
   computeTranslationCacheKey,
+  getKnownVocabBand,
+  parseMonolingualGlossJson,
   parseSubtextJson,
   sanitizeScreenshotDataUrl,
 } from './lib/aiHelpers';
@@ -32,6 +37,17 @@ export interface AnalyzeSubtextResult {
   registerShift: string;
   whyItStings: string;
   literalVsActual?: string;
+  providerUsed: 'kotostream_cloud' | 'none';
+  model: string;
+  cached: boolean;
+  remaining?: number;
+}
+
+export interface GenerateMonolingualGlossResult {
+  word: string;
+  glossJp: string;
+  exampleJp?: string;
+  knownBand?: string;
   providerUsed: 'kotostream_cloud' | 'none';
   model: string;
   cached: boolean;
@@ -345,6 +361,175 @@ export const analyzeSubtext = action({
       throw new ConvexError({
         code: 'UPSTREAM_ERROR',
         message: err instanceof Error ? err.message : 'Subtext analysis request failed.',
+      });
+    }
+  },
+});
+
+export const generateMonolingualGloss = action({
+  args: {
+    word: v.string(),
+    reading: v.optional(v.string()),
+    sentence: v.string(),
+    knownSample: v.optional(v.array(v.string())),
+    knownCount: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<GenerateMonolingualGlossResult> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      throw new ConvexError({
+        code: 'UNAUTHORIZED',
+        message: 'Sign in to use KotoStream Cloud i+0 Monolingual Glosses.',
+      });
+    }
+
+    const cleanedWord = args.word.trim().slice(0, MAX_TARGET_WORD_CHARS);
+    const cleanedSentence = args.sentence.trim();
+    if (!cleanedWord || !cleanedSentence) {
+      return {
+        word: cleanedWord,
+        glossJp: '',
+        providerUsed: 'none',
+        model: '',
+        cached: false,
+      };
+    }
+    if (cleanedSentence.length > MAX_SENTENCE_CHARS) {
+      throw new ConvexError({
+        code: 'INVALID_INPUT',
+        message: `Sentence exceeds maximum length of ${MAX_SENTENCE_CHARS} characters.`,
+      });
+    }
+
+    const reading = args.reading?.trim().slice(0, MAX_TARGET_WORD_CHARS) || undefined;
+    const knownSample = (args.knownSample ?? [])
+      .map((w) => w.trim().slice(0, MAX_TARGET_WORD_CHARS))
+      .filter(Boolean)
+      .slice(0, 40);
+    const knownCount =
+      args.knownCount !== undefined && Number.isFinite(args.knownCount) && args.knownCount >= 0
+        ? Math.floor(args.knownCount)
+        : undefined;
+    const knownBand = getKnownVocabBand(knownCount);
+    const model = resolveConfiguredTranslationModel(process.env.TRANSLATION_MODEL);
+
+    // 1. Check shared translationCache FIRST using `mono:v1:` key BEFORE burning quota
+    const cacheKey = await computeMonolingualCacheKey({
+      word: cleanedWord,
+      reading,
+      sentence: cleanedSentence,
+      model,
+      knownCount,
+    });
+
+    const cachedDoc = await ctx.runQuery(internal.internal.getCachedTranslation, { cacheKey });
+    if (cachedDoc) {
+      const parsedCached = parseMonolingualGlossJson(cachedDoc.translation);
+      if (parsedCached.glossJp) {
+        await ctx.runMutation(internal.internal.touchCachedTranslation, { id: cachedDoc._id });
+        return {
+          word: cleanedWord,
+          glossJp: parsedCached.glossJp,
+          ...(parsedCached.exampleJp ? { exampleJp: parsedCached.exampleJp } : {}),
+          knownBand,
+          providerUsed: 'kotostream_cloud',
+          model: cachedDoc.model,
+          cached: true,
+        };
+      }
+    }
+
+    // 2. Cache miss: enforce rate limit + monthly quota
+    const quota = await ctx.runMutation(internal.internal.consumeTranslationQuota, {
+      tokenIdentifier: identity.tokenIdentifier,
+      email: identity.email,
+      name: identity.name,
+    });
+
+    const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+    if (!apiKey) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'SERVER_MISCONFIGURED',
+        message: 'OPENROUTER_API_KEY is not configured on the Convex deployment.',
+      });
+    }
+
+    try {
+      const payload: Record<string, unknown> = {
+        model,
+        temperature: 0.25,
+        max_tokens: 260,
+        messages: [
+          { role: 'system', content: buildMonolingualSystemPrompt(knownCount) },
+          {
+            role: 'user',
+            content: buildMonolingualUserPrompt({
+              word: cleanedWord,
+              reading,
+              sentence: cleanedSentence,
+              knownSample,
+              knownCount,
+            }),
+          },
+        ],
+      };
+
+      if (model.includes('gemini-2.5-flash')) {
+        payload.reasoning = { effort: 'none' };
+      }
+
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'KotoStream Cloud',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`OpenRouter monolingual gloss error (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = json.choices?.[0]?.message?.content ?? '';
+      const parsed = parseMonolingualGlossJson(raw);
+
+      if (parsed.glossJp) {
+        await ctx.runMutation(internal.internal.putCachedTranslation, {
+          cacheKey,
+          translation: JSON.stringify(parsed),
+          model,
+          targetLang: 'ja',
+        });
+      }
+
+      return {
+        word: cleanedWord,
+        glossJp: parsed.glossJp,
+        ...(parsed.exampleJp ? { exampleJp: parsed.exampleJp } : {}),
+        knownBand,
+        providerUsed: 'kotostream_cloud',
+        model,
+        cached: false,
+        remaining: quota.remaining,
+      };
+    } catch (err) {
+      await ctx.runMutation(internal.internal.refundTranslationQuota, {
+        userId: quota.userId,
+        periodKey: quota.periodKey,
+      });
+      throw new ConvexError({
+        code: 'UPSTREAM_ERROR',
+        message: err instanceof Error ? err.message : 'Monolingual gloss request failed.',
       });
     }
   },

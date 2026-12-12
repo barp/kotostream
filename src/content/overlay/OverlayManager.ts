@@ -5,8 +5,11 @@ import type {
   AppSettings,
   CaptureState,
   DictionaryEntry,
+  FlashbackMemory,
   FuriganaMode,
   MinedCard,
+  MonolingualGloss,
+  PodcastEpisodeSummary,
   SavedSubtitleTrack,
   ScreenshotFormat,
   SubtitleLine,
@@ -23,6 +26,8 @@ import { lookupLocal } from '../../core/dictionary';
 import { parseSubtitleFile, findActiveSubtitlesAtTime, findCueIndexNearTime } from '../../core/subtitle-parser';
 import { alignFuriganaSegments } from '../../core/furigana';
 import { mergeLiveSubtitle } from '../../core/subtitle-merge';
+import { parseMediaTitle } from '../../core/title-parser';
+import { DirectVideoAudioBuffer } from '../../core/direct-audio-buffer';
 import {
   addMinedCard,
   bindSubtitleTrackToUrl,
@@ -78,6 +83,7 @@ export class OverlayManager {
   private availableNativeTracks: NetflixSubtitleTrackInfo[] = [];
   private onSelectNativeTrack: ((track: NetflixSubtitleTrackInfo) => Promise<void>) | null = null;
   private onTrackStateChanged: (() => void) | null = null;
+  private onTrackLoaded: ((track: SavedSubtitleTrack) => void) | null = null;
   private sidebarMode: 'browser' | 'library' = 'browser';
   private browserActiveIds: Set<string> = new Set();
   private browserWindowRange: { start: number; end: number } | null = null;
@@ -104,9 +110,19 @@ export class OverlayManager {
   private popoverPinned = false;
   private popoverPlayingAudio = false;
   private popoverAudioSeq = 0;
+  private popoverFlashbackSeq = 0;
+  private activePopoverFlashbackWord: string | null = null;
+  private activePopoverFlashback: FlashbackMemory | null = null;
+  private activeFlashbackAudio: HTMLAudioElement | null = null;
+  private popoverPlayingFlashback = false;
+  private popoverGlossMode: 'en' | 'jp' = 'en';
+  private popoverMonoSeq = 0;
+  private activeMonoRequestKey: string | null = null;
+  private monolingualCache = new Map<string, MonolingualGloss>();
   private miningInProgress = false;
   private ghostMiningWords = new Set<string>();
   private autoSyncInProgress = false;
+  private kotoCastInProgress = false;
   private lastCueDifficulty: CueDifficulty | null = null;
   private lastRenderedTokens: Token[] = [];
   private lastRenderedRows: Array<{ text: string; tokens: Token[]; cue?: SubtitleLine }> = [];
@@ -129,6 +145,8 @@ export class OverlayManager {
   private toastTimer: number | null = null;
 
   private clipCapture: ClipCaptureController;
+  private directAudioBuffer = new DirectVideoAudioBuffer(45);
+  private lastSilentAudioArmAt = 0;
   private cardModal!: CardCreatorModal;
 
   // DOM refs inside Shadow DOM
@@ -144,6 +162,7 @@ export class OverlayManager {
   private syncGroupEl!: HTMLSpanElement;
   private syncLabelBtn!: HTMLButtonElement;
   private autoSyncBtn!: HTMLButtonElement;
+  private kotoCastBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLSpanElement;
   private subtitleWrapEl!: HTMLDivElement;
   private subtitleBoxEl!: HTMLDivElement;
@@ -165,12 +184,14 @@ export class OverlayManager {
     this.settings = settings;
     this.vocabMap = vocabMap;
     this.toolbarCollapsed = Boolean(settings.overlay.toolbarCollapsed);
+    this.popoverGlossMode = settings.overlay.monolingualGlossDefault ? 'jp' : 'en';
 
     this.clipCapture = new ClipCaptureController({
       getVideo: () => this.video,
       getCaptureState: () => this.captureState,
       emitVideoTimeSync: (force, seeked) => this.emitVideoTimeSync(force, seeked),
       showToast: (msg) => this.showToast(msg),
+      getLocalFallbackAudio: (range) => this.directAudioBuffer.extractAudio(range),
     });
 
     this.host = document.createElement('div');
@@ -204,6 +225,7 @@ export class OverlayManager {
           <button type="button" class="ks-btn" data-action="sync-reset" title="Click to reset sync offset to 0s">0.0s</button>
           <button type="button" class="ks-btn" data-action="sync-plus" title="Delay subtitles by 0.5s">+0.5s</button>
           <button type="button" class="ks-btn ks-btn-autosync" data-action="sync-auto" title="Auto-sync subtitles to dialogue audio" aria-label="Auto-sync subtitles to dialogue audio">${OVERLAY_ICONS.zap} Auto</button>
+          <button type="button" class="ks-btn ks-btn-kotocast" data-action="export-kotocast" title="Export KotoCast Condensed Audio" aria-label="Export KotoCast Condensed Audio">🎙 Cast</button>
         </span>
         <span class="ks-toolbar-sep" aria-hidden="true"></span>
         <button type="button" class="ks-btn" data-action="toggle-sidebar" title="Subtitle browser — browse past &amp; upcoming lines (Alt+S)" aria-expanded="false">Subtitles</button>
@@ -225,6 +247,7 @@ export class OverlayManager {
     this.syncGroupEl = this.toolbarEl.querySelector('.ks-sync-group')!;
     this.syncLabelBtn = this.toolbarEl.querySelector('[data-action="sync-reset"]')!;
     this.autoSyncBtn = this.toolbarEl.querySelector('[data-action="sync-auto"]')!;
+    this.kotoCastBtn = this.toolbarEl.querySelector('[data-action="export-kotocast"]')!;
     this.statusPillEl = this.toolbarEl.querySelector('.ks-status-pill')!;
 
     this.fileInputEl = document.createElement('input');
@@ -754,6 +777,9 @@ export class OverlayManager {
         case 'sync-auto':
           void this.runAcousticAutoSync();
           break;
+        case 'export-kotocast':
+          void this.exportKotoCastCondensedAudio();
+          break;
         case 'load-file':
           this.fileInputEl.click();
           break;
@@ -1021,6 +1047,9 @@ export class OverlayManager {
     video.addEventListener('seeked', this.handleVideoSeeked);
     video.addEventListener('ratechange', this.handleVideoStateSync);
     void this.emitVideoTimeSync(true);
+    if (!video.paused && !video.ended) {
+      this.ensureAutomaticAudioArmed(video);
+    }
 
     if (this.lastAutoLoadedUrl !== window.location.href) {
       this.lastAutoLoadedUrl = window.location.href;
@@ -1073,6 +1102,7 @@ export class OverlayManager {
       this.video.removeEventListener('seeked', this.handleVideoSeeked);
       this.video.removeEventListener('ratechange', this.handleVideoStateSync);
     }
+    this.unmountCleanupAudio();
     this.host.style.display = 'none';
     if (this.host.isConnected) {
       this.host.remove();
@@ -1088,6 +1118,10 @@ export class OverlayManager {
   }) {
     this.onSelectNativeTrack = handlers.onSelectNativeTrack ?? null;
     this.onTrackStateChanged = handlers.onTrackStateChanged ?? null;
+  }
+
+  public setOnTrackLoaded(cb: ((track: SavedSubtitleTrack) => void) | null) {
+    this.onTrackLoaded = cb;
   }
 
   public setAvailableNativeTracks(tracks: NetflixSubtitleTrackInfo[]) {
@@ -1224,6 +1258,7 @@ export class OverlayManager {
     }
     window.requestAnimationFrame(() => this.syncToolbarOverflowMask());
     this.onTrackStateChanged?.();
+    this.onTrackLoaded?.(track);
   }
 
   private async loadSavedTrackById(trackId: string) {
@@ -1319,6 +1354,121 @@ export class OverlayManager {
     }
   }
 
+  private async exportKotoCastCondensedAudio() {
+    if (this.kotoCastInProgress) return;
+    const cues = this.loadedFileSubtitles
+      .filter((c) => c.videoTimeSec !== undefined)
+      .map((c) => {
+        const startSec = Math.max(0, (c.videoTimeSec as number) + this.subtitleOffsetSec);
+        const rawEnd = (c.endTimeSec ?? (c.videoTimeSec as number) + 2.5) + this.subtitleOffsetSec;
+        return {
+          startSec,
+          endSec: Math.max(startSec + 0.25, rawEnd),
+        };
+      });
+
+    if (cues.length === 0) {
+      this.showToast('Load a timed subtitle track first to export KotoCast.');
+      return;
+    }
+
+    const rawTitle = this.adapter.getMediaTitle() || document.title || 'Episode';
+    const parsed = parseMediaTitle(rawTitle);
+    const showTitle = parsed.showName || rawTitle;
+    const title =
+      parsed.showName && parsed.episodeNumber
+        ? `${parsed.showName} Ep ${parsed.episodeNumber}`
+        : rawTitle;
+
+    this.kotoCastInProgress = true;
+    this.kotoCastBtn.disabled = true;
+    this.kotoCastBtn.classList.add('ks-syncing');
+    try {
+      const res = await safeSendMessage<{
+        ok?: boolean;
+        episode?: PodcastEpisodeSummary;
+        localOnly?: boolean;
+        audio?: {
+          audioBase64: string;
+          mimeType: string;
+          durationSec: number;
+          lineCount: number;
+        };
+        error?: string;
+      }>({
+        type: 'PODCAST_PUBLISH_CONDENSED',
+        title,
+        showTitle,
+        cues,
+      });
+
+      if (res?.ok && res.episode) {
+        this.showToast(
+          `🎙 Published KotoCast (${Math.round(res.episode.durationSec)}s · ${res.episode.lineCount} lines) to RSS!`,
+          4200
+        );
+      } else if (res?.ok && res.localOnly && res.audio?.audioBase64) {
+        this.triggerBase64Download(
+          res.audio.audioBase64,
+          res.audio.mimeType || 'audio/wav',
+          title
+        );
+        this.showToast(
+          `🎙 Downloaded KotoCast (${Math.round(res.audio.durationSec)}s · ${res.audio.lineCount} lines)!`,
+          4200
+        );
+      } else {
+        this.showToast(
+          res?.error || 'Could not export KotoCast — arm audio (Alt+A) and play dialogue first.',
+          4200
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'KotoCast export failed';
+      this.showToast(msg, 4200);
+    } finally {
+      this.kotoCastInProgress = false;
+      this.kotoCastBtn.disabled = false;
+      this.kotoCastBtn.classList.remove('ks-syncing');
+    }
+  }
+
+  private triggerBase64Download(base64: string, mimeType: string, title: string) {
+    try {
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const lowerMime = mimeType.toLowerCase();
+      const ext = lowerMime.includes('ogg')
+        ? 'ogg'
+        : lowerMime.includes('webm')
+          ? 'webm'
+          : lowerMime.includes('mpeg') || lowerMime.includes('mp3')
+            ? 'mp3'
+            : 'wav';
+      const safeSlug =
+        title
+          .replace(/[\\/:*?"<>|]/g, '')
+          .replace(/\s+/g, '-')
+          .slice(0, 48)
+          .replace(/^-+|-+$/g, '') || 'episode';
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `kotocast-${safeSlug}.${ext}`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch {
+      this.showToast('Failed to save KotoCast audio file.');
+    }
+  }
+
   private updateSyncLabel() {
     this.syncLabelBtn.textContent = this.formatOffset(this.subtitleOffsetSec);
   }
@@ -1361,8 +1511,53 @@ export class OverlayManager {
     });
   }
 
+  private unmountCleanupAudio(): void {
+    this.directAudioBuffer.detach();
+  }
+
+  private isTabAudioCaptureLive(state: CaptureState = this.captureState): boolean {
+    return (
+      state.status === 'buffering' ||
+      state.status === 'prescanning' ||
+      state.status === 'listening' ||
+      state.status === 'transcribing'
+    );
+  }
+
+  private ensureAutomaticAudioArmed(video: HTMLVideoElement | null): void {
+    if (!this.settings.enabled || !this.settings.anki.includeAudio) {
+      this.directAudioBuffer.detach();
+      return;
+    }
+    if (this.isTabAudioCaptureLive()) {
+      // Offscreen 48 kHz tabCapture is already running — step aside to avoid duplicate capture
+      if (this.directAudioBuffer.isActive) {
+        this.directAudioBuffer.detach();
+      }
+      return;
+    }
+    if (!video || video.paused || video.ended) return;
+
+    // 1. Instant zero-click HTML5 video capture (works automatically on YouTube & non-DRM sites)
+    this.directAudioBuffer.attach(video);
+
+    // 2. Quietly attempt tabCapture auto-arm (succeeds seamlessly on tabs that already have activeTab, e.g. SPA episode navigation)
+    const now = Date.now();
+    if (now - this.lastSilentAudioArmAt >= 15_000) {
+      this.lastSilentAudioArmAt = now;
+      void safeSendMessage<CaptureState>({ type: 'START_AUDIO_BUFFER', silent: true }).then((next) => {
+        if (next?.status && this.isTabAudioCaptureLive(next)) {
+          this.updateCaptureState(next);
+        }
+      });
+    }
+  }
+
   private handleVideoStateSync = () => {
     void this.emitVideoTimeSync(true, false);
+    if (this.video && !this.video.paused && !this.video.ended) {
+      this.ensureAutomaticAudioArmed(this.video);
+    }
   };
 
   private handleVideoWaiting = () => {
@@ -1370,6 +1565,7 @@ export class OverlayManager {
   };
 
   private handleVideoSeeked = () => {
+    this.directAudioBuffer.clearBuffer();
     void this.emitVideoTimeSync(true, !this.clipCapture.isCapturingClip);
   };
 
@@ -1512,6 +1708,9 @@ export class OverlayManager {
 
   public updateCaptureState(state: CaptureState) {
     this.captureState = state;
+    if (this.isTabAudioCaptureLive(state) && this.directAudioBuffer.isActive) {
+      this.directAudioBuffer.detach();
+    }
     this.dotEl.className = `ks-dot ${state.status === 'prescanning' ? 'transcribing' : state.status}`;
 
     const isActive =
@@ -2049,6 +2248,13 @@ export class OverlayManager {
       stopActiveBase64Audio();
       this.popoverPlayingAudio = false;
     }
+    this.stopFlashbackAudio();
+    this.popoverFlashbackSeq++;
+    this.activePopoverFlashbackWord = null;
+    this.activePopoverFlashback = null;
+    this.popoverMonoSeq++;
+    this.activeMonoRequestKey = null;
+    this.popoverGlossMode = this.settings.overlay.monolingualGlossDefault ? 'jp' : 'en';
     this.activeToken = token;
     this.popoverTriggerEl = anchorEl;
     this.popoverTriggerMeta = {
@@ -2205,6 +2411,8 @@ export class OverlayManager {
     if (hadPopoverFocus && activeEl) {
       if (activeEl.dataset.setStatus) {
         restoreSelector = `[data-set-status="${activeEl.dataset.setStatus}"]`;
+      } else if (activeEl.dataset.glossOpt) {
+        restoreSelector = `[data-gloss-opt="${activeEl.dataset.glossOpt}"]`;
       } else if (activeEl.dataset.popAudio) {
         restoreSelector = '[data-pop-audio="play"]';
       } else if (activeEl.hasAttribute('data-pop-close')) {
@@ -2216,8 +2424,11 @@ export class OverlayManager {
       }
     }
 
-    const word = entry?.word || token.baseForm;
+    const word = entry?.word || token.baseForm || token.surface;
     const reading = entry?.reading || token.reading || '';
+    const sentence = (this.activeRowSentence ?? this.currentSubtitle?.text ?? token.surface)
+      .replace(/\n+/g, ' ')
+      .trim();
     const lookupCandidates = Array.from(
       new Set([word, token.baseForm, token.surface, ...(entry?.altForms ?? []), ...deconjugate(token.surface)])
     );
@@ -2239,7 +2450,13 @@ export class OverlayManager {
         ? `<span class="ks-badge ks-badge-anki">Anki · ${Math.round(ankiInterval)}d</span>`
         : '';
 
+    const yomitanBadgeHtml =
+      entry?.source === 'yomitan' && entry.dictionaryName
+        ? `<span class="ks-badge ks-badge-yomitan" title="Local offline Yomitan dictionary">📚 ${escapeHtml(entry.dictionaryName)}</span>`
+        : '';
+
     const badgesHtml = [
+      yomitanBadgeHtml,
       ankiBadgeHtml,
       ...(entry?.jlpt ?? []).map((j) => `<span class="ks-badge">${escapeHtml(j)}</span>`),
       entry?.isCommon ? `<span class="ks-badge common">Common</span>` : '',
@@ -2271,20 +2488,28 @@ export class OverlayManager {
       sensesHtml = `<div class="ks-def ks-muted-msg">No dictionary entry found for “${escapeHtml(token.surface)}”.</div>`;
     }
 
+    const isJpMode = this.popoverGlossMode === 'jp';
+
     this.popoverEl.innerHTML = `
       ${mweBannerHtml}
       <div class="ks-pop-header">
         <div>
           <div class="ks-pop-word">${escapeHtml(word)}</div>
           ${reading && reading !== word ? `<div class="ks-pop-reading">${escapeHtml(reading)}</div>` : ''}
+          ${badgesHtml ? `<div class="ks-badges ks-pop-badges-row">${badgesHtml}</div>` : ''}
         </div>
         <div class="ks-pop-header-right">
-          <div class="ks-badges">${badgesHtml}</div>
+          <div class="ks-pop-gloss-toggle" role="group" aria-label="Definition language" data-pop-gloss-mode="${this.popoverGlossMode}">
+            <button type="button" class="ks-pop-gloss-opt ${!isJpMode ? 'ks-active' : ''}" data-gloss-opt="en" aria-pressed="${!isJpMode}" title="English definitions">EN</button>
+            <button type="button" class="ks-pop-gloss-opt ${isJpMode ? 'ks-active' : ''}" data-gloss-opt="jp" aria-pressed="${isJpMode}" title="i+0 Japanese-only monolingual gloss">JP</button>
+          </div>
           <button type="button" class="ks-btn ks-btn-icon ${this.popoverPlayingAudio ? 'ks-btn-active' : ''}" data-pop-audio="play" aria-pressed="${this.popoverPlayingAudio}" title="${this.popoverPlayingAudio ? 'Stop sentence audio' : 'Play captured sentence audio'}" aria-label="${this.popoverPlayingAudio ? 'Stop sentence audio' : 'Play sentence audio'}">${this.popoverPlayingAudio ? OVERLAY_ICONS.stop : OVERLAY_ICONS.volume}</button>
           <button type="button" class="ks-btn ks-btn-icon" data-pop-close aria-label="Close dictionary popup" title="Close (Esc)">${OVERLAY_ICONS.close}</button>
         </div>
       </div>
-      <div class="ks-pop-senses" aria-live="polite">${sensesHtml}</div>
+      <div class="ks-pop-senses ${isJpMode ? 'ks-hidden' : ''}" aria-live="polite">${sensesHtml}</div>
+      <div class="ks-pop-mono ${!isJpMode ? 'ks-hidden' : ''}" data-pop-mono aria-live="polite"></div>
+      <div class="ks-pop-flashback-slot ks-hidden" data-pop-flashback></div>
       <div class="ks-status-row" role="group" aria-label="Word mastery status">
         <button type="button" class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known" aria-pressed="${currentStatus === 'known'}" title="Mark as Known (1)">Known<kbd class="ks-pop-kbd">1</kbd></button>
         <button type="button" class="ks-status-btn ${currentStatus === 'learning' ? 'active-learning' : ''}" data-set-status="learning" aria-pressed="${currentStatus === 'learning'}" title="Mark as Learning (2)">Learning<kbd class="ks-pop-kbd">2</kbd></button>
@@ -2303,6 +2528,15 @@ export class OverlayManager {
         : this.popoverEl.querySelector<HTMLElement>('button:not([disabled])');
       (targetEl ?? this.popoverEl).focus();
     }
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-gloss-opt]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const mode = btn.dataset.glossOpt === 'jp' ? 'jp' : 'en';
+        if (mode === this.popoverGlossMode) return;
+        this.setPopoverGlossMode(mode, word, reading, sentence);
+      });
+    });
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-status]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -2331,6 +2565,7 @@ export class OverlayManager {
     };
     popAudioBtn?.addEventListener('click', async (e) => {
       e.stopPropagation();
+      this.stopFlashbackAudio();
       if (this.popoverPlayingAudio) {
         this.popoverAudioSeq++;
         stopActiveBase64Audio();
@@ -2382,6 +2617,348 @@ export class OverlayManager {
       await this.startMineWorkflow(token.surface, word, reading, entry);
       mineBtn.disabled = false;
       mineBtn.textContent = this.settings.anki.enabled ? 'Edit Card' : 'Mine Card';
+    });
+
+    if (isJpMode) {
+      void this.renderOrFetchMonolingualGloss(word, reading, sentence);
+    }
+
+    if (this.activePopoverFlashbackWord === word) {
+      if (this.activePopoverFlashback) {
+        this.renderPopoverFlashback(this.activePopoverFlashback);
+      }
+    } else {
+      void this.fetchPopoverFlashbacks(word);
+    }
+  }
+
+  private repositionOpenPopover() {
+    if (this.popoverEl.classList.contains('ks-open') && this.popoverTriggerEl?.isConnected) {
+      this.positionPopoverAboveSubtitles(
+        this.popoverTriggerEl,
+        Boolean(this.popoverTriggerMeta?.fromPanel)
+      );
+    }
+  }
+
+  private stopFlashbackAudio() {
+    if (this.activeFlashbackAudio) {
+      try {
+        this.activeFlashbackAudio.onended = null;
+        this.activeFlashbackAudio.onerror = null;
+        this.activeFlashbackAudio.pause();
+      } catch {
+        // ignore
+      }
+      this.activeFlashbackAudio = null;
+    }
+    if (this.popoverPlayingFlashback) {
+      stopActiveBase64Audio();
+      this.popoverPlayingFlashback = false;
+    }
+    const fbPlayBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-fb-play]');
+    if (fbPlayBtn) {
+      fbPlayBtn.textContent = '▶';
+      fbPlayBtn.classList.remove('ks-btn-active');
+      fbPlayBtn.setAttribute('aria-pressed', 'false');
+      fbPlayBtn.title = 'Replay flashback audio';
+    }
+  }
+
+  private setPopoverGlossMode(
+    mode: 'en' | 'jp',
+    word: string,
+    reading: string,
+    sentence: string
+  ) {
+    this.popoverGlossMode = mode;
+    const toggleWrap = this.popoverEl.querySelector<HTMLElement>('[data-pop-gloss-mode]');
+    if (toggleWrap) {
+      toggleWrap.dataset.popGlossMode = mode;
+    }
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-gloss-opt]').forEach((btn) => {
+      const active = btn.dataset.glossOpt === mode;
+      btn.classList.toggle('ks-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    const sensesEl = this.popoverEl.querySelector<HTMLElement>('.ks-pop-senses');
+    const monoEl = this.popoverEl.querySelector<HTMLElement>('[data-pop-mono]');
+    if (mode === 'en') {
+      sensesEl?.classList.remove('ks-hidden');
+      monoEl?.classList.add('ks-hidden');
+      this.repositionOpenPopover();
+    } else {
+      sensesEl?.classList.add('ks-hidden');
+      monoEl?.classList.remove('ks-hidden');
+      void this.renderOrFetchMonolingualGloss(word, reading, sentence);
+    }
+  }
+
+  private async renderOrFetchMonolingualGloss(
+    word: string,
+    reading: string,
+    sentence: string,
+    forceRetry = false
+  ) {
+    const monoEl = this.popoverEl.querySelector<HTMLElement>('[data-pop-mono]');
+    if (!monoEl) return;
+
+    const cacheKey = `${word}::${sentence}`;
+    if (!forceRetry) {
+      const cached = this.monolingualCache.get(cacheKey);
+      if (cached) {
+        this.renderMonolingualPanel(cached);
+        this.repositionOpenPopover();
+        return;
+      }
+    }
+
+    monoEl.innerHTML = `
+      <div class="ks-pop-mono-loading">
+        <div class="ks-pop-mono-loading-label">${OVERLAY_ICONS.sparkles} Generating i+0 Japanese gloss…</div>
+        <div class="ks-shimmer-line"></div>
+        <div class="ks-shimmer-line mid"></div>
+      </div>
+    `;
+    this.repositionOpenPopover();
+
+    if (!forceRetry && this.activeMonoRequestKey === cacheKey) {
+      return;
+    }
+
+    const reqSeq = ++this.popoverMonoSeq;
+    this.activeMonoRequestKey = cacheKey;
+
+    const knownSample: string[] = [];
+    let knownCount = 0;
+    for (const key in this.vocabMap) {
+      const entry = this.vocabMap[key];
+      if (entry && entry.status === 'known') {
+        knownCount++;
+        if (knownSample.length < 60) {
+          knownSample.push(entry.word || key);
+        }
+      }
+    }
+
+    try {
+      const res = await safeSendMessage<
+        | ({ ok?: boolean; gloss?: MonolingualGloss; error?: string } & Partial<MonolingualGloss>)
+        | undefined
+      >({
+        type: 'GENERATE_MONOLINGUAL_GLOSS',
+        word,
+        reading: reading || undefined,
+        sentence,
+        knownSample,
+        knownCount,
+      });
+
+      if (this.activeMonoRequestKey === cacheKey) {
+        this.activeMonoRequestKey = null;
+      }
+      if (
+        reqSeq !== this.popoverMonoSeq ||
+        !this.popoverEl.classList.contains('ks-open') ||
+        this.activePopoverWord !== word ||
+        this.popoverGlossMode !== 'jp'
+      ) {
+        return;
+      }
+
+      const gloss: MonolingualGloss | null =
+        res?.gloss && res.gloss.glossJp
+          ? res.gloss
+          : res?.glossJp
+            ? {
+                word: res.word || word,
+                glossJp: res.glossJp,
+                exampleJp: res.exampleJp,
+                knownBand: res.knownBand,
+                providerUsed: res.providerUsed,
+                model: res.model,
+                cached: res.cached,
+              }
+            : null;
+
+      if (gloss && gloss.glossJp.trim()) {
+        this.monolingualCache.set(cacheKey, gloss);
+        if (this.monolingualCache.size > 200) {
+          const oldest = this.monolingualCache.keys().next().value;
+          if (oldest) this.monolingualCache.delete(oldest);
+        }
+        this.renderMonolingualPanel(gloss);
+      } else {
+        const errMsg =
+          res?.error ||
+          'Sign in to KotoStream Cloud or add an OpenRouter API key in Settings for i+0 glosses.';
+        this.renderMonolingualError(errMsg, word, reading, sentence);
+      }
+      this.repositionOpenPopover();
+    } catch (err) {
+      if (this.activeMonoRequestKey === cacheKey) {
+        this.activeMonoRequestKey = null;
+      }
+      if (
+        reqSeq !== this.popoverMonoSeq ||
+        !this.popoverEl.classList.contains('ks-open') ||
+        this.activePopoverWord !== word ||
+        this.popoverGlossMode !== 'jp'
+      ) {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : 'Could not generate i+0 Japanese gloss.';
+      this.renderMonolingualError(errMsg, word, reading, sentence);
+      this.repositionOpenPopover();
+    }
+  }
+
+  private renderMonolingualPanel(gloss: MonolingualGloss) {
+    const monoEl = this.popoverEl.querySelector<HTMLElement>('[data-pop-mono]');
+    if (!monoEl) return;
+    const bandLabel = gloss.knownBand ? `i+0 · ${gloss.knownBand}` : 'i+0';
+    monoEl.innerHTML = `
+      <div class="ks-pop-mono-card">
+        <div class="ks-pop-mono-meta">
+          <span class="ks-pop-mono-tag">${escapeHtml(bandLabel)}</span>
+          ${gloss.cached ? `<span class="ks-pop-mono-cached">cached</span>` : ''}
+        </div>
+        <div class="ks-pop-mono-gloss">${escapeHtml(gloss.glossJp)}</div>
+        ${gloss.exampleJp ? `<div class="ks-pop-mono-example">例: ${escapeHtml(gloss.exampleJp)}</div>` : ''}
+      </div>
+    `;
+  }
+
+  private renderMonolingualError(
+    errorMsg: string,
+    word: string,
+    reading: string,
+    sentence: string
+  ) {
+    const monoEl = this.popoverEl.querySelector<HTMLElement>('[data-pop-mono]');
+    if (!monoEl) return;
+    monoEl.innerHTML = `
+      <div class="ks-pop-mono-error">
+        <div class="ks-pop-mono-error-text">${escapeHtml(errorMsg)}</div>
+        <div class="ks-pop-mono-error-actions">
+          <button type="button" class="ks-btn ks-btn-xs" data-mono-fallback-en>Switch to EN</button>
+          <button type="button" class="ks-btn ks-btn-xs" data-mono-retry>Retry</button>
+        </div>
+      </div>
+    `;
+    monoEl.querySelector<HTMLButtonElement>('[data-mono-fallback-en]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setPopoverGlossMode('en', word, reading, sentence);
+    });
+    monoEl.querySelector<HTMLButtonElement>('[data-mono-retry]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.renderOrFetchMonolingualGloss(word, reading, sentence, true);
+    });
+  }
+
+  private async fetchPopoverFlashbacks(word: string) {
+    const seq = ++this.popoverFlashbackSeq;
+    this.activePopoverFlashbackWord = word;
+    this.activePopoverFlashback = null;
+
+    const res = await safeSendMessage<
+      | { ok?: boolean; flashbacks?: FlashbackMemory[]; memories?: FlashbackMemory[] }
+      | FlashbackMemory[]
+    >({
+      type: 'GET_FLASHBACKS',
+      word,
+      excludeSourceUrl: window.location.href,
+    });
+
+    if (
+      seq !== this.popoverFlashbackSeq ||
+      !this.popoverEl.classList.contains('ks-open') ||
+      this.activePopoverWord !== word
+    ) {
+      return;
+    }
+
+    const list = Array.isArray(res) ? res : (res?.flashbacks ?? res?.memories ?? []);
+    const fb = list[0] ?? null;
+    this.activePopoverFlashback = fb;
+    if (fb) {
+      this.renderPopoverFlashback(fb);
+      this.repositionOpenPopover();
+    }
+  }
+
+  private renderPopoverFlashback(fb: FlashbackMemory) {
+    const slot = this.popoverEl.querySelector<HTMLElement>('[data-pop-flashback]');
+    if (!slot) return;
+
+    const thumbSrc = fb.screenshotUrl || fb.screenshotDataUrl;
+    const hasAudio = Boolean(fb.audioBase64 || fb.audioUrl);
+    const sourceTitle = fb.sourceTitle?.trim() || 'Previous Episode';
+
+    slot.classList.remove('ks-hidden');
+    slot.innerHTML = `
+      <div class="ks-pop-fb-card">
+        <div class="ks-pop-fb-label">✦ Déjà Vu · from「${escapeHtml(sourceTitle)}」</div>
+        <div class="ks-pop-fb-body">
+          ${thumbSrc ? `<img class="ks-pop-fb-thumb" src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" />` : ''}
+          <div class="ks-pop-fb-sentence" title="${escapeHtml(fb.sentence)}">${escapeHtml(fb.sentence)}</div>
+          ${
+            hasAudio
+              ? `<button type="button" class="ks-btn ks-btn-icon ks-pop-fb-play" data-pop-fb-play aria-pressed="false" title="Replay flashback audio" aria-label="Replay flashback audio">▶</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    const playBtn = slot.querySelector<HTMLButtonElement>('[data-pop-fb-play]');
+    playBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.popoverPlayingFlashback || this.activeFlashbackAudio) {
+        this.stopFlashbackAudio();
+        return;
+      }
+      if (this.popoverPlayingAudio) {
+        this.popoverAudioSeq++;
+        stopActiveBase64Audio();
+        this.popoverPlayingAudio = false;
+        const mainBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-pop-audio="play"]');
+        if (mainBtn) {
+          mainBtn.innerHTML = OVERLAY_ICONS.volume;
+          mainBtn.classList.remove('ks-btn-active');
+          mainBtn.setAttribute('aria-pressed', 'false');
+        }
+      }
+
+      const setBtnPlaying = (playing: boolean) => {
+        if (!playBtn.isConnected) return;
+        playBtn.textContent = playing ? '■' : '▶';
+        playBtn.classList.toggle('ks-btn-active', playing);
+        playBtn.setAttribute('aria-pressed', String(playing));
+        playBtn.title = playing ? 'Stop flashback audio' : 'Replay flashback audio';
+      };
+
+      if (fb.audioBase64) {
+        this.popoverPlayingFlashback = true;
+        setBtnPlaying(true);
+        void playBase64Audio(fb.audioBase64, fb.audioMimeType || 'audio/wav', () => {
+          this.popoverPlayingFlashback = false;
+          setBtnPlaying(false);
+        });
+      } else if (fb.audioUrl) {
+        const audio = new Audio(fb.audioUrl);
+        this.activeFlashbackAudio = audio;
+        setBtnPlaying(true);
+        const finish = () => {
+          if (this.activeFlashbackAudio === audio) {
+            this.activeFlashbackAudio = null;
+          }
+          setBtnPlaying(false);
+        };
+        audio.onended = finish;
+        audio.onerror = finish;
+        void audio.play().catch(finish);
+      }
     });
   }
 
@@ -2678,7 +3255,13 @@ export class OverlayManager {
         shotRes.status === 'fulfilled'
           ? (shotRes.value as { dataUrl?: string; format?: ScreenshotFormat })
           : {};
-      const audio = audioRes.status === 'fulfilled' ? audioRes.value : undefined;
+      let audio = audioRes.status === 'fulfilled' ? audioRes.value : undefined;
+      if (wantAudio && !audio?.audioBase64) {
+        const directFallback = this.directAudioBuffer.extractAudio(audioRange);
+        if (directFallback?.audioBase64) {
+          audio = directFallback;
+        }
+      }
       const dictEntry =
         dictRes.status === 'fulfilled' ? (dictRes.value?.entry ?? cachedEntry) : cachedEntry;
       const translation =
@@ -2782,13 +3365,15 @@ export class OverlayManager {
       });
 
       const res = rawResp?.result ?? rawResp;
+      const missingAudioHint =
+        wantAudio && !card.hasAudio ? ' · press Alt+A once for DRM audio' : '';
       if (res?.sent && res.upgraded) {
-        this.showToast(`↑ Upgraded Anki note「${card.word}」`, 2500);
+        this.showToast(`↑ Upgraded Anki note「${card.word}」${missingAudioHint}`, 2800);
       } else if (res?.sent) {
-        this.showToast(`⚡ Ghost-mined「${card.word}」→ Anki`, 2500);
+        this.showToast(`⚡ Ghost-mined「${card.word}」→ Anki${missingAudioHint}`, 2800);
       } else if (res?.queued) {
         const count = typeof res.outboxCount === 'number' ? res.outboxCount : 1;
-        this.showToast(`📥 Queued「${card.word}」for Anki (${count} waiting)`, 2500);
+        this.showToast(`📥 Queued「${card.word}」for Anki (${count} waiting)${missingAudioHint}`, 2800);
       } else if (!this.settings.anki.enabled) {
         this.showToast(`Marked「${card.word}」learning (enable Anki in Settings to export)`, 2500);
       } else {
@@ -3098,6 +3683,12 @@ export class OverlayManager {
         stopActiveBase64Audio();
         this.popoverPlayingAudio = false;
       }
+      this.stopFlashbackAudio();
+      this.popoverFlashbackSeq++;
+      this.activePopoverFlashbackWord = null;
+      this.activePopoverFlashback = null;
+      this.popoverMonoSeq++;
+      this.activeMonoRequestKey = null;
       this.popoverEl.classList.remove('ks-open');
       this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
       this.activeToken = null;
@@ -3308,6 +3899,12 @@ export class OverlayManager {
       stopActiveBase64Audio();
       this.popoverPlayingAudio = false;
     }
+    this.stopFlashbackAudio();
+    this.popoverFlashbackSeq++;
+    this.activePopoverFlashbackWord = null;
+    this.activePopoverFlashback = null;
+    this.popoverMonoSeq++;
+    this.activeMonoRequestKey = null;
     const wasOpen = this.popoverEl.classList.contains('ks-open');
     const triggerEl = this.popoverTriggerEl;
     const triggerMeta = this.popoverTriggerMeta;

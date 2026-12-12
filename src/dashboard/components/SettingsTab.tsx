@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AnkiFieldMapping,
   AnkiSyncSummary,
@@ -6,8 +6,11 @@ import type {
   CardType,
   ExtensionMessage,
   FuriganaFormat,
+  PodcastEpisodeSummary,
+  PodcastFeedInfo,
   ScreenshotFormat,
   TranslationProvider,
+  YomitanDictMeta,
 } from '../../types';
 import {
   buildAnkiFieldPreview,
@@ -17,8 +20,21 @@ import {
   testAnkiConnection,
 } from '../../core/anki';
 import { getAnkiOutboxCount, getLastAnkiSyncSummary } from '../../core/anki-sync';
+import { base64ToUint8 } from '../../core/audio-dsp';
 import { saveSettings } from '../../core/storage';
-import { ChevronDownIcon, EyeIcon, EyeOffIcon } from '../../components/Icons';
+import {
+  deleteYomitanDict,
+  importYomitanZip,
+  listYomitanDicts,
+} from '../../core/yomitan-dict';
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  UploadIcon,
+} from '../../components/Icons';
 import { AccountSection } from './AccountSection';
 
 const MIGAKU_FIELD_LABELS: Array<{ key: keyof AnkiFieldMapping; label: string; placeholder: string }> = [
@@ -152,6 +168,180 @@ function formatSyncTimestamp(ts: number): string {
   }
 }
 
+function formatEpisodeDuration(durationSec: number): string {
+  const totalSec = Number.isFinite(durationSec) ? Math.max(0, Math.round(durationSec)) : 0;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+interface LocalPodcastAudio {
+  base64: string;
+  mimeType: string;
+  bytes?: number;
+  codec?: 'opus' | 'wav';
+  durationSec?: number;
+  lineCount?: number;
+  title?: string;
+  fileName?: string;
+}
+
+function extractLocalPodcastAudio(raw: unknown): LocalPodcastAudio | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const base64 =
+    typeof obj.base64 === 'string' && obj.base64.trim()
+      ? obj.base64.trim()
+      : typeof obj.audioBase64 === 'string' && obj.audioBase64.trim()
+        ? obj.audioBase64.trim()
+        : '';
+  if (!base64) return null;
+  const mimeType =
+    typeof obj.mimeType === 'string' && obj.mimeType.trim()
+      ? obj.mimeType.trim()
+      : typeof obj.audioMimeType === 'string' && obj.audioMimeType.trim()
+        ? obj.audioMimeType.trim()
+        : 'audio/wav';
+  const codec = obj.codec === 'opus' || obj.codec === 'wav' ? obj.codec : undefined;
+  return {
+    base64,
+    mimeType,
+    bytes: typeof obj.bytes === 'number' && Number.isFinite(obj.bytes) ? obj.bytes : undefined,
+    codec,
+    durationSec:
+      typeof obj.durationSec === 'number' && Number.isFinite(obj.durationSec)
+        ? obj.durationSec
+        : undefined,
+    lineCount:
+      typeof obj.lineCount === 'number' && Number.isFinite(obj.lineCount)
+        ? obj.lineCount
+        : undefined,
+    title: typeof obj.title === 'string' ? obj.title : undefined,
+    fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+  };
+}
+
+function triggerLocalAudioDownload(audio: LocalPodcastAudio, fallbackTitle = 'kotostream-anki-booster-72h'): string {
+  const isOgg = audio.codec === 'opus' || /ogg|opus/i.test(audio.mimeType);
+  const ext = isOgg ? 'ogg' : 'wav';
+  const safeBase = (audio.fileName || audio.title || fallbackTitle)
+    .toLowerCase()
+    .replace(/\.(ogg|wav|opus)$/i, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'kotostream-anki-booster-72h';
+  const fileName = audio.fileName && /\.(ogg|wav|opus)$/i.test(audio.fileName)
+    ? audio.fileName
+    : `${safeBase}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+
+  const bytes = base64ToUint8(audio.base64);
+  if (!bytes || bytes.length === 0) {
+    throw new Error('Audio payload was empty or malformed.');
+  }
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  const mime = audio.mimeType || (isOgg ? 'audio/ogg;codecs=opus' : 'audio/wav');
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return fileName;
+}
+
+function parsePodcastFeedResponse(res: unknown): {
+  feed: PodcastFeedInfo | null;
+  signedIn: boolean;
+  error?: string;
+} {
+  if (!res || typeof res !== 'object') {
+    return { feed: null, signedIn: false };
+  }
+  const obj = res as Record<string, unknown>;
+  const candidate =
+    obj.feed && typeof obj.feed === 'object' ? (obj.feed as Record<string, unknown>) : obj;
+
+  if (typeof candidate.rssUrl === 'string' && candidate.rssUrl.trim()) {
+    const episodes = Array.isArray(candidate.episodes)
+      ? (candidate.episodes as PodcastEpisodeSummary[])
+      : [];
+    return {
+      feed: {
+        token: typeof candidate.token === 'string' ? candidate.token : '',
+        rssUrl: candidate.rssUrl.trim(),
+        episodes,
+      },
+      signedIn: true,
+    };
+  }
+
+  const rawErr = typeof obj.error === 'string' ? obj.error.trim() : '';
+  if (
+    obj.signedIn === false ||
+    obj.requiresAuth === true ||
+    /sign\s*in|unauth|not\s*signed|logged\s*out/i.test(rawErr)
+  ) {
+    return { feed: null, signedIn: false };
+  }
+
+  if (rawErr) {
+    return { feed: null, signedIn: false, error: rawErr };
+  }
+
+  return { feed: null, signedIn: false };
+}
+
+function parsePodcastBoosterResponse(res: unknown): {
+  episode?: PodcastEpisodeSummary;
+  localOnly?: boolean;
+  audio?: LocalPodcastAudio;
+  title?: string;
+  error?: string;
+} {
+  if (!res || typeof res !== 'object') {
+    return { error: 'No response from KotoStream background service.' };
+  }
+  const obj = res as Record<string, unknown>;
+  const episode =
+    obj.episode && typeof obj.episode === 'object' && typeof (obj.episode as Record<string, unknown>).id === 'string'
+      ? (obj.episode as PodcastEpisodeSummary)
+      : undefined;
+  const localOnly = Boolean(obj.localOnly);
+  const audio = extractLocalPodcastAudio(obj.audio) ?? (localOnly ? extractLocalPodcastAudio(obj) : null) ?? undefined;
+  const title = typeof obj.title === 'string' ? obj.title : audio?.title;
+  const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
+  return { episode, localOnly, audio, title, error };
+}
+
+const CODE_BADGE_STYLE: React.CSSProperties = {
+  fontFamily: 'var(--ks-font-mono, ui-monospace, monospace)',
+  fontSize: '11.5px',
+  fontWeight: 600,
+  padding: '1px 5px',
+  borderRadius: '5px',
+  background: 'var(--ks-surface-elevated)',
+  border: '1px solid var(--ks-border-strong)',
+  color: 'var(--ks-text)',
+};
+
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   savedSettings,
   onSettingsSaved,
@@ -173,6 +363,62 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [syncError, setSyncError] = useState<string>('');
   const [outboxCount, setOutboxCount] = useState<number>(0);
   const [flushingOutbox, setFlushingOutbox] = useState(false);
+
+  // Local Yomitan Dictionaries state
+  const [yomitanDicts, setYomitanDicts] = useState<YomitanDictMeta[]>([]);
+  const [yomitanLoading, setYomitanLoading] = useState(true);
+  const [yomitanImporting, setYomitanImporting] = useState(false);
+  const [yomitanImportName, setYomitanImportName] = useState('');
+  const [yomitanProgress, setYomitanProgress] = useState(0);
+  const [yomitanDragOver, setYomitanDragOver] = useState(false);
+  const [yomitanStatus, setYomitanStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [deletingDictId, setDeletingDictId] = useState<string | null>(null);
+  const yomitanInputRef = useRef<HTMLInputElement | null>(null);
+
+  // KotoCast & KotoFM Private Commute RSS state
+  const [podcastFeed, setPodcastFeed] = useState<PodcastFeedInfo | null>(null);
+  const [podcastLoading, setPodcastLoading] = useState(true);
+  const [podcastError, setPodcastError] = useState('');
+  const [copiedRssUrl, setCopiedRssUrl] = useState(false);
+  const [rotatingToken, setRotatingToken] = useState(false);
+  const [buildingBooster, setBuildingBooster] = useState(false);
+  const [boosterNotice, setBoosterNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [deletingEpisodeId, setDeletingEpisodeId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const loadYomitanDicts = useCallback(async () => {
+    try {
+      const dicts = await listYomitanDicts();
+      setYomitanDicts(dicts);
+    } catch {
+      // Ignore if IndexedDB is unavailable
+    } finally {
+      setYomitanLoading(false);
+    }
+  }, []);
+
+  const loadPodcastFeed = useCallback(async () => {
+    setPodcastLoading(true);
+    setPodcastError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        setPodcastFeed(null);
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'PODCAST_GET_FEED',
+      } satisfies ExtensionMessage);
+      const parsed = parsePodcastFeedResponse(res);
+      setPodcastFeed(parsed.feed);
+      if (parsed.error) {
+        setPodcastError(parsed.error);
+      }
+    } catch {
+      setPodcastFeed(null);
+    } finally {
+      setPodcastLoading(false);
+    }
+  }, []);
 
   const refreshOutboxCount = useCallback(async () => {
     try {
@@ -232,10 +478,31 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       }
     })();
 
+    void loadYomitanDicts();
+    void loadPodcastFeed();
+
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName === 'local' && 'kotostream_convex_auth' in changes) {
+        void loadPodcastFeed();
+      }
+    };
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener(onStorageChange);
+    }
+
     return () => {
       cancelled = true;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+        chrome.storage.onChanged.removeListener(onStorageChange);
+      }
     };
-  }, []);
+  }, [loadYomitanDicts, loadPodcastFeed]);
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(savedSettings),
@@ -485,6 +752,222 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
+  const handleImportYomitanFile = async (file: File) => {
+    if (yomitanImporting) return;
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      const msg = 'Please select a valid Yomitan/Yomichan .zip dictionary archive.';
+      setYomitanStatus({ type: 'error', text: msg });
+      onNotice('error', msg);
+      return;
+    }
+
+    setYomitanImporting(true);
+    setYomitanImportName(file.name);
+    setYomitanProgress(0);
+    setYomitanStatus(null);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const imported = await importYomitanZip(bytes, (pct) => {
+        setYomitanProgress(pct);
+      });
+      await loadYomitanDicts();
+      const msg = `Imported ${imported.title} (${imported.entryCount.toLocaleString()} entries)`;
+      setYomitanStatus({ type: 'success', text: msg });
+      onNotice('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to import Yomitan dictionary archive.';
+      setYomitanStatus({ type: 'error', text: msg });
+      onNotice('error', msg);
+    } finally {
+      setYomitanImporting(false);
+      setYomitanImportName('');
+      if (yomitanInputRef.current) {
+        yomitanInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleDeleteYomitanDict = async (dict: YomitanDictMeta) => {
+    if (deletingDictId || yomitanImporting) return;
+    setDeletingDictId(dict.id);
+    setYomitanStatus(null);
+    try {
+      await deleteYomitanDict(dict.id);
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        await chrome.runtime
+          .sendMessage({
+            type: 'YOMITAN_DELETE_DICT',
+            dictId: dict.id,
+          } satisfies ExtensionMessage)
+          .catch(() => {});
+      }
+      await loadYomitanDicts();
+      const msg = `Deleted dictionary "${dict.title}".`;
+      setYomitanStatus({ type: 'success', text: msg });
+      onNotice('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete dictionary.';
+      setYomitanStatus({ type: 'error', text: msg });
+      onNotice('error', msg);
+    } finally {
+      setDeletingDictId(null);
+    }
+  };
+
+  const handleCopyRssUrl = async () => {
+    if (!podcastFeed?.rssUrl) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(podcastFeed.rssUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = podcastFeed.rssUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedRssUrl(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedRssUrl(false);
+      }, 2200);
+      onNotice('success', 'Copied private KotoFM RSS URL to clipboard!');
+    } catch {
+      onNotice('error', 'Could not copy to clipboard — select the RSS URL field and copy manually.');
+    }
+  };
+
+  const handleRotateRssToken = async () => {
+    if (rotatingToken) return;
+    setRotatingToken(true);
+    setPodcastError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        onNotice('error', 'Extension runtime is unavailable in this context.');
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'PODCAST_ROTATE_TOKEN',
+      } satisfies ExtensionMessage);
+      const parsed = parsePodcastFeedResponse(res);
+      if (parsed.feed) {
+        setPodcastFeed((prev) => ({
+          token: parsed.feed!.token,
+          rssUrl: parsed.feed!.rssUrl,
+          episodes: parsed.feed!.episodes.length > 0 ? parsed.feed!.episodes : (prev?.episodes ?? []),
+        }));
+        setCopiedRssUrl(false);
+        onNotice('success', 'Rotated private RSS token — previous feed links have been invalidated.');
+      } else {
+        const msg = parsed.error || 'Failed to rotate RSS feed token.';
+        setPodcastError(msg);
+        onNotice('error', msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to rotate RSS feed token.';
+      setPodcastError(msg);
+      onNotice('error', msg);
+    } finally {
+      setRotatingToken(false);
+    }
+  };
+
+  const handleBuildAnkiBooster = async () => {
+    if (buildingBooster) return;
+    setBuildingBooster(true);
+    setBoosterNotice(null);
+    setPodcastError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        const msg = 'Extension runtime is unavailable in this context.';
+        setBoosterNotice({ type: 'error', text: msg });
+        onNotice('error', msg);
+        return;
+      }
+      const res = await chrome.runtime.sendMessage({
+        type: 'PODCAST_PUBLISH_ANKI_BOOSTER',
+        hoursBack: 72,
+      } satisfies ExtensionMessage);
+      const parsed = parsePodcastBoosterResponse(res);
+      if (parsed.episode) {
+        setPodcastFeed((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.episodes.filter((e) => e.id !== parsed.episode!.id);
+          return { ...prev, episodes: [parsed.episode!, ...remaining] };
+        });
+        await loadPodcastFeed();
+        const msg = `Published "${parsed.episode.title}" (${formatEpisodeDuration(parsed.episode.durationSec)} · ${parsed.episode.lineCount} lines) to KotoFM RSS!`;
+        setBoosterNotice({ type: 'success', text: msg });
+        onNotice('success', msg);
+      } else if (parsed.localOnly && parsed.audio) {
+        const fileName = triggerLocalAudioDownload(parsed.audio, parsed.title);
+        const durLabel =
+          typeof parsed.audio.durationSec === 'number'
+            ? ` (${formatEpisodeDuration(parsed.audio.durationSec)})`
+            : '';
+        const msg = `Downloaded Anki Booster Mix${durLabel} as ${fileName}.`;
+        setBoosterNotice({ type: 'success', text: msg });
+        onNotice('success', msg);
+      } else {
+        const msg =
+          parsed.error ||
+          'No mined sentence audio clips found in the last 72 hours. Mine a few cards with audio enabled first!';
+        setBoosterNotice({ type: 'error', text: msg });
+        onNotice('error', msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build Anki Booster Mix.';
+      setBoosterNotice({ type: 'error', text: msg });
+      onNotice('error', msg);
+    } finally {
+      setBuildingBooster(false);
+    }
+  };
+
+  const handleDeletePodcastEpisode = async (ep: PodcastEpisodeSummary) => {
+    if (deletingEpisodeId) return;
+    setDeletingEpisodeId(ep.id);
+    setPodcastError('');
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        onNotice('error', 'Extension runtime is unavailable in this context.');
+        return;
+      }
+      const res = (await chrome.runtime.sendMessage({
+        type: 'PODCAST_DELETE_EPISODE',
+        episodeId: ep.id,
+      } satisfies ExtensionMessage)) as { ok?: boolean; deleted?: boolean; error?: string } | undefined;
+
+      if (res?.error) {
+        setPodcastError(res.error);
+        onNotice('error', res.error);
+        return;
+      }
+      if (res?.deleted === false) {
+        const msg = 'Episode could not be deleted (it may already have been removed).';
+        setPodcastError(msg);
+        onNotice('error', msg);
+        await loadPodcastFeed();
+        return;
+      }
+      setPodcastFeed((prev) =>
+        prev ? { ...prev, episodes: prev.episodes.filter((item) => item.id !== ep.id) } : prev
+      );
+      onNotice('success', `Deleted episode "${ep.title}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete podcast episode.';
+      setPodcastError(msg);
+      onNotice('error', msg);
+    } finally {
+      setDeletingEpisodeId(null);
+    }
+  };
+
   const settingsPreviewFields = useMemo(
     () =>
       buildAnkiFieldPreview(
@@ -529,6 +1012,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </button>
         <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-anki')}>
           AnkiConnect &amp; Field Mapping
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-yomitan')}>
+          Yomitan Dictionaries
+        </button>
+        <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-kotofm')}>
+          KotoCast &amp; KotoFM RSS
         </button>
         <button type="button" className="jump-pill" onClick={() => scrollToSection('ks-sec-shortcuts')}>
           Keyboard Shortcuts
@@ -862,6 +1351,42 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             />
             <span>
               <strong>Anki Leech Radar</strong> — highlight words that recently lapsed in Anki
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.overlay.showBrowseRadar)}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  overlay: { ...s.overlay, showBrowseRadar: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>Netflix &amp; YouTube Browse Radar</strong> — stamp live{' '}
+              <code style={CODE_BADGE_STYLE}>% Known · 1T</code> pills onto browse grid thumbnails
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.overlay.monolingualGlossDefault)}
+              onChange={(e) =>
+                setDraft((s) => ({
+                  ...s,
+                  overlay: { ...s.overlay, monolingualGlossDefault: e.target.checked },
+                }))
+              }
+            />
+            <span>
+              <strong>
+                Default Popover to <code style={CODE_BADGE_STYLE}>i+0</code> Japanese-Only Glosses
+              </strong>{' '}
+              — toggle <code style={CODE_BADGE_STYLE}>EN | JP</code> anytime in popover
             </span>
           </label>
         </div>
@@ -1533,6 +2058,352 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Local Yomitan Dictionaries (Offline 0ms) */}
+      <div className="panel" id="ks-sec-yomitan">
+        <div className="row between mb-sm">
+          <div>
+            <h2>Local Yomitan Dictionaries (Offline 0ms)</h2>
+            <p className="panel-desc no-margin">
+              Import JMdict, Jitendex, or monolingual Yomitan/Yomichan <code style={CODE_BADGE_STYLE}>.zip</code> archives into IndexedDB for instant offline dictionary lookups.
+            </p>
+          </div>
+          {yomitanDicts.length > 0 && (
+            <span className="pill known" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              {yomitanDicts.length} installed ·{' '}
+              {yomitanDicts.reduce((sum, d) => sum + d.entryCount, 0).toLocaleString()} entries
+            </span>
+          )}
+        </div>
+
+        <div
+          className={`dropzone mt-md ${yomitanDragOver ? 'drag-over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!yomitanImporting) setYomitanDragOver(true);
+          }}
+          onDragLeave={() => setYomitanDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setYomitanDragOver(false);
+            if (yomitanImporting) return;
+            const file = e.dataTransfer.files?.[0];
+            if (file) void handleImportYomitanFile(file);
+          }}
+        >
+          <div className="dropzone-title">
+            Drop a Yomitan <code style={CODE_BADGE_STYLE}>.zip</code> dictionary archive here (e.g. JMdict, Jitendex, Daijisen)
+          </div>
+          <label className={`btn btn-sm btn-primary file-btn ${yomitanImporting ? 'disabled' : ''}`}>
+            <UploadIcon size={14} />
+            <span>{yomitanImporting ? 'Importing…' : 'Choose Yomitan .zip File'}</span>
+            <input
+              ref={yomitanInputRef}
+              type="file"
+              accept=".zip"
+              disabled={yomitanImporting}
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleImportYomitanFile(file);
+              }}
+            />
+          </label>
+        </div>
+
+        {yomitanImporting && (
+          <div className="pending-import-bar" role="status" aria-live="polite">
+            <div className="row between mb-sm" style={{ fontSize: '12px', fontWeight: 600 }}>
+              <span>Importing {yomitanImportName || 'dictionary'}…</span>
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{yomitanProgress}%</span>
+            </div>
+            <div
+              className="batch-progress-track"
+              role="progressbar"
+              aria-label="Yomitan dictionary import progress"
+              aria-valuenow={yomitanProgress}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="batch-progress-fill"
+                style={{ width: `${Math.min(100, Math.max(0, yomitanProgress))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {yomitanStatus && (
+          <div
+            className={`inline-notice ${yomitanStatus.type}`}
+            role={yomitanStatus.type === 'error' ? 'alert' : 'status'}
+          >
+            {yomitanStatus.text}
+          </div>
+        )}
+
+        <div className="subsection-heading">Installed Dictionaries</div>
+
+        {yomitanLoading ? (
+          <div className="muted-note">Loading local dictionaries…</div>
+        ) : yomitanDicts.length === 0 ? (
+          <div className="empty-state">
+            <div className="empty-state-title">No local Yomitan dictionaries installed</div>
+            <p className="panel-desc no-margin">
+              Import any standard Yomitan v3 <code style={CODE_BADGE_STYLE}>.zip</code> above to enable zero-latency offline lookups.
+            </p>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {yomitanDicts.map((dict) => (
+              <div
+                key={dict.id}
+                className="row between"
+                style={{
+                  background: 'var(--ks-bg)',
+                  border: '1px solid var(--ks-border)',
+                  borderRadius: '11px',
+                  padding: '10px 14px',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: '13.5px', color: 'var(--ks-text)' }}>
+                    {dict.title}
+                  </div>
+                  <div className="row tight" style={{ fontSize: '11.5px', color: 'var(--ks-text-muted)' }}>
+                    <span>rev {dict.revision}</span>
+                    <span aria-hidden="true">·</span>
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {dict.entryCount.toLocaleString()} entries
+                    </span>
+                    {dict.importedAt > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Imported {formatSyncTimestamp(dict.importedAt)}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost-danger"
+                  disabled={deletingDictId === dict.id || yomitanImporting}
+                  onClick={() => void handleDeleteYomitanDict(dict)}
+                >
+                  {deletingDictId === dict.id ? 'Deleting…' : 'Delete'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* KotoCast & KotoFM Private Commute RSS */}
+      <div className="panel" id="ks-sec-kotofm">
+        <div className="row between mb-sm">
+          <div>
+            <h2>KotoCast &amp; KotoFM Private Commute RSS</h2>
+            <p className="panel-desc no-margin">
+              Stream condensed dialogue episodes and 72-hour Anki Booster audio mixes straight into your favorite podcast app.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={buildingBooster}
+            onClick={() => void handleBuildAnkiBooster()}
+          >
+            {buildingBooster ? 'Building Booster Mix…' : 'Build Anki Booster Mix (72h + Leeches)'}
+          </button>
+        </div>
+
+        {boosterNotice && (
+          <div
+            className={`inline-notice ${boosterNotice.type} mb-md`}
+            role={boosterNotice.type === 'error' ? 'alert' : 'status'}
+          >
+            {boosterNotice.text}
+          </div>
+        )}
+
+        {podcastError && (
+          <div className="inline-notice error mb-md" role="alert">
+            {podcastError}
+          </div>
+        )}
+
+        {podcastLoading ? (
+          <div className="muted-note mt-md">Loading KotoFM podcast feed…</div>
+        ) : podcastFeed ? (
+          <>
+            <div
+              className="mt-md"
+              style={{
+                background: 'var(--ks-bg)',
+                border: '1px solid var(--ks-border)',
+                borderRadius: '11px',
+                padding: '12px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label
+                htmlFor="ks-kotofm-rss-url"
+                style={{ fontSize: '12px', fontWeight: 600, color: 'var(--ks-text-soft)' }}
+              >
+                Private Secret RSS Feed URL
+              </label>
+              <div className="row tight">
+                <input
+                  id="ks-kotofm-rss-url"
+                  type="text"
+                  readOnly
+                  className="input-base input-grow"
+                  value={podcastFeed.rssUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Private KotoFM RSS feed URL"
+                  style={{ fontFamily: 'var(--ks-font-mono, ui-monospace, monospace)', fontSize: '12px' }}
+                />
+                <button
+                  type="button"
+                  className={`btn btn-sm ${copiedRssUrl ? 'btn-sent' : ''}`}
+                  onClick={() => void handleCopyRssUrl()}
+                >
+                  {copiedRssUrl ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                  <span>{copiedRssUrl ? 'Copied!' : 'Copy RSS URL'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost-danger"
+                  disabled={rotatingToken}
+                  onClick={() => void handleRotateRssToken()}
+                  title="Generate a fresh secret URL and immediately invalidate old RSS links"
+                >
+                  {rotatingToken ? 'Rotating…' : 'Rotate Token'}
+                </button>
+              </div>
+              <div className="muted-note">
+                Paste into Apple Podcasts, Overcast, or Pocket Casts. Rotating your token immediately invalidates previous feed URLs.
+              </div>
+            </div>
+
+            <div className="subsection-heading">
+              Published Episodes ({podcastFeed.episodes.length})
+            </div>
+
+            {podcastFeed.episodes.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-state-title">No episodes published yet</div>
+                <p className="panel-desc no-margin">
+                  Click <strong>Build Anki Booster Mix (72h + Leeches)</strong> above or export a condensed episode from the video player toolbar.
+                </p>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {podcastFeed.episodes.map((ep) => {
+                  const isBooster = ep.kind === 'anki_booster';
+                  return (
+                    <div
+                      key={ep.id}
+                      style={{
+                        background: 'var(--ks-bg)',
+                        border: '1px solid var(--ks-border)',
+                        borderRadius: '11px',
+                        padding: '12px 14px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div className="row between" style={{ alignItems: 'flex-start' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, flex: 1 }}>
+                          <div className="row tight">
+                            <span
+                              className={`pill ${isBooster ? 'learning' : 'source-jimaku'}`}
+                            >
+                              {isBooster ? 'Anki Booster' : 'Condensed'}
+                            </span>
+                            <span style={{ fontWeight: 600, fontSize: '13.5px', color: 'var(--ks-text)' }}>
+                              {ep.title}
+                            </span>
+                          </div>
+                          <div
+                            className="row tight"
+                            style={{
+                              fontSize: '11.5px',
+                              color: 'var(--ks-text-muted)',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {ep.showTitle && ep.showTitle !== ep.title && (
+                              <>
+                                <span>{ep.showTitle}</span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
+                            <span>{formatEpisodeDuration(ep.durationSec)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {ep.lineCount.toLocaleString()} line{ep.lineCount === 1 ? '' : 's'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatFileSize(ep.bytes)}</span>
+                            {ep.createdAt > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatSyncTimestamp(ep.createdAt)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost-danger"
+                          disabled={deletingEpisodeId === ep.id}
+                          onClick={() => void handleDeletePodcastEpisode(ep)}
+                        >
+                          {deletingEpisodeId === ep.id ? 'Deleting…' : 'Delete'}
+                        </button>
+                      </div>
+
+                      {ep.audioUrl && (
+                        <audio
+                          controls
+                          preload="none"
+                          src={ep.audioUrl}
+                          style={{ width: '100%', height: '36px' }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        ) : (
+          <div
+            className="mt-md"
+            style={{
+              background: 'var(--ks-bg)',
+              border: '1px dashed var(--ks-border-strong)',
+              borderRadius: '11px',
+              padding: '14px 16px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+            }}
+          >
+            <div style={{ fontWeight: 600, fontSize: '13px', color: 'var(--ks-text)' }}>
+              Sign in for your private synced KotoFM RSS feed
+            </div>
+            <p className="panel-desc no-margin">
+              Signing in to your KotoStream account above unlocks a private secret RSS URL for Apple Podcasts, Overcast, and Pocket Casts.
+              Even while signed out, <strong>local <code style={CODE_BADGE_STYLE}>.ogg</code> / <code style={CODE_BADGE_STYLE}>.wav</code> downloads</strong> of Anki Booster Mixes &amp; KotoCast episodes still work right away!
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Keyboard Shortcuts Reference */}

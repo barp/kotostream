@@ -2,7 +2,9 @@ import type {
   AnkiSyncSummary,
   CaptureState,
   DictionaryEntry,
+  EpisodeProfile,
   ExtensionMessage,
+  FlashbackMemory,
   MinedCard,
   RmsFrameSample,
   SubtitleLine,
@@ -16,7 +18,16 @@ import {
   saveSubtitleTrack,
   mergeVocabAnkiMetadata,
 } from '../core/storage';
-import { idbBulkPutVocab, idbGetAllVocab, idbPutVocabEntry } from '../core/idb-store';
+import {
+  idbBulkPutVocab,
+  idbGetAllVocab,
+  idbGetFlashbacksByWord,
+  idbListRecentFlashbacks,
+  idbPutVocabEntry,
+  idbQueryEpisodeProfiles,
+  idbSaveFlashback,
+  idbUpsertEpisodeProfile,
+} from '../core/idb-store';
 import { getStoredConvexAuth } from '../core/convex-auth';
 import {
   bulkSyncCloudVocab,
@@ -31,7 +42,22 @@ import {
   fetchCloudMinedCards,
   markCloudCardSentToAnki,
 } from '../core/cloud-cards';
-import { lookupLocal, lookupOnJisho } from '../core/dictionary';
+import {
+  cloudDeletePodcastEpisode,
+  cloudEnsurePodcastFeed,
+  cloudGetFlashbacksByWord,
+  cloudPublishPodcastEpisode,
+  cloudQueryEpisodeProfiles,
+  cloudRotatePodcastToken,
+  cloudUpsertEpisodeProfile,
+} from '../core/cloud-podcasts';
+import { lookupWord } from '../core/dictionary';
+import {
+  deleteYomitanDict,
+  hasInstalledYomitanDicts,
+  listYomitanDicts,
+} from '../core/yomitan-dict';
+import { type AnkiBoosterClip, buildAnkiBoosterMix } from '../core/condensed-audio';
 import { invokeAnkiConnect } from '../core/anki';
 import {
   flushAnkiOutbox,
@@ -42,7 +68,11 @@ import {
 } from '../core/anki-sync';
 import { estimateSubtitleOffset } from '../core/acoustic-sync';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
-import { analyzeSubtext, translateJapaneseSentence } from './translate';
+import {
+  analyzeSubtext,
+  generateMonolingualGloss,
+  translateJapaneseSentence,
+} from './translate';
 import { downloadJimakuSubtitle, listJimakuFiles, searchJimakuEntries } from './jimaku';
 import { isAllowedNetflixSubtitleUrl } from '../core/netflix-subtitles';
 import { analyzeWithMeCab, getMeCabTokenizer } from './mecab';
@@ -392,6 +422,117 @@ let lastDeliveredSeq = 0;
 const memoryDictCache = new Map<string, DictionaryEntry>();
 const nonExistentExactWords = new Set<string>();
 const pendingLookups = new Map<string, Promise<DictionaryEntry | null>>();
+let lastKnownYomitanDictSig: string | null = null;
+
+void listYomitanDicts()
+  .then((dicts) => {
+    lastKnownYomitanDictSig = dicts.map((d) => d.id).join('|');
+  })
+  .catch(() => {});
+
+function clearBackgroundDictCache() {
+  memoryDictCache.clear();
+  nonExistentExactWords.clear();
+  pendingLookups.clear();
+  if (chrome.storage?.local?.remove) {
+    chrome.storage.local.remove('kotostream_dict_cache').catch(() => {});
+  }
+}
+
+function saveFlashbackNonBlocking(input: {
+  id?: string;
+  word: string;
+  reading: string;
+  sentence: string;
+  translation?: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  screenshotUrl?: string;
+  screenshotDataUrl?: string;
+  audioUrl?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  createdAt?: number;
+}): void {
+  const word = input.word.trim();
+  const sentence = input.sentence.trim();
+  if (!word || !sentence) return;
+
+  const createdAt = input.createdAt ?? Date.now();
+  const memory: FlashbackMemory = {
+    id: input.id || `fb_${createdAt}_${Math.random().toString(36).slice(2, 8)}`,
+    word,
+    reading: input.reading.trim(),
+    sentence,
+    ...(input.translation?.trim() ? { translation: input.translation.trim() } : {}),
+    sourceTitle: input.sourceTitle.trim(),
+    sourceUrl: input.sourceUrl.trim(),
+    ...(input.screenshotUrl ? { screenshotUrl: input.screenshotUrl } : {}),
+    ...(input.screenshotDataUrl ? { screenshotDataUrl: input.screenshotDataUrl } : {}),
+    ...(input.audioUrl ? { audioUrl: input.audioUrl } : {}),
+    ...(input.audioBase64 ? { audioBase64: input.audioBase64 } : {}),
+    ...(input.audioMimeType ? { audioMimeType: input.audioMimeType } : {}),
+    createdAt,
+  };
+
+  void idbSaveFlashback(memory).catch(() => {});
+}
+
+function mergeFlashbacks(
+  localItems: FlashbackMemory[],
+  cloudItems: FlashbackMemory[],
+  limit = 3
+): FlashbackMemory[] {
+  const byKey = new Map<string, FlashbackMemory>();
+
+  const ingest = (item: FlashbackMemory) => {
+    const dedupeKey = `${item.sentence.trim()}\0${item.sourceTitle.trim()}`;
+    const existing = byKey.get(dedupeKey);
+    if (!existing) {
+      byKey.set(dedupeKey, item);
+      return;
+    }
+    const newer = item.createdAt >= existing.createdAt ? item : existing;
+    const older = item.createdAt >= existing.createdAt ? existing : item;
+    byKey.set(dedupeKey, {
+      ...older,
+      ...newer,
+      translation: newer.translation || older.translation,
+      screenshotDataUrl: newer.screenshotDataUrl || older.screenshotDataUrl,
+      screenshotUrl: newer.screenshotUrl || older.screenshotUrl,
+      audioBase64: newer.audioBase64 || older.audioBase64,
+      audioUrl: newer.audioUrl || older.audioUrl,
+      audioMimeType: newer.audioMimeType || older.audioMimeType,
+    });
+  };
+
+  for (const item of localItems) ingest(item);
+  for (const item of cloudItems) ingest(item);
+
+  return Array.from(byKey.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, limit);
+}
+
+function mergeEpisodeProfiles(
+  localProfiles: EpisodeProfile[],
+  cloudProfiles: EpisodeProfile[]
+): EpisodeProfile[] {
+  const byMediaKey = new Map<string, EpisodeProfile>();
+  for (const profile of localProfiles) {
+    if (profile?.mediaKey) {
+      byMediaKey.set(profile.mediaKey, profile);
+    }
+  }
+  for (const profile of cloudProfiles) {
+    if (!profile?.mediaKey) continue;
+    const existing = byMediaKey.get(profile.mediaKey);
+    if (!existing || profile.updatedAt > existing.updatedAt) {
+      byMediaKey.set(profile.mediaKey, profile);
+    }
+  }
+  return Array.from(byMediaKey.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+}
 
 if (chrome.notifications?.onClicked) {
   chrome.notifications.onClicked.addListener((notificationId) => {
@@ -505,7 +646,8 @@ async function ensureCaptureStateRestored(): Promise<void> {
 async function startTabCapture(
   tabId: number,
   mode: 'live_stt' | 'buffer_only' | 'prescan' = 'live_stt',
-  playbackRate = 4
+  playbackRate = 4,
+  silent = false
 ): Promise<CaptureState> {
   const settings = await getSettings();
   if (!settings.enabled) {
@@ -537,6 +679,17 @@ async function startTabCapture(
     return captureState;
   }
 
+  // Silent auto-arm should never steal an active capture/prescan from another tab
+  if (
+    silent &&
+    activeCaptureTabId !== null &&
+    activeCaptureTabId !== tabId &&
+    captureState.status !== 'idle' &&
+    captureState.status !== 'error'
+  ) {
+    return captureState;
+  }
+
   // Stop any existing capture first
   if (activeCaptureTabId !== null) {
     await stopTabCapture();
@@ -547,7 +700,9 @@ async function startTabCapture(
   previousTranscript = '';
   chunkSeq = 0;
   lastDeliveredSeq = 0;
-  broadcastCaptureState({ status: 'starting' });
+  if (!silent) {
+    broadcastCaptureState({ status: 'starting' });
+  }
 
   try {
     // Ensure the content script overlay is injected into the target tab (works on any Amazon TLD or video site)
@@ -651,6 +806,10 @@ async function startTabCapture(
     activeCaptureTabId = null;
     void getSettings().then((s) => syncActionBadge(s.enabled));
     const message = err instanceof Error ? err.message : String(err);
+    if (silent) {
+      captureState = { status: 'idle' };
+      return { status: 'idle' };
+    }
     const errState: CaptureState = { status: 'error', message };
     broadcastCaptureState(errState);
     return errState;
@@ -965,40 +1124,44 @@ async function handleWordLookup(
     return memHit;
   }
 
-  // 1. Instant local dictionary check (return immediately if exact hit!)
-  const local = lookupLocal(key) ?? (!exactOnly && surface ? lookupLocal(surface) : null);
-  if (local && (local.word === key || (!exactOnly && local.word === surface))) {
-    memoryDictCache.set(key, local);
-    return local;
-  }
-
   // Deduplicate concurrent requests for the same word (e.g. prefetch + hover)
   const cacheKey = exactOnly ? `exact:${key}` : key;
   const existingPromise = pendingLookups.get(cacheKey);
   if (existingPromise) return existingPromise;
 
   const task = (async (): Promise<DictionaryEntry | null> => {
-    // 2. Persistent Jisho cache check
-    const cache = await getDictCache();
-    if (cache[key]) {
-      const hit = cache[key];
-      if (!exactOnly || hit.word === key || hit.reading === key) {
-        memoryDictCache.set(key, hit);
-        return hit;
+    const hasYomitan = await hasInstalledYomitanDicts().catch(() => false);
+
+    // 1. When no local Yomitan dicts are installed, check persistent Jisho cache first
+    if (!hasYomitan) {
+      const cache = await getDictCache();
+      if (cache[key]) {
+        const hit = cache[key];
+        if (
+          !exactOnly ||
+          hit.word === key ||
+          hit.reading === key ||
+          Boolean(hit.altForms?.includes(key))
+        ) {
+          memoryDictCache.set(key, hit);
+          return hit;
+        }
+      }
+      if (!exactOnly && surface && cache[surface]) {
+        memoryDictCache.set(key, cache[surface]);
+        return cache[surface];
       }
     }
-    if (!exactOnly && surface && cache[surface]) {
-      memoryDictCache.set(key, cache[surface]);
-      return cache[surface];
-    }
 
-    // 3. Query Jisho.org API (richer definitions & full JMdict coverage)
+    // 2. Unified lookup: local Yomitan IndexedDB dicts -> bundled core dict -> Jisho.org fallback
     try {
-      const jisho = await lookupOnJisho(key, exactOnly);
-      if (jisho) {
-        memoryDictCache.set(key, jisho);
-        await cacheDictEntry(key, jisho);
-        return jisho;
+      const entry = await lookupWord(key, surface, exactOnly);
+      if (entry) {
+        memoryDictCache.set(key, entry);
+        if (entry.source === 'jisho') {
+          await cacheDictEntry(key, entry);
+        }
+        return entry;
       }
       if (exactOnly) {
         nonExistentExactWords.add(key);
@@ -1008,8 +1171,7 @@ async function handleWordLookup(
       if (exactOnly) return null;
     }
 
-    if (local) memoryDictCache.set(key, local);
-    return local;
+    return null;
   })();
 
   pendingLookups.set(cacheKey, task);
@@ -1072,7 +1234,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
         if (!targetTabId) {
           return { status: 'error', message: 'No active tab found to capture.' } satisfies CaptureState;
         }
-        return startTabCapture(targetTabId, 'buffer_only');
+        return startTabCapture(targetTabId, 'buffer_only', 4, Boolean(message.silent));
       }
 
       case 'STOP_CAPTURE': {
@@ -1485,6 +1647,21 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       case 'CARDS_CREATE': {
         try {
           const created = await createCloudMinedCard(message.card);
+          saveFlashbackNonBlocking({
+            id: created.id,
+            word: created.word,
+            reading: created.reading,
+            sentence: created.sentence,
+            translation: created.translation ?? message.card.translation,
+            sourceTitle: created.sourceTitle,
+            sourceUrl: created.sourceUrl,
+            screenshotUrl: created.screenshotUrl,
+            screenshotDataUrl: message.card.screenshotDataUrl,
+            audioUrl: created.audioUrl,
+            audioBase64: message.card.audioBase64,
+            audioMimeType: message.card.audioMimeType ?? created.audioMimeType,
+            createdAt: created.createdAt,
+          });
           if (cloudCardsCache) {
             cloudCardsCache = [created, ...cloudCardsCache];
           }
@@ -1607,6 +1784,22 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
               message.autoUpgradeDuplicate ?? settings.anki.autoUpgradeDuplicates,
           });
 
+          saveFlashbackNonBlocking({
+            id: message.card.id,
+            word: message.card.word,
+            reading: message.card.reading,
+            sentence: message.card.sentence,
+            translation: message.card.translation,
+            sourceTitle: message.card.sourceTitle,
+            sourceUrl: message.card.sourceUrl,
+            screenshotUrl: message.card.screenshotUrl,
+            screenshotDataUrl: message.card.screenshotDataUrl,
+            audioUrl: message.card.audioUrl,
+            audioBase64: message.card.audioBase64,
+            audioMimeType: message.card.audioMimeType,
+            createdAt: message.card.createdAt || Date.now(),
+          });
+
           const wordKey = message.card.word.trim();
           if (wordKey) {
             try {
@@ -1690,6 +1883,322 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
             getLastAnkiSyncSummary(),
           ]);
           return { ok: true, count, lastSync };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'GET_FLASHBACKS': {
+        try {
+          const auth = await getStoredConvexAuth();
+          const [localFlashbacks, cloudFlashbacks] = await Promise.all([
+            idbGetFlashbacksByWord(message.word, message.excludeSourceUrl, 3).catch(
+              () => [] as FlashbackMemory[]
+            ),
+            auth?.sessionToken
+              ? cloudGetFlashbacksByWord(message.word, message.excludeSourceUrl, 3).catch(
+                  () => [] as FlashbackMemory[]
+                )
+              : Promise.resolve([] as FlashbackMemory[]),
+          ]);
+          const flashbacks = mergeFlashbacks(localFlashbacks, cloudFlashbacks, 3);
+          return { ok: true, flashbacks };
+        } catch (err) {
+          return {
+            ok: false,
+            flashbacks: [] as FlashbackMemory[],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'GENERATE_MONOLINGUAL_GLOSS': {
+        try {
+          const settings = await getSettings();
+          const gloss = await generateMonolingualGloss(
+            {
+              word: message.word,
+              reading: message.reading,
+              sentence: message.sentence,
+              knownSample: message.knownSample,
+              knownCount: message.knownCount,
+            },
+            settings
+          );
+          return { ok: true, gloss };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Monolingual gloss generation failed',
+          };
+        }
+      }
+
+      case 'YOMITAN_LIST_DICTS': {
+        try {
+          const dicts = await listYomitanDicts();
+          const nextSig = dicts.map((d) => d.id).join('|');
+          if (lastKnownYomitanDictSig !== null && nextSig !== lastKnownYomitanDictSig) {
+            clearBackgroundDictCache();
+          }
+          lastKnownYomitanDictSig = nextSig;
+          return { ok: true, dicts };
+        } catch (err) {
+          return {
+            ok: false,
+            dicts: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'YOMITAN_DELETE_DICT': {
+        try {
+          await deleteYomitanDict(message.dictId);
+          clearBackgroundDictCache();
+          const remaining = await listYomitanDicts().catch(() => null);
+          lastKnownYomitanDictSig = remaining ? remaining.map((d) => d.id).join('|') : null;
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'UPSERT_EPISODE_PROFILE': {
+        try {
+          await idbUpsertEpisodeProfile(message.profile);
+          void (async () => {
+            try {
+              const auth = await getStoredConvexAuth();
+              if (!auth?.sessionToken) return;
+              await cloudUpsertEpisodeProfile(message.profile);
+            } catch {
+              // Best-effort cloud sync — local IDB already persisted the profile
+            }
+          })();
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'QUERY_EPISODE_PROFILES': {
+        try {
+          const auth = await getStoredConvexAuth();
+          const [localProfiles, cloudProfiles] = await Promise.all([
+            idbQueryEpisodeProfiles(message.mediaKeys, message.titleNorms).catch(
+              () => [] as EpisodeProfile[]
+            ),
+            auth?.sessionToken
+              ? cloudQueryEpisodeProfiles(message.mediaKeys, message.titleNorms).catch(
+                  () => [] as EpisodeProfile[]
+                )
+              : Promise.resolve([] as EpisodeProfile[]),
+          ]);
+          const profiles = mergeEpisodeProfiles(localProfiles, cloudProfiles);
+          return { ok: true, profiles };
+        } catch (err) {
+          return {
+            ok: false,
+            profiles: [] as EpisodeProfile[],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      case 'PODCAST_GET_FEED': {
+        try {
+          const auth = await getStoredConvexAuth();
+          if (!auth?.sessionToken) {
+            return { ok: true, signedIn: false, feed: null };
+          }
+          const feed = await cloudEnsurePodcastFeed();
+          if (!feed) {
+            return { ok: true, signedIn: false, feed: null };
+          }
+          return { ok: true, signedIn: true, feed };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'PODCAST_ROTATE_TOKEN': {
+        try {
+          const feed = await cloudRotatePodcastToken();
+          if (!feed) {
+            return {
+              ok: false,
+              error: 'Sign in to KotoStream Cloud to rotate your podcast feed token.',
+            };
+          }
+          return { ok: true, feed };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'PODCAST_DELETE_EPISODE': {
+        try {
+          const deleted = await cloudDeletePodcastEpisode(message.episodeId);
+          return { ok: true, deleted };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'PODCAST_PUBLISH_CONDENSED': {
+        try {
+          await ensureCaptureStateRestored();
+          const existingContexts = await chrome.runtime.getContexts({
+            contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+          });
+          if (existingContexts.length === 0) {
+            return {
+              ok: false,
+              error:
+                'No dialogue audio captured yet. Press Alt+A to arm audio and watch some dialogue first.',
+            };
+          }
+
+          const exportRes = (await chrome.runtime.sendMessage({
+            type: 'OFFSCREEN_EXPORT_CONDENSED_AUDIO',
+            cues: message.cues,
+            title: message.title,
+          } satisfies ExtensionMessage)) as
+            | {
+                ok?: boolean;
+                audio?: {
+                  base64: string;
+                  mimeType: string;
+                  bytes: number;
+                  codec: 'opus' | 'wav';
+                  durationSec: number;
+                  lineCount: number;
+                };
+                error?: string;
+              }
+            | undefined;
+
+          if (!exportRes?.ok || !exportRes.audio?.base64) {
+            return {
+              ok: false,
+              error:
+                'No dialogue audio captured yet. Press Alt+A to arm audio and watch some dialogue first.',
+            };
+          }
+
+          const audio = exportRes.audio;
+          const auth = await getStoredConvexAuth();
+          if (auth?.sessionToken) {
+            const episode = await cloudPublishPodcastEpisode({
+              kind: 'condensed',
+              title: message.title,
+              showTitle: message.showTitle,
+              durationSec: audio.durationSec,
+              lineCount: audio.lineCount,
+              audioBase64: audio.base64,
+              mimeType: audio.mimeType,
+            });
+            if (episode) {
+              return { ok: true, episode, audio };
+            }
+          }
+
+          return { ok: true, localOnly: true, audio };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      case 'PODCAST_PUBLISH_ANKI_BOOSTER': {
+        try {
+          const hoursBack =
+            typeof message.hoursBack === 'number' &&
+            Number.isFinite(message.hoursBack) &&
+            message.hoursBack > 0
+              ? message.hoursBack
+              : 72;
+          const sinceMs = Date.now() - hoursBack * 3600_000;
+
+          const [recentFlashbacks, vocabMap] = await Promise.all([
+            idbListRecentFlashbacks(sinceMs, 40),
+            idbGetAllVocab(),
+          ]);
+
+          const leechWords = Object.values(vocabMap)
+            .filter((entry) => entry.isLeech === true && entry.word.trim().length > 0)
+            .map((entry) => entry.word.trim());
+          const leechWordSet = new Set(leechWords);
+
+          const leechFlashbackGroups = await Promise.all(
+            leechWords.slice(0, 30).map((word) =>
+              idbGetFlashbacksByWord(word, undefined, 2).catch(() => [] as FlashbackMemory[])
+            )
+          );
+
+          const seenClipKeys = new Set<string>();
+          const clips: AnkiBoosterClip[] = [];
+
+          const addClipFromFlashback = (fb: FlashbackMemory, forceLeech = false) => {
+            const audioBase64 = fb.audioBase64?.trim();
+            if (!audioBase64) return;
+            const idKey = fb.id ? `id:${fb.id}` : '';
+            const contentKey = `content:${fb.word.trim()}\0${fb.sentence.trim()}`;
+            if ((idKey && seenClipKeys.has(idKey)) || seenClipKeys.has(contentKey)) return;
+            if (idKey) seenClipKeys.add(idKey);
+            seenClipKeys.add(contentKey);
+            clips.push({
+              word: fb.word,
+              audioBase64,
+              audioMimeType: fb.audioMimeType,
+              isLeech: forceLeech || leechWordSet.has(fb.word.trim()),
+            });
+          };
+
+          for (const group of leechFlashbackGroups) {
+            for (const fb of group) {
+              addClipFromFlashback(fb, true);
+            }
+          }
+          for (const fb of recentFlashbacks) {
+            addClipFromFlashback(fb, false);
+          }
+
+          if (clips.length === 0) {
+            return {
+              ok: false,
+              error: 'No recent mined audio clips found yet. Ghost-mine a few lines with M first!',
+            };
+          }
+
+          const audio = await buildAnkiBoosterMix(clips);
+          if (!audio || !audio.base64) {
+            return {
+              ok: false,
+              error: 'No recent mined audio clips found yet. Ghost-mine a few lines with M first!',
+            };
+          }
+
+          const dateLabel = new Date().toISOString().slice(0, 10);
+          const title = message.title?.trim() || `Anki Booster (${dateLabel})`;
+
+          const auth = await getStoredConvexAuth();
+          if (auth?.sessionToken) {
+            const episode = await cloudPublishPodcastEpisode({
+              kind: 'anki_booster',
+              title,
+              showTitle: 'KotoFM Anki Booster',
+              durationSec: audio.durationSec,
+              lineCount: audio.lineCount,
+              audioBase64: audio.base64,
+              mimeType: audio.mimeType,
+            });
+            if (episode) {
+              return { ok: true, episode, audio };
+            }
+          }
+
+          return { ok: true, localOnly: true, audio };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }

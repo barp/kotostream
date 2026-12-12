@@ -1,14 +1,18 @@
-import type { AppSettings, SubtextAnalysis } from '../types';
+import type { AppSettings, MonolingualGloss, SubtextAnalysis } from '../types';
 import { api } from '../../convex/_generated/api';
 import {
+  buildMonolingualSystemPrompt,
+  buildMonolingualUserPrompt,
   buildSubtextSystemPrompt,
   buildSubtextUserMessageContent,
+  getKnownVocabBand,
+  parseMonolingualGlossJson,
   parseSubtextJson,
   sanitizeScreenshotDataUrl,
 } from '../../convex/lib/aiHelpers';
 import { getAuthenticatedConvexHttpClient, getStoredConvexAuth } from '../core/convex-auth';
 
-export { parseSubtextJson };
+export { parseMonolingualGlossJson, parseSubtextJson };
 
 export interface TranslationResult {
   translation: string;
@@ -24,6 +28,14 @@ export interface TranslationContext {
 
 export interface SubtextContext extends TranslationContext {
   screenshotDataUrl?: string;
+}
+
+export interface MonolingualGlossParams {
+  word: string;
+  reading?: string;
+  sentence: string;
+  knownSample?: string[];
+  knownCount?: number;
 }
 
 /**
@@ -312,6 +324,120 @@ async function analyzeSubtextWithOpenRouter(
     registerShift: parsed.registerShift,
     whyItStings: parsed.whyItStings,
     ...(parsed.literalVsActual ? { literalVsActual: parsed.literalVsActual } : {}),
+    providerUsed: 'openrouter',
+    model: resolvedModel,
+    cached: false,
+  };
+}
+
+/**
+ * Generates an i+0 Japanese-only monolingual gloss tailored to the learner's known vocabulary.
+ * Prefers KotoStream Cloud (`translate:generateMonolingualGloss`) when signed in,
+ * falling back cleanly to direct BYOK OpenRouter when an API key is configured.
+ */
+export async function generateMonolingualGloss(
+  params: MonolingualGlossParams,
+  settings: AppSettings
+): Promise<MonolingualGloss> {
+  const cleanedWord = params.word.trim();
+  const cleanedSentence = params.sentence.trim();
+  if (!cleanedWord || !cleanedSentence) {
+    return { word: cleanedWord, glossJp: '', providerUsed: 'none' };
+  }
+
+  const openRouterApiKey = settings.stt.apiKey.trim();
+
+  // 1. Prefer KotoStream Cloud Convex action whenever signed in
+  const storedAuth = await getStoredConvexAuth();
+  if (storedAuth?.sessionToken) {
+    const convexClient = await getAuthenticatedConvexHttpClient();
+    if (convexClient) {
+      try {
+        const res = await convexClient.action(api.translate.generateMonolingualGloss, {
+          word: cleanedWord,
+          reading: params.reading?.trim() || undefined,
+          sentence: cleanedSentence,
+          knownSample: params.knownSample,
+          knownCount: params.knownCount,
+        });
+        if (res?.glossJp) {
+          return {
+            word: res.word || cleanedWord,
+            glossJp: res.glossJp,
+            ...(res.exampleJp ? { exampleJp: res.exampleJp } : {}),
+            ...(res.knownBand ? { knownBand: res.knownBand } : {}),
+            providerUsed: res.providerUsed || 'kotostream_cloud',
+            model: res.model,
+            cached: res.cached,
+          };
+        }
+      } catch (err) {
+        if (!openRouterApiKey) {
+          throw err;
+        }
+        // Fall through to BYOK OpenRouter when the user has their own API key configured
+      }
+    }
+  }
+
+  // 2. Fall back to direct BYOK OpenRouter call
+  if (settings.stt.provider === 'openrouter' && openRouterApiKey) {
+    const model = settings.anki.translationModel?.trim() || 'openai/gpt-4.1-mini';
+    return generateMonolingualGlossWithOpenRouter(openRouterApiKey, model, {
+      ...params,
+      word: cleanedWord,
+      sentence: cleanedSentence,
+    });
+  }
+
+  throw new Error(
+    'Sign in to KotoStream Cloud or configure an OpenRouter API key in Settings to use i+0 Monolingual Glosses.'
+  );
+}
+
+async function generateMonolingualGlossWithOpenRouter(
+  apiKey: string,
+  model: string,
+  params: MonolingualGlossParams
+): Promise<MonolingualGloss> {
+  const resolvedModel = model.trim() || 'openai/gpt-4.1-mini';
+  const payload: Record<string, unknown> = {
+    model: resolvedModel,
+    temperature: 0.25,
+    max_tokens: 260,
+    messages: [
+      { role: 'system', content: buildMonolingualSystemPrompt(params.knownCount) },
+      { role: 'user', content: buildMonolingualUserPrompt(params) },
+    ],
+  };
+
+  if (resolvedModel.includes('gemini-2.5-flash')) {
+    payload.reasoning = { effort: 'none' };
+  }
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': 'KotoStream',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    throw new Error(`OpenRouter monolingual gloss error: ${res.status}`);
+  }
+
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const raw = json.choices?.[0]?.message?.content ?? '';
+  const parsed = parseMonolingualGlossJson(raw);
+
+  return {
+    word: params.word,
+    glossJp: parsed.glossJp,
+    ...(parsed.exampleJp ? { exampleJp: parsed.exampleJp } : {}),
+    knownBand: getKnownVocabBand(params.knownCount),
     providerUsed: 'openrouter',
     model: resolvedModel,
     cached: false,

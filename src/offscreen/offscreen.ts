@@ -11,6 +11,10 @@ import {
   trimSilencePcm,
   uint8ToBase64,
 } from '../core/audio-dsp';
+import {
+  EpisodeDialogueRecorder,
+  buildCondensedAudioFromCues,
+} from '../core/condensed-audio';
 
 const RING_BUFFER_SECONDS = 60;
 const DEFAULT_PIPELINE_LATENCY_SEC = 0.075;
@@ -34,6 +38,7 @@ let isCapturing = false;
 // 60-second timestamped native-rate stereo PCM ring buffer for studio-quality Migaku-style sentence audio mining
 let audioRing = new TimestampedAudioRing(RING_BUFFER_SECONDS, 48000, 2);
 const rmsRing = new RmsEnvelopeRing(3000);
+const dialogueRecorder = new EpisodeDialogueRecorder();
 const mediaClock = new ContiguousMediaClock();
 
 let videoSyncReceived = false;
@@ -386,6 +391,13 @@ function handleCapturedAudioBlock(
       tick.endSec !== null
     ) {
       rmsRing.push((tick.startSec + tick.endSec) * 0.5, rms);
+      dialogueRecorder.pushStereoBlock(
+        mono,
+        mono,
+        audioContext.sampleRate,
+        tick.startSec,
+        tick.endSec
+      );
     }
   }
 
@@ -499,6 +511,7 @@ async function startCapture(
   resetPrescanState(playbackRate);
   resetVideoSyncState();
   rmsRing.clear();
+  dialogueRecorder.clear();
 
   // Explicitly disable WebRTC mic DSP (AEC/AGC/NS/HPF) via `optional` so Chromium never
   // alters clean digital tab audio and never rejects the single-use tabCapture streamId.
@@ -629,6 +642,7 @@ function setCaptureMode(mode: 'buffer_only' | 'prescan', playbackRate?: number) 
     // Clear ring buffer so high-speed audio never leaks into sentence audio mining
     audioRing.clear();
     rmsRing.clear();
+    dialogueRecorder.clear();
     resetVideoSyncState();
   }
 }
@@ -708,6 +722,7 @@ function stopCapture() {
   resetVideoSyncState();
   audioRing.clear();
   rmsRing.clear();
+  dialogueRecorder.clear();
   lastSpeechSeenAt = 0;
   previousChunkLastSpeechAt = 0;
   currentTabId = null;
@@ -845,6 +860,27 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       samples: rmsRing.getRecent(message.windowSec ?? 45),
     });
     return false;
+  }
+
+  if (message.type === 'OFFSCREEN_EXPORT_CONDENSED_AUDIO') {
+    buildCondensedAudioFromCues(dialogueRecorder, message.cues)
+      .then((audio) => {
+        if (!audio) {
+          sendResponse({
+            ok: false,
+            error: 'No dialogue audio captured for the requested cues yet.',
+          });
+          return;
+        }
+        sendResponse({ ok: true, audio });
+      })
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
   }
 
   return false;

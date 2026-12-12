@@ -1,5 +1,6 @@
 import type { DictionaryEntry } from '../types';
 import { deconjugate } from './deconjugator';
+import { hasInstalledYomitanDicts, lookupYomitan } from './yomitan-dict';
 
 /**
  * Curated offline core Japanese dictionary (particles, grammar words, common
@@ -215,6 +216,67 @@ export function lookupLocal(word: string): DictionaryEntry | null {
       };
     }
   }
+  return null;
+}
+
+/**
+ * Unified async word lookup:
+ * 1. Installed local Yomitan IndexedDB dictionaries FIRST (0ms offline, checks surface/deconjugated candidates)
+ * 2. Bundled offline core dictionary (`lookupLocal`)
+ * 3. Jisho.org API fallback (only if neither local Yomitan nor core dictionary matched)
+ */
+export async function lookupWord(
+  word: string,
+  surface?: string,
+  exactOnly = false
+): Promise<DictionaryEntry | null> {
+  const key = word.trim();
+  const cleanSurface = surface?.trim() || undefined;
+  if (!key && !cleanSurface) return null;
+
+  const primary = key || cleanSurface!;
+  const candidateList: string[] = [];
+  const seenCandidates = new Set<string>();
+  const addCandidates = (input: string) => {
+    for (const c of deconjugate(input)) {
+      if (c && !seenCandidates.has(c)) {
+        seenCandidates.add(c);
+        candidateList.push(c);
+      }
+    }
+  };
+
+  addCandidates(primary);
+  if (!exactOnly && cleanSurface && cleanSurface !== primary) {
+    addCandidates(cleanSurface);
+  }
+
+  // 1. Local Yomitan IndexedDB dictionaries (instant offline lookup)
+  if (await hasInstalledYomitanDicts()) {
+    for (const candidate of candidateList) {
+      const yomitanHit = await lookupYomitan(candidate);
+      if (yomitanHit) {
+        return yomitanHit;
+      }
+    }
+  }
+
+  // 2. Bundled offline core dictionary
+  const localHit =
+    lookupLocal(primary) ?? (!exactOnly && cleanSurface && cleanSurface !== primary ? lookupLocal(cleanSurface) : null);
+  if (localHit) {
+    return localHit;
+  }
+
+  // 3. Jisho.org API fallback
+  const jishoHit = await lookupOnJisho(primary, exactOnly);
+  if (jishoHit) {
+    return jishoHit;
+  }
+  if (!exactOnly && cleanSurface && cleanSurface !== primary) {
+    return lookupOnJisho(cleanSurface, false);
+  }
+
   return null;
 }
 

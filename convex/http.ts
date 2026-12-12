@@ -3,6 +3,7 @@ import { internal } from './_generated/api';
 import { httpAction } from './_generated/server';
 import { authComponent, createAuth } from './auth';
 import type { PlanId, SubscriptionStatus } from './lib/plans';
+import { buildRssFeedXml } from './podcasts';
 
 const http = httpRouter();
 
@@ -115,6 +116,50 @@ http.route({
     return new Response(JSON.stringify(result), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
+    });
+  }),
+});
+
+/**
+ * Private token-gated KotoCast / KotoFM podcast RSS feed endpoint.
+ * Accepts `/rss/<token>.xml` or `/rss/<token>`.
+ */
+http.route({
+  pathPrefix: '/rss/',
+  method: 'GET',
+  handler: httpAction(async (ctx, request) => {
+    const url = new URL(request.url);
+    const rawSuffix = url.pathname.startsWith('/rss/') ? url.pathname.slice('/rss/'.length) : '';
+    const token = rawSuffix.replace(/\.xml$/i, '').trim();
+
+    if (!token || !/^[a-zA-Z0-9_-]{8,128}$/.test(token)) {
+      return new Response('Feed not found', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    const feed = await ctx.runQuery(internal.podcasts.getFeedByTokenInternal, { token });
+    if (!feed) {
+      return new Response('Feed not found', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    const xml = buildRssFeedXml({
+      feedTitle: `${feed.userName} — KotoFM`,
+      feedDescription: 'Private Japanese immersion condensed audio & Anki audio booster podcast feed from KotoStream.',
+      feedUrl: url.toString(),
+      episodes: feed.episodes,
+    });
+
+    return new Response(xml, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/rss+xml; charset=utf-8',
+        'Cache-Control': 'private, max-age=60',
+      },
     });
   }),
 });

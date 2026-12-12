@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { lookupLocal, parseJishoItem } from '../src/core/dictionary';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { lookupLocal, lookupWord, parseJishoItem } from '../src/core/dictionary';
+import { resetYomitanMemoryStoreForTests } from '../src/core/yomitan-dict';
 
 describe('dictionary exact variant matching', () => {
   it('matches どっち directly in local dictionary', () => {
@@ -28,5 +29,53 @@ describe('dictionary exact variant matching', () => {
     const parsed = parseJishoItem(mockJishoItem, 'どっち', ['どっち']);
     expect(parsed.word).toBe('どっち');
     expect(parsed.reading).toBe('どっち');
+  });
+});
+
+describe('lookupWord fallback hierarchy', () => {
+  beforeEach(() => {
+    resetYomitanMemoryStoreForTests();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetYomitanMemoryStoreForTests();
+  });
+
+  it('returns core dictionary hit without calling fetch when no Yomitan dict is installed', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const entry = await lookupWord('約束');
+    expect(entry?.source).toBe('local');
+    expect(entry?.word).toBe('約束');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to Jisho when neither Yomitan nor core dictionary matches', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              slug: '森羅万象',
+              is_common: false,
+              japanese: [{ word: '森羅万象', reading: 'しんらばんしょう' }],
+              senses: [
+                {
+                  english_definitions: ['all things in nature'],
+                  parts_of_speech: ['Noun'],
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    const entry = await lookupWord('森羅万象');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(entry?.source).toBe('jisho');
+    expect(entry?.word).toBe('森羅万象');
+    expect(entry?.reading).toBe('しんらばんしょう');
   });
 });

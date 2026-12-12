@@ -717,6 +717,8 @@ export interface MasterAudioOptions {
   declick?: boolean;
   /** Gently level quiet dialogue without pumping noise or clipping peaks (default true). */
   normalize?: boolean;
+  /** Also gently attenuate overly loud segments down toward -19 dBFS for even podcast/mix loudness (default false). */
+  attenuateLoud?: boolean;
 }
 
 /**
@@ -839,6 +841,7 @@ export function masterSentenceAudioPcm(
   const removeDc = options.removeDc ?? true;
   const declick = options.declick ?? true;
   const normalize = options.normalize ?? true;
+  const attenuateLoud = options.attenuateLoud ?? false;
   const fadeInMs = options.fadeInMs ?? 12;
   const fadeOutMs = options.fadeOutMs ?? 18;
   const spliceOffsets = options.spliceOffsets ?? [];
@@ -921,11 +924,13 @@ export function masterSentenceAudioPcm(
     const activeRms = activeCount > 0 ? Math.sqrt(activeSumSq / activeCount) : 0;
     let gain = 1;
     if (activeRms > 0.004 && maxPeak > 0.01) {
-      const targetRms = 0.11; // ~ -19 dBFS comfortable Anki playback level
+      const targetRms = 0.11; // ~ -19 dBFS comfortable Anki/podcast playback level
       if (activeRms < targetRms) {
         // Cap boost at +8 dB (2.5x) so quiet ambience / room tone never gets pumped;
         // allow brief isolated peaks up to 1.15 pre-limiter so a single plosive does not block leveling.
         gain = Math.min(2.5, targetRms / activeRms, 1.15 / maxPeak);
+      } else if (attenuateLoud && activeRms > targetRms * 1.15) {
+        gain = Math.max(0.2, targetRms / activeRms);
       } else if (maxPeak > 0.96) {
         gain = 0.96 / maxPeak;
       }
@@ -991,4 +996,693 @@ export function masterSentenceAudioPcm(
     }
   }
   return out;
+}
+
+export interface CompactAudioResult {
+  base64: string;
+  mimeType: string;
+  bytes: number;
+  codec: 'opus' | 'wav';
+  durationSec: number;
+}
+
+export function base64ToUint8(base64: string): Uint8Array | null {
+  if (!base64 || typeof base64 !== 'string') return null;
+  const trimmed = base64.trim();
+  if (!trimmed) return null;
+  const commaIdx = trimmed.startsWith('data:') ? trimmed.indexOf(',') : -1;
+  const raw = commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : trimmed;
+  try {
+    const binary = atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Anti-aliased Lanczos-3 windowed-sinc resampler for Float32 mono PCM between any two sample rates.
+ */
+export function resampleFloat32(
+  input: Float32Array,
+  srcSampleRate: number,
+  dstSampleRate: number
+): Float32Array {
+  if (input.length === 0 || srcSampleRate <= 0 || dstSampleRate <= 0) {
+    return new Float32Array(0);
+  }
+  if (Math.abs(srcSampleRate - dstSampleRate) < 1) {
+    return input.slice();
+  }
+
+  const ratio = srcSampleRate / dstSampleRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Float32Array(outLength);
+
+  const filterScale = ratio > 1 ? 1 / ratio : 1;
+  const support = ratio > 1 ? LANCZOS_A * ratio : LANCZOS_A;
+  const maxIdx = input.length - 1;
+
+  for (let i = 0; i < outLength; i++) {
+    const center = i * ratio;
+    const jStart = Math.max(0, Math.ceil(center - support));
+    const jEnd = Math.min(maxIdx, Math.floor(center + support));
+
+    let sum = 0;
+    let weightSum = 0;
+    for (let j = jStart; j <= jEnd; j++) {
+      const w = lanczos3((j - center) * filterScale);
+      sum += input[j] * w;
+      weightSum += w;
+    }
+
+    const sample =
+      weightSum > 1e-6
+        ? sum / weightSum
+        : input[Math.min(maxIdx, Math.max(0, Math.round(center)))] ?? 0;
+    out[i] = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+  }
+
+  return out;
+}
+
+/**
+ * Parses a base64-encoded 16-bit PCM WAV (mono or stereo) into normalized `[-1, 1]` Float32Arrays.
+ * Walks RIFF subchunks cleanly so optional metadata chunks (`LIST`, `JUNK`, etc.) never break decoding.
+ */
+export function decodeWavBase64ToPcm(
+  base64: string
+): { left: Float32Array; right: Float32Array; sampleRate: number } | null {
+  const bytes = base64ToUint8(base64);
+  if (!bytes || bytes.byteLength < 44) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const readFourCC = (pos: number) =>
+    String.fromCharCode(
+      bytes[pos],
+      bytes[pos + 1],
+      bytes[pos + 2],
+      bytes[pos + 3]
+    );
+
+  if (readFourCC(0) !== 'RIFF' || readFourCC(8) !== 'WAVE') {
+    return null;
+  }
+
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const chunkId = readFourCC(offset);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadOffset = offset + 8;
+
+    if (chunkId === 'fmt ' && payloadOffset + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(payloadOffset, true);
+      numChannels = view.getUint16(payloadOffset + 2, true);
+      sampleRate = view.getUint32(payloadOffset + 4, true);
+      bitsPerSample = view.getUint16(payloadOffset + 14, true);
+    } else if (chunkId === 'data') {
+      dataOffset = payloadOffset;
+      dataSize = Math.min(chunkSize, bytes.byteLength - payloadOffset);
+      break;
+    }
+
+    // RIFF chunks are word-aligned (padded to even byte boundary)
+    const paddedSize = chunkSize + (chunkSize & 1);
+    const nextOffset = payloadOffset + paddedSize;
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  if (
+    audioFormat !== 1 ||
+    (numChannels !== 1 && numChannels !== 2) ||
+    bitsPerSample !== 16 ||
+    sampleRate <= 0 ||
+    sampleRate > 384000 ||
+    dataOffset < 0 ||
+    dataSize < numChannels * 2
+  ) {
+    return null;
+  }
+
+  const blockAlign = numChannels * 2;
+  const frameCount = Math.floor(dataSize / blockAlign);
+  if (frameCount === 0) return null;
+
+  const left = new Float32Array(frameCount);
+  if (numChannels === 1) {
+    for (let i = 0; i < frameCount; i++) {
+      left[i] = view.getInt16(dataOffset + i * 2, true) / 32768;
+    }
+    return { left, right: left.slice(), sampleRate };
+  }
+
+  const right = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    const pos = dataOffset + i * 4;
+    left[i] = view.getInt16(pos, true) / 32768;
+    right[i] = view.getInt16(pos + 2, true) / 32768;
+  }
+  return { left, right, sampleRate };
+}
+
+/**
+ * Resamples, studio-masters (-19 dBFS loudness leveling, Hann fades, soft-knee limiter),
+ * and splices dialogue segments together with clean silence breathing room.
+ */
+export function spliceDialogueSegmentsPcm(
+  segments: Array<{ left: Float32Array; right: Float32Array; sampleRate: number }>,
+  options?: { targetSampleRate?: number; gapMs?: number; fadeMs?: number }
+): {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+  lineCount: number;
+} {
+  const targetSampleRate = Math.max(8000, Math.round(options?.targetSampleRate ?? 24000));
+  const gapMs = Math.max(0, options?.gapMs ?? 350);
+  const fadeMs = Math.max(0, options?.fadeMs ?? 12);
+
+  const masteredSegments: Array<{ left: Float32Array; right: Float32Array }> = [];
+
+  for (const seg of segments) {
+    if (!seg || seg.sampleRate <= 0 || !seg.left || seg.left.length === 0) continue;
+
+    const sameRef = !seg.right || seg.right === seg.left;
+    const resampledL = resampleFloat32(seg.left, seg.sampleRate, targetSampleRate);
+    if (resampledL.length === 0) continue;
+
+    let resampledR: Float32Array | null = null;
+    if (!sameRef && seg.right.length > 0) {
+      const trimmedR =
+        seg.right.length === seg.left.length
+          ? seg.right
+          : seg.right.subarray(0, Math.min(seg.left.length, seg.right.length));
+      resampledR = resampleFloat32(trimmedR, seg.sampleRate, targetSampleRate);
+    }
+
+    const isMono = resampledR === null;
+    const numChannels = isMono ? 1 : 2;
+    const pcmIn = interleaveStereoToInt16(
+      resampledL,
+      isMono
+        ? null
+        : resampledR!.length === resampledL.length
+          ? resampledR
+          : resampledR!.subarray(0, Math.min(resampledL.length, resampledR!.length))
+    );
+
+    const mastered = masterSentenceAudioPcm(pcmIn, targetSampleRate, numChannels, {
+      fadeInMs: fadeMs,
+      fadeOutMs: Math.max(fadeMs, 15),
+      removeDc: true,
+      declick: true,
+      normalize: true,
+      attenuateLoud: true,
+    });
+
+    const frames = Math.floor(mastered.length / numChannels);
+    if (frames === 0) continue;
+
+    const outL = new Float32Array(frames);
+    if (isMono) {
+      for (let i = 0; i < frames; i++) {
+        outL[i] = mastered[i] / 32768;
+      }
+      masteredSegments.push({ left: outL, right: outL });
+    } else {
+      const outR = new Float32Array(frames);
+      for (let i = 0; i < frames; i++) {
+        outL[i] = mastered[i * 2] / 32768;
+        outR[i] = mastered[i * 2 + 1] / 32768;
+      }
+      masteredSegments.push({ left: outL, right: outR });
+    }
+  }
+
+  if (masteredSegments.length === 0) {
+    return {
+      left: new Float32Array(0),
+      right: new Float32Array(0),
+      sampleRate: targetSampleRate,
+      durationSec: 0,
+      lineCount: 0,
+    };
+  }
+
+  const gapFrames = Math.round((gapMs / 1000) * targetSampleRate);
+  let totalFrames = 0;
+  for (let i = 0; i < masteredSegments.length; i++) {
+    totalFrames += masteredSegments[i].left.length;
+    if (i < masteredSegments.length - 1) {
+      totalFrames += gapFrames;
+    }
+  }
+
+  const left = new Float32Array(totalFrames);
+  const right = new Float32Array(totalFrames);
+  let cursor = 0;
+  for (let i = 0; i < masteredSegments.length; i++) {
+    const seg = masteredSegments[i];
+    left.set(seg.left, cursor);
+    right.set(seg.right, cursor);
+    cursor += seg.left.length;
+    if (i < masteredSegments.length - 1) {
+      cursor += gapFrames;
+    }
+  }
+
+  return {
+    left,
+    right,
+    sampleRate: targetSampleRate,
+    durationSec: totalFrames / targetSampleRate,
+    lineCount: masteredSegments.length,
+  };
+}
+
+// ============================================================================
+// RFC 3533 / RFC 7845 Ogg Opus Muxer + WebCodecs Fast-Path Compact Encoder
+// ============================================================================
+
+const OGG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let r = i << 24;
+    for (let j = 0; j < 8; j++) {
+      r = (r & 0x80000000) !== 0 ? (r << 1) ^ 0x04c11db7 : r << 1;
+    }
+    table[i] = r >>> 0;
+  }
+  return table;
+})();
+
+/**
+ * Computes the RFC 3533 Ogg CRC-32 (non-reflected polynomial 0x04c11db7, init 0, no final XOR).
+ */
+export function oggCrc32(data: Uint8Array): number {
+  let crc = 0;
+  for (let i = 0; i < data.length; i++) {
+    crc = ((crc << 8) ^ OGG_CRC_TABLE[((crc >>> 24) ^ data[i]) & 0xff]) >>> 0;
+  }
+  return crc >>> 0;
+}
+
+/**
+ * Decodes the number of 48 kHz PCM samples represented by a raw RFC 6716 Opus packet
+ * directly from its Table-Of-Contents (TOC) byte.
+ */
+export function getOpusPacketSamples48k(packet: Uint8Array): number {
+  if (packet.length === 0) return 960;
+  const toc = packet[0];
+  const config = toc >>> 3;
+  const code = toc & 0x03;
+
+  let samplesPerFrame: number;
+  if (config < 12) {
+    // SILK-only: 10, 20, 40, 60 ms
+    const silkSizes = [480, 960, 1920, 2880];
+    samplesPerFrame = silkSizes[config & 3];
+  } else if (config < 16) {
+    // Hybrid: 10, 20 ms
+    samplesPerFrame = (config & 1) === 0 ? 480 : 960;
+  } else {
+    // CELT-only: 2.5, 5, 10, 20 ms
+    const celtSizes = [120, 240, 480, 960];
+    samplesPerFrame = celtSizes[config & 3];
+  }
+
+  let frameCount = 1;
+  if (code === 1 || code === 2) {
+    frameCount = 2;
+  } else if (code === 3 && packet.length >= 2) {
+    frameCount = Math.max(1, packet[1] & 0x3f);
+  }
+
+  return samplesPerFrame * frameCount;
+}
+
+function buildOggPage(
+  packets: Uint8Array[],
+  headerType: number,
+  granulePosition: bigint,
+  serialNumber: number,
+  pageSequence: number
+): Uint8Array {
+  const lacing: number[] = [];
+  let payloadBytes = 0;
+  for (const pkt of packets) {
+    payloadBytes += pkt.byteLength;
+    let remaining = pkt.byteLength;
+    while (remaining >= 255) {
+      lacing.push(255);
+      remaining -= 255;
+    }
+    lacing.push(remaining);
+  }
+
+  const headerSize = 27 + lacing.length;
+  const page = new Uint8Array(headerSize + payloadBytes);
+  const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+
+  // 'OggS' capture pattern
+  page[0] = 0x4f;
+  page[1] = 0x67;
+  page[2] = 0x67;
+  page[3] = 0x53;
+  page[4] = 0; // stream_structure_version
+  page[5] = headerType & 0xff;
+  view.setBigInt64(6, granulePosition, true);
+  view.setUint32(14, serialNumber >>> 0, true);
+  view.setUint32(18, pageSequence >>> 0, true);
+  view.setUint32(22, 0, true); // CRC placeholder
+  page[26] = lacing.length;
+  for (let i = 0; i < lacing.length; i++) {
+    page[27 + i] = lacing[i];
+  }
+
+  let cursor = headerSize;
+  for (const pkt of packets) {
+    page.set(pkt, cursor);
+    cursor += pkt.byteLength;
+  }
+
+  const crc = oggCrc32(page);
+  view.setUint32(22, crc, true);
+  return page;
+}
+
+export interface OggOpusMuxOptions {
+  channels?: number;
+  inputSampleRate?: number;
+  preSkip?: number;
+  serialNumber?: number;
+  vendor?: string;
+  totalSamples48k?: number;
+}
+
+/**
+ * Wraps raw Opus packets into a spec-compliant RFC 7845 Ogg Opus stream
+ * (`OpusHead` BOS page -> `OpusTags` page -> audio data pages ending with EOS).
+ * Natively playable in Apple Podcasts, Overcast, Pocket Casts, Safari, Chrome, and Anki.
+ */
+export function muxOpusPacketsToOgg(
+  packets: Uint8Array[],
+  options: OggOpusMuxOptions = {}
+): Uint8Array {
+  const channels = Math.max(1, Math.min(2, options.channels ?? 1));
+  const inputSampleRate = Math.max(8000, Math.round(options.inputSampleRate ?? 48000));
+  const preSkip = Math.max(0, Math.min(65535, Math.round(options.preSkip ?? 312)));
+  const serialNumber = (options.serialNumber ?? 0x4b4f544f) >>> 0; // 'KOTO'
+  const vendor = options.vendor ?? 'KotoStream';
+
+  // Page 0: OpusHead (19 bytes, BOS = 0x02)
+  const opusHead = new Uint8Array(19);
+  const headView = new DataView(opusHead.buffer);
+  const magicHead = 'OpusHead';
+  for (let i = 0; i < 8; i++) opusHead[i] = magicHead.charCodeAt(i);
+  opusHead[8] = 1; // version
+  opusHead[9] = channels;
+  headView.setUint16(10, preSkip, true);
+  headView.setUint32(12, inputSampleRate, true);
+  headView.setInt16(16, 0, true); // output gain
+  opusHead[18] = 0; // channel mapping family 0 (mono/stereo)
+
+  // Page 1: OpusTags
+  const vendorBytes = new TextEncoder().encode(vendor);
+  const opusTags = new Uint8Array(8 + 4 + vendorBytes.byteLength + 4);
+  const tagsView = new DataView(opusTags.buffer);
+  const magicTags = 'OpusTags';
+  for (let i = 0; i < 8; i++) opusTags[i] = magicTags.charCodeAt(i);
+  tagsView.setUint32(8, vendorBytes.byteLength, true);
+  opusTags.set(vendorBytes, 12);
+  tagsView.setUint32(12 + vendorBytes.byteLength, 0, true); // 0 user comments
+
+  const pages: Uint8Array[] = [];
+  let seq = 0;
+  pages.push(buildOggPage([opusHead], 0x02, 0n, serialNumber, seq++));
+  pages.push(buildOggPage([opusTags], 0x00, 0n, serialNumber, seq++));
+
+  // Audio pages: batch up to ~50 packets (~1s) while strictly staying <= 255 lacing segments per page
+  let granule = 0n;
+  let prevPageGranule = 0n;
+  let batch: Uint8Array[] = [];
+  let batchSegments = 0;
+
+  const flushBatch = (isLast: boolean) => {
+    if (batch.length === 0) return;
+    let finalGranule = granule;
+    if (isLast && options.totalSamples48k !== undefined && options.totalSamples48k > 0) {
+      const exactEnd = BigInt(Math.round(options.totalSamples48k) + preSkip);
+      if (exactEnd > prevPageGranule && exactEnd <= granule) {
+        finalGranule = exactEnd;
+      }
+    }
+    pages.push(buildOggPage(batch, isLast ? 0x04 : 0x00, finalGranule, serialNumber, seq++));
+    prevPageGranule = finalGranule;
+    batch = [];
+    batchSegments = 0;
+  };
+
+  for (let i = 0; i < packets.length; i++) {
+    const pkt = packets[i];
+    const pktSegs = Math.floor(pkt.byteLength / 255) + 1;
+    if (batch.length > 0 && (batchSegments + pktSegs > 255 || batch.length >= 50)) {
+      flushBatch(false);
+    }
+    batch.push(pkt);
+    batchSegments += pktSegs;
+    granule += BigInt(getOpusPacketSamples48k(pkt));
+  }
+
+  if (batch.length > 0) {
+    flushBatch(true);
+  } else {
+    // Empty audio stream still needs an EOS page
+    pages.push(buildOggPage([new Uint8Array(0)], 0x04, BigInt(preSkip), serialNumber, seq++));
+  }
+
+  let totalBytes = 0;
+  for (const p of pages) totalBytes += p.byteLength;
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const p of pages) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
+}
+
+interface WebCodecsAudioDataLike {
+  close(): void;
+}
+
+interface WebCodecsEncodedChunkLike {
+  byteLength: number;
+  copyTo(destination: BufferSource): void;
+}
+
+interface WebCodecsAudioEncoderLike {
+  configure(config: {
+    codec: string;
+    sampleRate: number;
+    numberOfChannels: number;
+    bitrate: number;
+  }): void;
+  encode(data: WebCodecsAudioDataLike): void;
+  flush(): Promise<void>;
+  close(): void;
+}
+
+interface WebCodecsGlobals {
+  AudioEncoder?: {
+    new (init: {
+      output: (chunk: WebCodecsEncodedChunkLike) => void;
+      error: (err: unknown) => void;
+    }): WebCodecsAudioEncoderLike;
+    isConfigSupported?: (config: {
+      codec: string;
+      sampleRate: number;
+      numberOfChannels: number;
+      bitrate: number;
+    }) => Promise<{ supported?: boolean }>;
+  };
+  AudioData?: new (init: {
+    format: 'f32-planar';
+    sampleRate: number;
+    numberOfFrames: number;
+    numberOfChannels: number;
+    timestamp: number;
+    data: Float32Array;
+  }) => WebCodecsAudioDataLike;
+}
+
+function downmixToMonoFloat32(left: Float32Array, right: Float32Array): Float32Array {
+  if (!right || right === left || right.length === 0) {
+    return left;
+  }
+  const len = Math.min(left.length, right.length);
+  const mono = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    mono[i] = (left[i] + right[i]) * 0.5;
+  }
+  return mono;
+}
+
+/**
+ * Encodes PCM audio into a compact format for podcast feeds and Anki cards:
+ * - Fast path: WebCodecs `AudioEncoder` (Opus) muxed into RFC 7845 Ogg Opus (~100x faster than real-time).
+ * - Automatic fallback: Mono 16-bit <= 24 kHz WAV when WebCodecs is unavailable or fails.
+ */
+export async function encodeAudioCompact(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+  options?: { bitrateKbps?: number; preferOpus?: boolean }
+): Promise<CompactAudioResult> {
+  const bitrateKbps = Math.max(16, Math.min(192, Math.round(options?.bitrateKbps ?? 48)));
+  const preferOpus = options?.preferOpus ?? true;
+  const safeSampleRate = sampleRate > 0 ? sampleRate : 24000;
+  const durationSec = left.length / safeSampleRate;
+
+  if (left.length === 0 || sampleRate <= 0) {
+    const emptyWav = encodeWav(new Int16Array(0), safeSampleRate, 1);
+    return {
+      base64: uint8ToBase64(emptyWav),
+      mimeType: 'audio/wav',
+      bytes: emptyWav.byteLength,
+      codec: 'wav',
+      durationSec: 0,
+    };
+  }
+
+  const mono = downmixToMonoFloat32(left, right);
+
+  // Fast path: WebCodecs AudioEncoder -> RFC 7845 Ogg Opus
+  const wc = globalThis as unknown as WebCodecsGlobals;
+  if (preferOpus && typeof wc.AudioEncoder === 'function' && typeof wc.AudioData === 'function') {
+    try {
+      const opusRate = 48000;
+      const config = {
+        codec: 'opus',
+        sampleRate: opusRate,
+        numberOfChannels: 1,
+        bitrate: bitrateKbps * 1000,
+      };
+
+      let supported = true;
+      if (typeof wc.AudioEncoder.isConfigSupported === 'function') {
+        const support = await wc.AudioEncoder.isConfigSupported(config);
+        supported = Boolean(support?.supported);
+      }
+
+      if (supported) {
+        const mono48k =
+          Math.abs(safeSampleRate - opusRate) < 1
+            ? mono
+            : resampleFloat32(mono, safeSampleRate, opusRate);
+
+        const preSkip = 312;
+        const packets: Uint8Array[] = [];
+        let encodeError: unknown = null;
+
+        const encoder = new wc.AudioEncoder({
+          output: (chunk) => {
+            const buf = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(buf);
+            packets.push(buf);
+          },
+          error: (err) => {
+            encodeError = err;
+          },
+        });
+
+        try {
+          encoder.configure(config);
+          // Append trailing lookahead padding so final syllable is never clipped by Opus pre-skip
+          const padded = new Float32Array(mono48k.length + preSkip);
+          padded.set(mono48k, 0);
+
+          const chunkFrames = opusRate; // 1.0s blocks
+          for (let offset = 0; offset < padded.length; offset += chunkFrames) {
+            if (encodeError) break;
+            const end = Math.min(padded.length, offset + chunkFrames);
+            const slice = padded.slice(offset, end);
+            const audioData = new wc.AudioData({
+              format: 'f32-planar',
+              sampleRate: opusRate,
+              numberOfFrames: slice.length,
+              numberOfChannels: 1,
+              timestamp: Math.round((offset / opusRate) * 1_000_000),
+              data: slice,
+            });
+            try {
+              encoder.encode(audioData);
+            } finally {
+              audioData.close();
+            }
+          }
+
+          if (!encodeError) {
+            await encoder.flush();
+          }
+        } finally {
+          try {
+            encoder.close();
+          } catch {
+            // ignore close error
+          }
+        }
+
+        if (!encodeError && packets.length > 0) {
+          const oggBytes = muxOpusPacketsToOgg(packets, {
+            channels: 1,
+            inputSampleRate: safeSampleRate,
+            preSkip,
+            totalSamples48k: mono48k.length,
+          });
+          return {
+            base64: uint8ToBase64(oggBytes),
+            mimeType: 'audio/ogg; codecs=opus',
+            bytes: oggBytes.byteLength,
+            codec: 'opus',
+            durationSec,
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to WAV fallback
+    }
+  }
+
+  // Seamless fallback: Mono 16-bit WAV (capped at 24 kHz for compact speech)
+  const wavRate = safeSampleRate > 24000 ? 24000 : safeSampleRate;
+  const wavFloat =
+    Math.abs(safeSampleRate - wavRate) < 1
+      ? mono
+      : resampleFloat32(mono, safeSampleRate, wavRate);
+  const pcm16 = new Int16Array(wavFloat.length);
+  for (let i = 0; i < wavFloat.length; i++) {
+    pcm16[i] = floatToInt16(wavFloat[i]);
+  }
+  const wavBytes = encodeWav(pcm16, wavRate, 1);
+  return {
+    base64: uint8ToBase64(wavBytes),
+    mimeType: 'audio/wav',
+    bytes: wavBytes.byteLength,
+    codec: 'wav',
+    durationSec,
+  };
 }
