@@ -352,7 +352,7 @@ export async function captureCleanVideoScreenshot(
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         ctx.drawImage(video, 0, 0, width, height);
         if (!isBlankOrBlackCanvas(ctx, width, height)) {

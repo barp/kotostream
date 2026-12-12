@@ -5,7 +5,6 @@ import {
   TARGET_SAMPLE_RATE,
   TimestampedAudioRing,
   encodeWav,
-  interleaveStereoToInt16,
   masterSentenceAudioPcm,
   resampleTo16k,
   trimSilencePcm,
@@ -22,7 +21,6 @@ let mediaStream: MediaStream | null = null;
 let audioContext: AudioContext | null = null;
 let sourceNode: MediaStreamAudioSourceNode | null = null;
 let workletNode: AudioWorkletNode | null = null;
-let processorNode: ScriptProcessorNode | null = null;
 let passthroughGain: GainNode | null = null;
 let muteGain: GainNode | null = null;
 let captureSessionId = 0;
@@ -418,79 +416,48 @@ async function attachCaptureNode(
   mute: GainNode,
   sessionId: number
 ): Promise<boolean> {
-  if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-    try {
-      const workletUrl = chrome.runtime.getURL('capture-worklet.js');
-      await ctx.audioWorklet.addModule(workletUrl);
-      if (sessionId !== captureSessionId) return false;
-
-      const node = new AudioWorkletNode(ctx, 'kotostream-capture-processor', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-        channelCount: 2,
-        channelCountMode: 'explicit',
-        channelInterpretation: 'speakers',
-      });
-
-      node.port.onmessage = (event: MessageEvent) => {
-        if (sessionId !== captureSessionId || !isCapturing) return;
-        const data = event.data as
-          | {
-              type?: string;
-              stereoBuf?: ArrayBuffer;
-              monoBuf?: ArrayBuffer;
-              frameCount?: number;
-              rms?: number;
-              discontinuous?: boolean;
-            }
-          | undefined;
-        if (!data || data.type !== 'chunk' || !data.stereoBuf || !data.monoBuf) return;
-        handleCapturedAudioBlock(
-          new Int16Array(data.stereoBuf),
-          new Float32Array(data.monoBuf),
-          data.frameCount ?? 1024,
-          data.rms ?? 0,
-          Boolean(data.discontinuous)
-        );
-      };
-
-      src.connect(node);
-      node.connect(mute);
-      workletNode = node;
-      return true;
-    } catch (err) {
-      if (sessionId !== captureSessionId) return false;
-      console.warn('[KotoStream] AudioWorklet failed, falling back to ScriptProcessorNode:', err);
-      // Fall through cleanly to ScriptProcessorNode fallback
-    }
+  if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+    throw new Error('AudioWorklet is not supported in this browser context.');
   }
 
-  // Fallback for environments without AudioWorklet: use larger 4096-sample buffer to minimize dropouts
-  const proc = ctx.createScriptProcessor(4096, 2, 2);
-  proc.channelCount = 2;
-  proc.channelCountMode = 'explicit';
-  proc.channelInterpretation = 'speakers';
-  proc.onaudioprocess = (event) => {
+  const workletUrl = chrome.runtime.getURL('capture-worklet.js');
+  await ctx.audioWorklet.addModule(workletUrl);
+  if (sessionId !== captureSessionId) return false;
+
+  const node = new AudioWorkletNode(ctx, 'kotostream-capture-processor', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    channelCount: 2,
+    channelCountMode: 'explicit',
+    channelInterpretation: 'speakers',
+  });
+
+  node.port.onmessage = (event: MessageEvent) => {
     if (sessionId !== captureSessionId || !isCapturing) return;
-    const left = event.inputBuffer.getChannelData(0);
-    const right = event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : null;
-    const len = left.length;
-    const mono = new Float32Array(len);
-    let sumSq = 0;
-    for (let i = 0; i < len; i++) {
-      const sample = right ? (left[i] + right[i]) * 0.5 : left[i];
-      mono[i] = sample;
-      sumSq += sample * sample;
-    }
-    const rms = Math.sqrt(sumSq / len);
-    const stereoFrame = interleaveStereoToInt16(left, right ?? left);
-    handleCapturedAudioBlock(stereoFrame, mono, len, rms);
+    const data = event.data as
+      | {
+          type?: string;
+          stereoBuf?: ArrayBuffer;
+          monoBuf?: ArrayBuffer;
+          frameCount?: number;
+          rms?: number;
+          discontinuous?: boolean;
+        }
+      | undefined;
+    if (!data || data.type !== 'chunk' || !data.stereoBuf || !data.monoBuf) return;
+    handleCapturedAudioBlock(
+      new Int16Array(data.stereoBuf),
+      new Float32Array(data.monoBuf),
+      data.frameCount ?? 1024,
+      data.rms ?? 0,
+      Boolean(data.discontinuous)
+    );
   };
 
-  src.connect(proc);
-  proc.connect(mute);
-  processorNode = proc;
+  src.connect(node);
+  node.connect(mute);
+  workletNode = node;
   return true;
 }
 
@@ -679,16 +646,6 @@ function stopCapture() {
       // ignore
     }
     workletNode = null;
-  }
-
-  if (processorNode) {
-    processorNode.onaudioprocess = null;
-    try {
-      processorNode.disconnect();
-    } catch {
-      // ignore
-    }
-    processorNode = null;
   }
 
   if (sourceNode) {

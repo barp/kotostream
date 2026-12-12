@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  captureCleanVideoScreenshot,
   computeRenderedVideoRect,
   computeVideoCropBox,
   temporarilyHideNonVideoOverlays,
@@ -163,5 +164,48 @@ describe('clean video screenshot cropping', () => {
     expect(amazonNavbar.style.getPropertyValue('opacity')).toBe('');
     expect(video.controls).toBe(true);
     expect(video.textTracks[0].mode).toBe('showing');
+  });
+
+  it('creates the direct video readback canvas with willReadFrequently enabled', async () => {
+    const getContext = vi.fn().mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: vi.fn().mockReturnValue({ data: new Uint8ClampedArray([120, 80, 40, 255]) }),
+    });
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext,
+      toDataURL: vi.fn().mockReturnValue('data:image/webp;base64,abc'),
+    };
+    const origDocument = globalThis.document;
+    vi.stubGlobal('document', {
+      createElement: vi.fn().mockReturnValue(fakeCanvas),
+    });
+
+    try {
+      const video = {
+        isConnected: true,
+        videoWidth: 1280,
+        videoHeight: 720,
+      } as unknown as HTMLVideoElement;
+
+      const shot = await captureCleanVideoScreenshot(
+        video,
+        { format: 'webp', maxHeight: 360, quality: 0.85 },
+        () => {},
+        () => {}
+      );
+
+      expect(getContext).toHaveBeenCalledWith('2d', { willReadFrequently: true });
+      expect(shot).toEqual({
+        dataUrl: 'data:image/webp;base64,abc',
+        width: 640,
+        height: 360,
+        format: 'webp',
+        method: 'canvas',
+      });
+    } finally {
+      vi.stubGlobal('document', origDocument);
+    }
   });
 });
