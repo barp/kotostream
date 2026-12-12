@@ -96,7 +96,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["icons/*"],
+      "resources": ["icons/*", "capture-worklet.js"],
       "matches": ["<all_urls>"]
     }
   ]
