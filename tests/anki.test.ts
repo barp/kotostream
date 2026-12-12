@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildAnkiFieldPreview,
   buildAnkiNotePayload,
   exportCardsToTsv,
+  exportCardToAnki,
   formatSentenceHtml,
   formatWordWithFurigana,
 } from '../src/core/anki';
@@ -94,5 +95,77 @@ describe('Migaku-style anki helpers', () => {
     expect(tsv).toBe(
       '約束\tやくそく\tpromise; agreement\t絶対にあの約束を守る。\tI will definitely keep that promise.\tPrime Video Anime'
     );
+  });
+});
+
+describe('exportCardToAnki cloud media support', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('fetches cloud screenshotUrl and audioUrl and uploads them to AnkiConnect before adding the note', async () => {
+    const ankiCalls: Array<{ action: string; params: Record<string, unknown> }> = [];
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://convex.cloud/storage/img_1') {
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { 'content-type': 'image/webp' },
+        });
+      }
+      if (url === 'https://convex.cloud/storage/aud_1') {
+        return new Response(new Uint8Array([4, 5, 6]), {
+          status: 200,
+          headers: { 'content-type': 'audio/wav' },
+        });
+      }
+      if (url === DEFAULT_SETTINGS.anki.url) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          action: string;
+          params: Record<string, unknown>;
+        };
+        ankiCalls.push({ action: body.action, params: body.params });
+        if (body.action === 'storeMediaFile') {
+          return new Response(JSON.stringify({ result: body.params.filename, error: null }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (body.action === 'addNote') {
+          return new Response(JSON.stringify({ result: 987654321, error: null }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const noteId = await exportCardToAnki(
+      {
+        ...sampleCard,
+        screenshotUrl: 'https://convex.cloud/storage/img_1',
+        screenshotFormat: 'webp',
+        audioUrl: 'https://convex.cloud/storage/aud_1',
+        audioMimeType: 'audio/wav',
+      },
+      DEFAULT_SETTINGS.anki
+    );
+
+    expect(noteId).toBe(987654321);
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+    expect(ankiCalls[0]).toEqual({
+      action: 'storeMediaFile',
+      params: { filename: 'kotostream_card_123.webp', data: btoa('\x01\x02\x03') },
+    });
+    expect(ankiCalls[1]).toEqual({
+      action: 'storeMediaFile',
+      params: { filename: 'kotostream_card_123.wav', data: btoa('\x04\x05\x06') },
+    });
+    expect(ankiCalls[2].action).toBe('addNote');
+    const note = ankiCalls[2].params.note as { fields: Record<string, string> };
+    expect(note.fields.Image).toBe('<img src="kotostream_card_123.webp">');
+    expect(note.fields['Sentence Audio']).toBe('[sound:kotostream_card_123.wav]');
   });
 });

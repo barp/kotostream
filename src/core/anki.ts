@@ -274,30 +274,51 @@ export function buildAnkiFieldPreview(
 
 /**
  * Uploads screenshot/audio media (if enabled) and adds a note to Anki via AnkiConnect.
+ * Supports both in-memory media (`screenshotDataUrl` / `audioBase64`) and cloud storage URLs
+ * (`screenshotUrl` / `audioUrl`).
  */
 export async function exportCardToAnki(card: MinedCard, settings: AnkiSettings): Promise<number> {
   const mediaFilenames: { image?: string; audio?: string } = {};
   const safeId = card.id.replace(/[^a-zA-Z0-9_-]/g, '');
 
-  if (settings.includeScreenshot && card.screenshotDataUrl) {
-    const base64 = stripDataUrlPrefix(card.screenshotDataUrl);
+  if (settings.includeScreenshot && (card.screenshotDataUrl || card.screenshotUrl)) {
+    let base64 = '';
+    let detectedMime = '';
+    if (card.screenshotDataUrl) {
+      base64 = stripDataUrlPrefix(card.screenshotDataUrl);
+      const mimeMatch = card.screenshotDataUrl.match(/^data:([^;]+);base64,/i);
+      detectedMime = mimeMatch?.[1] ?? '';
+    } else if (card.screenshotUrl) {
+      const fetched = await fetchUrlAsBase64(card.screenshotUrl);
+      base64 = fetched.base64;
+      detectedMime = fetched.mimeType;
+    }
+
     if (base64) {
-      const ext = card.screenshotFormat ?? settings.screenshotFormat ?? 'webp';
+      const ext = resolveImageExt(card.screenshotFormat, detectedMime, settings.screenshotFormat);
       const filename = `kotostream_${safeId}.${ext}`;
       await invokeAnkiConnect('storeMediaFile', { filename, data: base64 }, settings.url);
       mediaFilenames.image = filename;
     }
   }
 
-  if (settings.includeAudio && card.audioBase64) {
-    const ext = card.audioMimeType?.includes('wav')
-      ? 'wav'
-      : card.audioMimeType?.includes('ogg')
-        ? 'ogg'
-        : 'webm';
-    const filename = `kotostream_${safeId}.${ext}`;
-    await invokeAnkiConnect('storeMediaFile', { filename, data: card.audioBase64 }, settings.url);
-    mediaFilenames.audio = filename;
+  if (settings.includeAudio && (card.audioBase64 || card.audioUrl)) {
+    let audioBase64 = '';
+    let audioMime = card.audioMimeType ?? '';
+    if (card.audioBase64) {
+      audioBase64 = stripDataUrlPrefix(card.audioBase64);
+    } else if (card.audioUrl) {
+      const fetched = await fetchUrlAsBase64(card.audioUrl);
+      audioBase64 = fetched.base64;
+      if (!audioMime) audioMime = fetched.mimeType;
+    }
+
+    if (audioBase64) {
+      const ext = resolveAudioExt(audioMime);
+      const filename = `kotostream_${safeId}.${ext}`;
+      await invokeAnkiConnect('storeMediaFile', { filename, data: audioBase64 }, settings.url);
+      mediaFilenames.audio = filename;
+    }
   }
 
   const note = buildAnkiNotePayload(card, settings, mediaFilenames);
@@ -318,4 +339,39 @@ export function exportCardsToTsv(cards: MinedCard[]): string {
 function stripDataUrlPrefix(dataUrl: string): string {
   const idx = dataUrl.indexOf('base64,');
   return idx >= 0 ? dataUrl.slice(idx + 7) : dataUrl;
+}
+
+function resolveImageExt(
+  cardFormat?: string,
+  mimeType?: string,
+  settingsFormat?: string
+): string {
+  if (cardFormat) return cardFormat;
+  if (mimeType?.includes('png')) return 'png';
+  if (mimeType?.includes('jpeg') || mimeType?.includes('jpg')) return 'jpeg';
+  if (mimeType?.includes('webp')) return 'webp';
+  return settingsFormat ?? 'webp';
+}
+
+function resolveAudioExt(mimeType?: string): string {
+  if (mimeType?.includes('wav')) return 'wav';
+  if (mimeType?.includes('ogg')) return 'ogg';
+  if (mimeType?.includes('mpeg') || mimeType?.includes('mp3')) return 'mp3';
+  if (mimeType?.includes('mp4') || mimeType?.includes('m4a')) return 'm4a';
+  return 'webm';
+}
+
+async function fetchUrlAsBase64(url: string): Promise<{ base64: string; mimeType: string }> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch card media (HTTP ${response.status})`);
+  }
+  const mimeType = response.headers.get('content-type') ?? '';
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return { base64: btoa(binary), mimeType };
 }

@@ -6,6 +6,7 @@ import {
   getMinedCardCount,
   getMinedCards,
   getVocabMap,
+  markAllCardsSentToAnki,
   markCardSentToAnki,
   setWordStatus,
 } from '../src/core/storage';
@@ -228,7 +229,26 @@ describe('backend-only mined cards history (cloud media storage, no local copy)'
     expect(afterMark[0].ankiNoteId).toBe(123456789);
     expect(typeof afterMark[0].ankiSentAt).toBe('number');
 
-    // Delete card from BE history
+    // Mark multiple cards sent via markAllCardsSentToAnki
+    const second = await addMinedCard({
+      word: '希望',
+      reading: 'きぼう',
+      meaning: 'hope',
+      sentence: '希望を持つ。',
+      sourceTitle: 'Prime Video',
+      sourceUrl: 'https://www.primevideo.com/detail/test',
+      audioBase64: 'UklGR_FULL_48KHZ_STEREO_WAV',
+      audioMimeType: 'audio/wav',
+      screenshotDataUrl: 'data:image/webp;base64,FULL_SHOT',
+      screenshotFormat: 'webp',
+    });
+    const markedCount = await markAllCardsSentToAnki([second.id]);
+    expect(markedCount).toBe(1);
+    const afterBatchMark = await getMinedCards();
+    expect(typeof afterBatchMark.find((c) => c.id === second.id)?.ankiSentAt).toBe('number');
+
+    // Delete cards from BE history
+    await deleteMinedCard(second.id);
     await deleteMinedCard(created.id);
     expect(await getMinedCards()).toHaveLength(0);
     expect(await getMinedCardCount()).toBe(0);

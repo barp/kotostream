@@ -368,11 +368,33 @@ export async function markCardSentToAnki(
   if (!hasChromeRuntimeMessaging()) return;
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return;
-  await chrome.runtime.sendMessage({
+  const res = (await chrome.runtime.sendMessage({
     type: 'CARDS_MARK_ANKI_SENT',
     cardId,
     ankiNoteId,
-  } satisfies ExtensionMessage);
+  } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'Failed to mark card as sent to Anki.');
+  }
+}
+
+export async function markAllCardsSentToAnki(cardIds: string[]): Promise<number> {
+  if (cardIds.length === 0 || !hasChromeRuntimeMessaging()) return 0;
+  const auth = await getStoredConvexAuth();
+  if (!auth?.sessionToken) return 0;
+
+  let updated = 0;
+  const batchSize = 6;
+  for (let i = 0; i < cardIds.length; i += batchSize) {
+    const batch = cardIds.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (cardId) => {
+        await markCardSentToAnki(cardId);
+        updated++;
+      })
+    );
+  }
+  return updated;
 }
 
 export async function deleteMinedCard(cardId: string): Promise<void> {

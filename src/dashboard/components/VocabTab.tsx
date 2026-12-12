@@ -4,8 +4,11 @@ import {
   bulkImportVocabEntries,
   deleteMinedCard,
   getVocabMap,
+  markAllCardsSentToAnki,
+  markCardSentToAnki,
   setWordStatus,
 } from '../../core/storage';
+import { exportCardsToTsv, exportCardToAnki, testAnkiConnection } from '../../core/anki';
 import {
   type ImportableStatus,
   type MigakuImportEntry,
@@ -13,7 +16,7 @@ import {
   parseMigakuExport,
   parseMigakuFile,
 } from '../../core/migaku-import';
-import { CheckIcon, CopyIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
+import { CheckIcon, CopyIcon, DownloadIcon, PlayIcon, StopIcon, UploadIcon } from '../../components/Icons';
 
 const CARDS_PER_PAGE = 25;
 const VOCAB_PER_PAGE = 50;
@@ -36,6 +39,7 @@ interface VocabTabProps {
 }
 
 export const VocabTab: React.FC<VocabTabProps> = ({
+  settings,
   cards,
   vocabMap,
   onReload,
@@ -43,10 +47,15 @@ export const VocabTab: React.FC<VocabTabProps> = ({
 }) => {
   // Mined cards filter & pagination
   const [cardSearch, setCardSearch] = useState('');
+  const [showUnsentOnly, setShowUnsentOnly] = useState(false);
   const [cardPage, setCardPage] = useState(1);
+  const [syncingCardId, setSyncingCardId] = useState<string | null>(null);
+  const [batchSendingAnki, setBatchSendingAnki] = useState<{ done: number; total: number } | null>(null);
   const [playingCardId, setPlayingCardId] = useState<string | null>(null);
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
+  const [confirmMarkAllSent, setConfirmMarkAllSent] = useState(false);
+  const [markingAllSent, setMarkingAllSent] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -94,6 +103,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
   const filteredCards = useMemo(() => {
     const q = cardSearch.trim().toLowerCase();
     return cards.filter((c) => {
+      if (showUnsentOnly && (c.ankiNoteId || c.ankiSentAt)) return false;
       if (!q) return true;
       return (
         c.word.toLowerCase().includes(q) ||
@@ -103,7 +113,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         (c.translation ?? '').toLowerCase().includes(q)
       );
     });
-  }, [cards, cardSearch]);
+  }, [cards, cardSearch, showUnsentOnly]);
 
   const totalCardPages = Math.max(1, Math.ceil(filteredCards.length / CARDS_PER_PAGE));
   const safeCardPage = Math.min(cardPage, totalCardPages);
@@ -147,6 +157,107 @@ export const VocabTab: React.FC<VocabTabProps> = ({
     (safeVocabPage - 1) * VOCAB_PER_PAGE,
     safeVocabPage * VOCAB_PER_PAGE
   );
+
+  const unsentCards = useMemo(
+    () => cards.filter((c) => !c.ankiNoteId && !c.ankiSentAt),
+    [cards]
+  );
+  const unsentCardsCount = unsentCards.length;
+
+  const handleSendAllUnsentToAnki = async () => {
+    if (unsentCards.length === 0 || batchSendingAnki || syncingCardId || markingAllSent) return;
+    const toSend = [...unsentCards];
+    setBatchSendingAnki({ done: 0, total: toSend.length });
+    let sent = 0;
+    let failed = 0;
+    let lastError = '';
+    try {
+      try {
+        await testAnkiConnection(settings.anki.url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'AnkiConnect unavailable';
+        onNotice('error', `Cannot connect to Anki (${msg}). Open Anki Desktop with AnkiConnect and try again.`);
+        return;
+      }
+
+      for (let i = 0; i < toSend.length; i++) {
+        const card = toSend[i];
+        try {
+          const noteId = await exportCardToAnki(card, settings.anki);
+          await markCardSentToAnki(card.id, noteId);
+          sent++;
+        } catch (err) {
+          failed++;
+          lastError = err instanceof Error ? err.message : 'AnkiConnect error';
+          if (/failed to fetch|networkerror|econnrefused/i.test(lastError)) {
+            onNotice(
+              'error',
+              `Lost connection to Anki after exporting ${sent}/${toSend.length} cards (${lastError}).`
+            );
+            await onReload();
+            return;
+          }
+        }
+        setBatchSendingAnki({ done: i + 1, total: toSend.length });
+      }
+      await onReload();
+      if (failed === 0) {
+        onNotice('success', `Exported all ${sent} unsent card${sent === 1 ? '' : 's'} to Anki!`);
+      } else {
+        onNotice(
+          'error',
+          `Exported ${sent}/${toSend.length} cards (${failed} failed: ${lastError})`
+        );
+      }
+    } finally {
+      setBatchSendingAnki(null);
+    }
+  };
+
+  const handleMarkAllSentToAnki = async () => {
+    if (unsentCards.length === 0 || markingAllSent) return;
+    setConfirmMarkAllSent(false);
+    setMarkingAllSent(true);
+    try {
+      const updatedCount = await markAllCardsSentToAnki(unsentCards.map((c) => c.id));
+      await onReload();
+      onNotice(
+        'success',
+        `Marked ${updatedCount} card${updatedCount === 1 ? '' : 's'} as Sent to Anki.`
+      );
+    } catch {
+      onNotice('error', 'Failed to mark cards as sent.');
+    } finally {
+      setMarkingAllSent(false);
+    }
+  };
+
+  const handleSyncCardToAnki = async (card: MinedCard) => {
+    if (card.ankiNoteId || card.ankiSentAt || syncingCardId || batchSendingAnki || markingAllSent) return;
+    setSyncingCardId(card.id);
+    try {
+      const noteId = await exportCardToAnki(card, settings.anki);
+      await markCardSentToAnki(card.id, noteId);
+      await onReload();
+      onNotice('success', `Exported “${card.word}” to Anki (Note #${noteId})`);
+    } catch (err) {
+      onNotice('error', err instanceof Error ? err.message : 'Anki export failed');
+    } finally {
+      setSyncingCardId(null);
+    }
+  };
+
+  const handleDownloadTsv = () => {
+    const target = filteredCards.length !== cards.length ? filteredCards : cards;
+    const tsv = exportCardsToTsv(target);
+    const blob = new Blob([tsv], { type: 'text/tab-separated-values;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kotostream-cards-${new Date().toISOString().slice(0, 10)}.tsv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handlePlayCardAudio = async (card: MinedCard) => {
     const wasPlayingThis = playingCardId === card.id;
@@ -371,15 +482,79 @@ export const VocabTab: React.FC<VocabTabProps> = ({
         )}
       </div>
 
-      {/* Mined Cards History Panel */}
+      {/* Mined Cards Gallery Panel */}
       <div className="panel">
-        <div className="mb-md">
-          <h2>
-            Mined Cards ({cardSearch.trim() ? `${filteredCards.length} / ${cards.length}` : cards.length})
-          </h2>
-          <p className="panel-desc no-margin">
-            History of cards you&apos;ve created while watching.
-          </p>
+        <div className="row between mb-md">
+          <div>
+            <h2>
+              Mined Cards ({cardSearch.trim() || showUnsentOnly ? `${filteredCards.length} / ${cards.length}` : cards.length})
+            </h2>
+            <p className="panel-desc no-margin">
+              Review your mined moments, replay sentence audio, sync to AnkiConnect, or export as TSV.
+            </p>
+          </div>
+          <div className="row tight">
+            {unsentCardsCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={Boolean(batchSendingAnki) || Boolean(syncingCardId) || confirmMarkAllSent || markingAllSent}
+                onClick={() => void handleSendAllUnsentToAnki()}
+                title="Export all unsent mined cards to Anki via AnkiConnect"
+              >
+                {batchSendingAnki
+                  ? `Sending ${batchSendingAnki.done}/${batchSendingAnki.total}…`
+                  : `Send All to Anki (${unsentCardsCount})`}
+              </button>
+            )}
+            {unsentCardsCount > 0 &&
+              (confirmMarkAllSent ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={markingAllSent}
+                    onClick={() => void handleMarkAllSentToAnki()}
+                  >
+                    <CheckIcon size={12} /> Confirm ({unsentCardsCount})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={markingAllSent}
+                    onClick={() => setConfirmMarkAllSent(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={Boolean(batchSendingAnki) || Boolean(syncingCardId) || markingAllSent}
+                  onClick={() => setConfirmMarkAllSent(true)}
+                  title="Mark all currently unsent cards as already exported to Anki"
+                >
+                  <CheckIcon size={12} /> {markingAllSent ? 'Marking…' : `Mark All Sent (${unsentCardsCount})`}
+                </button>
+              ))}
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={handleDownloadTsv}
+              disabled={filteredCards.length === 0}
+              title={
+                filteredCards.length !== cards.length
+                  ? `Export ${filteredCards.length} filtered cards as TSV`
+                  : 'Export all mined cards as TSV'
+              }
+            >
+              <DownloadIcon size={13} />{' '}
+              {filteredCards.length !== cards.length
+                ? `Export Filtered TSV (${filteredCards.length})`
+                : 'Export TSV'}
+            </button>
+          </div>
         </div>
 
         {cards.length > 0 && (
@@ -407,6 +582,19 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 Clear
               </button>
             )}
+            {(unsentCardsCount > 0 || showUnsentOnly) && (
+              <button
+                type="button"
+                aria-pressed={showUnsentOnly}
+                className={`btn btn-sm ${showUnsentOnly ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  setShowUnsentOnly((v) => !v);
+                  setCardPage(1);
+                }}
+              >
+                Unsent only ({unsentCardsCount})
+              </button>
+            )}
           </div>
         )}
 
@@ -414,14 +602,14 @@ export const VocabTab: React.FC<VocabTabProps> = ({
           <div className="empty-state">
             <div className="empty-state-title">No mined cards yet</div>
             <p className="panel-desc no-margin">
-              Hover over any Japanese word while watching a video and click <strong>Mine Card</strong> to create a card.
+              Hover over any Japanese word while watching a video and click <strong>Mine Card</strong> to capture the frame, audio, and sentence.
             </p>
           </div>
         ) : filteredCards.length === 0 ? (
           <div className="empty-state">
             <div className="empty-state-title">No mined cards match your filter</div>
             <p className="panel-desc no-margin">
-              No mined cards matched “{cardSearch}”.
+              {cardSearch.trim() ? `No mined cards matched “${cardSearch}”.` : 'All mined cards have already been sent to Anki.'}
             </p>
             <div className="mt-md">
               <button
@@ -429,10 +617,11 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                 className="btn btn-sm"
                 onClick={() => {
                   setCardSearch('');
+                  setShowUnsentOnly(false);
                   setCardPage(1);
                 }}
               >
-                Clear search
+                Clear filters
               </button>
             </div>
           </div>
@@ -522,6 +711,18 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             {isPlaying ? 'Stop' : 'Audio'}
                           </button>
                         )}
+                        {!isSentToAnki && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            aria-label={syncingCardId === c.id ? `Sending ${c.word} to Anki` : `Send ${c.word} to Anki`}
+                            disabled={Boolean(syncingCardId) || Boolean(batchSendingAnki) || markingAllSent}
+                            onClick={() => void handleSyncCardToAnki(c)}
+                            title="Export this card to Anki via AnkiConnect"
+                          >
+                            {syncingCardId === c.id ? 'Sending…' : 'Send to Anki'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -546,6 +747,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                               type="button"
                               className="btn btn-sm btn-danger"
                               aria-label={`Confirm delete mined card ${c.word}`}
+                              disabled={Boolean(batchSendingAnki) || syncingCardId === c.id || markingAllSent}
                               onClick={() => void handleDeleteCard(c)}
                             >
                               Confirm
@@ -564,6 +766,7 @@ export const VocabTab: React.FC<VocabTabProps> = ({
                             type="button"
                             className="btn btn-sm btn-ghost-danger"
                             aria-label={`Delete mined card ${c.word}`}
+                            disabled={Boolean(batchSendingAnki) || syncingCardId === c.id || markingAllSent}
                             onClick={() => setConfirmDeleteCardId(c.id)}
                           >
                             Delete
