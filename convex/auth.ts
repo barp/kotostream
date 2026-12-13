@@ -1,11 +1,12 @@
 import { createClient, type GenericCtx } from '@convex-dev/better-auth';
 import { convex, crossDomain } from '@convex-dev/better-auth/plugins';
 import { betterAuth } from 'better-auth/minimal';
-import { bearer } from 'better-auth/plugins';
+import { bearer, emailOTP } from 'better-auth/plugins';
 import { components } from './_generated/api';
 import type { DataModel } from './_generated/dataModel';
 import { query } from './_generated/server';
 import authConfig from './auth.config';
+import { OTP_EXPIRES_IN_SECONDS, sendAuthOtpEmail } from './lib/email';
 
 export const authComponent = createClient<DataModel>(components.betterAuth);
 
@@ -21,13 +22,31 @@ export function createAuth(ctx: GenericCtx<DataModel>) {
     database: authComponent.adapter(ctx),
     emailAndPassword: {
       enabled: true,
-      requireEmailVerification: false,
+      requireEmailVerification: true,
+      revokeSessionsOnPasswordReset: true,
+    },
+    emailVerification: {
+      autoSignInAfterVerification: true,
+      sendOnSignUp: true,
+      sendOnSignIn: true,
     },
     plugins: [
       crossDomain({ siteUrl }),
       convex({ authConfig }),
       // Allows Chrome extension popup, dashboard, and MV3 service worker to authenticate via Bearer token
       bearer(),
+      emailOTP({
+        otpLength: 6,
+        expiresIn: OTP_EXPIRES_IN_SECONDS,
+        allowedAttempts: 5,
+        storeOTP: 'hashed',
+        overrideDefaultEmailVerification: true,
+        sendVerificationOnSignUp: true,
+        disableSignUp: true,
+        async sendVerificationOTP({ email, otp, type }) {
+          await sendAuthOtpEmail({ email, otp, type });
+        },
+      }),
     ],
   });
 }

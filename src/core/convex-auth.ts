@@ -11,6 +11,22 @@ export interface StoredConvexAuth {
   name?: string;
 }
 
+export type SignUpResult =
+  | { status: 'signed_in'; auth: StoredConvexAuth }
+  | { status: 'verification_required'; email: string };
+
+export class ConvexAuthError extends Error {
+  public readonly code?: string;
+  public readonly status?: number;
+
+  constructor(message: string, opts?: { code?: string; status?: number }) {
+    super(message);
+    this.name = 'ConvexAuthError';
+    this.code = opts?.code;
+    this.status = opts?.status;
+  }
+}
+
 export function getConvexUrl(): string {
   return (import.meta.env?.VITE_CONVEX_URL ?? '').trim();
 }
@@ -149,30 +165,67 @@ export async function getAuthenticatedConvexHttpClient(): Promise<ConvexHttpClie
   return client;
 }
 
-async function completeAuthFromResponse(res: Response, fallbackEmail: string): Promise<StoredConvexAuth> {
-  const body = (await res.json().catch(() => ({}))) as {
-    token?: string;
-    message?: string;
-    error?: string;
-    user?: { email?: string; name?: string };
-  };
+interface AuthJsonResponse {
+  token?: string | null;
+  code?: string;
+  message?: string;
+  error?: string;
+  success?: boolean;
+  status?: boolean;
+  user?: { email?: string; name?: string; emailVerified?: boolean };
+}
 
+function formatAuthErrorMessage(code: string | undefined, rawMessage: string | undefined, status: number): string {
+  switch (code) {
+    case 'EMAIL_NOT_VERIFIED':
+      return 'Please verify your email address before signing in. A fresh 6-digit code has been sent to your inbox.';
+    case 'INVALID_OTP':
+      return 'Invalid verification code. Please check the 6-digit code and try again.';
+    case 'OTP_EXPIRED':
+      return 'That code has expired. Request a new code and try again.';
+    case 'TOO_MANY_ATTEMPTS':
+      return 'Too many incorrect attempts. Please request a new verification code.';
+    case 'PASSWORD_TOO_SHORT':
+      return 'Password must be at least 8 characters long.';
+    case 'PASSWORD_TOO_LONG':
+      return 'Password is too long.';
+    case 'INVALID_EMAIL':
+      return 'Please enter a valid email address.';
+    default:
+      return rawMessage || `Authentication failed (${status})`;
+  }
+}
+
+function requireConvexSiteUrl(): string {
+  const siteUrl = getConvexSiteUrl();
+  if (!siteUrl) {
+    throw new ConvexAuthError('Convex is not configured. Run `npm run convex:dev` and rebuild the extension.');
+  }
+  return siteUrl;
+}
+
+async function parseAuthResponse(res: Response): Promise<AuthJsonResponse> {
+  const body = (await res.json().catch(() => ({}))) as AuthJsonResponse;
   if (!res.ok) {
-    throw new Error(body.message || body.error || `Authentication failed (${res.status})`);
+    const code = typeof body.code === 'string' ? body.code : undefined;
+    const message = formatAuthErrorMessage(code, body.message || body.error, res.status);
+    throw new ConvexAuthError(message, { code, status: res.status });
   }
+  return body;
+}
 
-  const sessionToken = res.headers.get('set-auth-token')?.trim() || body.token?.trim();
-  if (!sessionToken) {
-    throw new Error('Sign-in succeeded but no session token was returned by Better Auth.');
-  }
-
+async function finalizeSession(
+  sessionToken: string,
+  user: { email?: string; name?: string } | undefined,
+  fallbackEmail: string
+): Promise<StoredConvexAuth> {
   const { jwt, expiresAt } = await fetchConvexJwt(sessionToken);
   const auth: StoredConvexAuth = {
     sessionToken,
     jwt,
     jwtExpiresAt: expiresAt,
-    email: body.user?.email ?? fallbackEmail,
-    name: body.user?.name,
+    email: user?.email ?? fallbackEmail,
+    name: user?.name,
   };
   await setStoredConvexAuth(auth);
 
@@ -187,38 +240,116 @@ async function completeAuthFromResponse(res: Response, fallbackEmail: string): P
   return auth;
 }
 
-export async function signInWithEmail(email: string, password: string): Promise<StoredConvexAuth> {
-  const siteUrl = getConvexSiteUrl();
-  if (!siteUrl) {
-    throw new Error('Convex is not configured. Run `npm run convex:dev` and rebuild the extension.');
+async function completeAuthFromResponse(res: Response, fallbackEmail: string): Promise<StoredConvexAuth> {
+  const body = await parseAuthResponse(res);
+  const sessionToken = res.headers.get('set-auth-token')?.trim() || body.token?.trim();
+  if (!sessionToken) {
+    throw new ConvexAuthError('Sign-in succeeded but no session token was returned by Better Auth.');
   }
+  return finalizeSession(sessionToken, body.user, fallbackEmail);
+}
+
+export async function signInWithEmail(email: string, password: string): Promise<StoredConvexAuth> {
+  const siteUrl = requireConvexSiteUrl();
+  const trimmedEmail = email.trim();
 
   const res = await fetch(`${siteUrl}/api/auth/sign-in/email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email.trim(), password }),
+    body: JSON.stringify({ email: trimmedEmail, password }),
   });
 
-  return completeAuthFromResponse(res, email.trim());
+  return completeAuthFromResponse(res, trimmedEmail);
 }
 
-export async function signUpWithEmail(name: string, email: string, password: string): Promise<StoredConvexAuth> {
-  const siteUrl = getConvexSiteUrl();
-  if (!siteUrl) {
-    throw new Error('Convex is not configured. Run `npm run convex:dev` and rebuild the extension.');
-  }
+export async function signUpWithEmail(name: string, email: string, password: string): Promise<SignUpResult> {
+  const siteUrl = requireConvexSiteUrl();
+  const trimmedEmail = email.trim();
 
   const res = await fetch(`${siteUrl}/api/auth/sign-up/email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      name: name.trim() || email.trim().split('@')[0] || 'KotoStream User',
-      email: email.trim(),
+      name: name.trim() || trimmedEmail.split('@')[0] || 'KotoStream User',
+      email: trimmedEmail,
       password,
     }),
   });
 
-  return completeAuthFromResponse(res, email.trim());
+  const body = await parseAuthResponse(res);
+  const sessionToken = res.headers.get('set-auth-token')?.trim() || body.token?.trim();
+  if (sessionToken) {
+    const auth = await finalizeSession(sessionToken, body.user, trimmedEmail);
+    return { status: 'signed_in', auth };
+  }
+
+  return {
+    status: 'verification_required',
+    email: body.user?.email ?? trimmedEmail,
+  };
+}
+
+export async function sendEmailVerificationOtp(email: string): Promise<void> {
+  const siteUrl = requireConvexSiteUrl();
+  const res = await fetch(`${siteUrl}/api/auth/email-otp/send-verification-otp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: email.trim(),
+      type: 'email-verification',
+    }),
+  });
+  await parseAuthResponse(res);
+}
+
+export async function verifyEmailWithOtp(email: string, otp: string): Promise<StoredConvexAuth | null> {
+  const siteUrl = requireConvexSiteUrl();
+  const trimmedEmail = email.trim();
+  const res = await fetch(`${siteUrl}/api/auth/email-otp/verify-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: trimmedEmail,
+      otp: otp.trim(),
+    }),
+  });
+
+  const body = await parseAuthResponse(res);
+  const sessionToken = res.headers.get('set-auth-token')?.trim() || body.token?.trim();
+  if (!sessionToken) {
+    return null;
+  }
+  return finalizeSession(sessionToken, body.user, trimmedEmail);
+}
+
+export async function requestPasswordResetOtp(email: string): Promise<void> {
+  const siteUrl = requireConvexSiteUrl();
+  const res = await fetch(`${siteUrl}/api/auth/email-otp/request-password-reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: email.trim(),
+    }),
+  });
+  await parseAuthResponse(res);
+}
+
+export async function resetPasswordWithOtp(
+  email: string,
+  otp: string,
+  newPassword: string
+): Promise<void> {
+  const siteUrl = requireConvexSiteUrl();
+  const res = await fetch(`${siteUrl}/api/auth/email-otp/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: email.trim(),
+      otp: otp.trim(),
+      password: newPassword,
+    }),
+  });
+  await parseAuthResponse(res);
 }
 
 export async function signOutConvex(): Promise<void> {
