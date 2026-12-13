@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -209,6 +210,10 @@ async function runBuild() {
   const manifestSrcPath = path.join(rootDir, 'src/manifest.json');
   const manifestJson = JSON.parse(fs.readFileSync(manifestSrcPath, 'utf-8'));
 
+  if (process.env.STRIP_MANIFEST_KEY === '1') {
+    delete manifestJson.key;
+  }
+
   const manifestPath = path.join(distDir, 'manifest.json');
   fs.writeFileSync(manifestPath, JSON.stringify(manifestJson, null, 2));
 
@@ -222,7 +227,21 @@ async function runBuild() {
     throw new Error(`Built manifest.json is missing required permissions: ${missing.join(', ')}`);
   }
 
-  console.log('✓ KotoStream extension built successfully into dist/');
+  let extensionIdSuffix = '';
+  if (process.env.STRIP_MANIFEST_KEY !== '1') {
+    if (typeof written.key !== 'string' || !written.key.trim()) {
+      throw new Error('Built manifest.json is missing the public "key" needed for a deterministic extension ID.');
+    }
+    const der = Buffer.from(written.key, 'base64');
+    crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    const hash = crypto.createHash('sha256').update(der).digest();
+    const extensionId = Array.from(hash.subarray(0, 16))
+      .map((b) => String.fromCharCode(97 + (b >> 4)) + String.fromCharCode(97 + (b & 0x0f)))
+      .join('');
+    extensionIdSuffix = ` (ID: ${extensionId})`;
+  }
+
+  console.log(`✓ KotoStream extension built successfully into dist/${extensionIdSuffix}`);
 }
 
 runBuild().catch((err) => {

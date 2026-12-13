@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "KotoStream — Japanese Immersion & Live AI Subtitles",
   "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyqmKMOiioupFKEJHRXO8KKUyUUZPaVAGy5Ttr0j7y86OUoRRXxr7L9MgifCLgkSQlH3cFBHWkPMS5/weLcaDR1z+Gyvd15lLW+lQ8lQ1EIBOsHMVliFgd3Qqh1ReQ4haN4VKmA6c0SQt0ey0nigdoLi6stL/jjDu2j3HGllv+yoY0DNysZbXHMc3ylECDag3wmHNANhfbNQ6O8sztB7XSOUoULOZJ2YHaK4v0rNygKzkMTXrOwG5cFfsB8V/MNowIPoKl5wq7V/rRr7AtucMGBK9xhvDVepebyllrQU0Jg+zs6em/qYjVcglKrkYeTIf27vZBFG8nX7fMuhU7ZYQTwIDAQAB",
   "description": "Migaku-inspired Japanese immersion toolkit with AI Japanese subtitle generation and Anki mining for Amazon Prime Video, YouTube, Netflix, and more.",
   "permissions": [
     "storage",
