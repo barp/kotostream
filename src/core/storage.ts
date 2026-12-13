@@ -217,7 +217,7 @@ export async function getVocabMap(forceRefresh = false): Promise<Record<string, 
       for (const [word, cloudEntry] of Object.entries(res.vocabMap)) {
         merged[word] = mergeAnkiTelemetry(cloudEntry, localMap[word]);
       }
-      await idbReplaceAllVocab(merged).catch(() => {});
+      void idbReplaceAllVocab(merged).catch(() => {});
       return merged;
     }
   } catch {

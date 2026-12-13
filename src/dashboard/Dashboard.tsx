@@ -37,7 +37,10 @@ function parseTabFromHash(): DashboardTab {
 
 export const Dashboard: React.FC = () => {
   const [tab, setTabState] = useState<DashboardTab>(parseTabFromHash);
-  const [loaded, setLoaded] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [subtitlesLoaded, setSubtitlesLoaded] = useState(false);
+  const [vocabLoaded, setVocabLoaded] = useState(false);
+  const [cardsLoaded, setCardsLoaded] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pendingTab, setPendingTab] = useState<DashboardTab | null>(null);
@@ -144,19 +147,38 @@ export const Dashboard: React.FC = () => {
     };
   }, []);
 
-  const reloadAll = useCallback(async () => {
-    const [s, v, c, lib] = await Promise.all([
-      getSettings(),
-      getVocabMap(),
-      getMinedCards(),
-      getSubtitleLibrary(),
-    ]);
+  const loadSettings = useCallback(async () => {
+    const s = await getSettings();
     setSettings(s);
-    setVocabMap(v);
-    setCards(c);
-    setSubtitleLibrary(lib);
-    setLoaded(true);
+    setSettingsLoaded(true);
   }, []);
+
+  const loadSubtitles = useCallback(async () => {
+    const lib = await getSubtitleLibrary();
+    setSubtitleLibrary(lib);
+    setSubtitlesLoaded(true);
+  }, []);
+
+  const loadVocab = useCallback(async () => {
+    const v = await getVocabMap();
+    setVocabMap(v);
+    setVocabLoaded(true);
+  }, []);
+
+  const loadCards = useCallback(async () => {
+    const c = await getMinedCards();
+    setCards(c);
+    setCardsLoaded(true);
+  }, []);
+
+  const reloadAll = useCallback(async () => {
+    await Promise.all([
+      loadSettings(),
+      loadSubtitles(),
+      loadVocab(),
+      loadCards(),
+    ]);
+  }, [loadSettings, loadSubtitles, loadVocab, loadCards]);
 
   useEffect(() => {
     void reloadAll();
@@ -166,28 +188,48 @@ export const Dashboard: React.FC = () => {
     if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
     const onChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
       if (areaName !== 'local') return;
-      if (
-        changes.kotostream_convex_auth ||
-        changes.kotostream_subtitle_library ||
-        changes.kotostream_settings
-      ) {
-        void reloadAll();
+      if (changes.kotostream_settings) {
+        void loadSettings();
+      }
+      if (changes.kotostream_subtitle_library) {
+        void loadSubtitles();
+      }
+      if (changes.kotostream_convex_auth) {
+        const prevToken = (changes.kotostream_convex_auth.oldValue as { sessionToken?: string } | undefined)
+          ?.sessionToken;
+        const nextToken = (changes.kotostream_convex_auth.newValue as { sessionToken?: string } | undefined)
+          ?.sessionToken;
+        if (prevToken !== nextToken) {
+          void loadVocab();
+          void loadCards();
+        }
       }
     };
     chrome.storage.onChanged.addListener(onChanged);
     return () => chrome.storage.onChanged.removeListener(onChanged);
-  }, [reloadAll]);
+  }, [loadSettings, loadSubtitles, loadVocab, loadCards]);
 
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
     const onMessage = (message: { type?: string }) => {
-      if (message?.type === 'VOCAB_UPDATED' || message?.type === 'CARDS_UPDATED') {
-        void reloadAll();
+      if (message?.type === 'VOCAB_UPDATED') {
+        void loadVocab();
+      } else if (message?.type === 'CARDS_UPDATED') {
+        void loadCards();
       }
     };
     chrome.runtime.onMessage.addListener(onMessage);
     return () => chrome.runtime.onMessage.removeListener(onMessage);
-  }, [reloadAll]);
+  }, [loadVocab, loadCards]);
+
+  const activeTabReady =
+    tab === 'settings'
+      ? settingsLoaded
+      : tab === 'subtitles'
+        ? settingsLoaded && subtitlesLoaded
+        : tab === 'playground'
+          ? settingsLoaded && vocabLoaded
+          : settingsLoaded && vocabLoaded && cardsLoaded;
 
   return (
     <div className="layout">
@@ -215,7 +257,7 @@ export const Dashboard: React.FC = () => {
           >
             <SubtitlesIcon size={14} />
             <span>Subtitles</span>
-            {loaded && (
+            {subtitlesLoaded && (
               <span
                 className="tab-count"
                 title={`${subtitleLibrary.length} saved subtitle track${subtitleLibrary.length === 1 ? '' : 's'}`}
@@ -241,7 +283,7 @@ export const Dashboard: React.FC = () => {
           >
             <BookIcon size={14} />
             <span>Vocab &amp; Cards</span>
-            {loaded && (
+            {cardsLoaded && vocabLoaded && (
               <span
                 className="tab-count"
                 title={`${cards.length} mined card${cards.length === 1 ? '' : 's'} · ${Object.keys(vocabMap).length.toLocaleString()} tracked words`}
@@ -313,7 +355,7 @@ export const Dashboard: React.FC = () => {
 
       <main>
         <div id={`ks-panel-${tab}`} role="tabpanel" aria-labelledby={`ks-tab-${tab}`}>
-        {!loaded ? (
+        {!activeTabReady ? (
           <div className="dashboard-skeleton" aria-busy="true" aria-label="Loading dashboard">
             <div className="dash-skel-panel short" />
             <div className="dash-skel-panel" />

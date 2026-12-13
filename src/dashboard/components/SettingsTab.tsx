@@ -487,7 +487,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       areaName: string
     ) => {
       if (areaName === 'local' && 'kotostream_convex_auth' in changes) {
-        void loadPodcastFeed();
+        const prevToken = (changes.kotostream_convex_auth.oldValue as { sessionToken?: string } | undefined)
+          ?.sessionToken;
+        const nextToken = (changes.kotostream_convex_auth.newValue as { sessionToken?: string } | undefined)
+          ?.sessionToken;
+        if (prevToken !== nextToken) {
+          void loadPodcastFeed();
+        }
       }
     };
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
