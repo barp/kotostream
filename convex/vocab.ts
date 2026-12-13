@@ -93,6 +93,43 @@ export const listPage = query({
 });
 
 /**
+ * Incremental delta sync query: returns only vocabulary entries updated strictly after `sinceUpdatedAt`.
+ * Reads 0 documents when nothing has changed since the client's last sync watermark.
+ */
+export const listUpdatedSince = query({
+  args: {
+    sinceUpdatedAt: v.number(),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_token', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique();
+    if (!user) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    if (!getPlanLimits(getEffectivePlan(user)).cloudVocabSync) {
+      return { page: [], isDone: true, continueCursor: '' };
+    }
+
+    return ctx.db
+      .query('vocabEntries')
+      .withIndex('by_user_updated', (q) =>
+        q.eq('userId', user._id).gt('updatedAt', args.sinceUpdatedAt)
+      )
+      .order('asc')
+      .paginate(args.paginationOpts);
+  },
+});
+
+/**
  * Bounded vocabulary list for lightweight callers. Use `listPage` for full syncs.
  */
 export const list = query({

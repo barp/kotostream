@@ -85,7 +85,8 @@ export default defineSchema({
     updatedAt: v.number(),
   })
     .index('by_user', ['userId'])
-    .index('by_user_word', ['userId', 'word']),
+    .index('by_user_word', ['userId', 'word'])
+    .index('by_user_updated', ['userId', 'updatedAt']),
 
   minedCards: defineTable({
     userId: v.id('users'),

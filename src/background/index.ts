@@ -24,15 +24,19 @@ import {
   idbBulkPutVocab,
   idbGetAllVocab,
   idbGetFlashbacksByWord,
+  idbGetMeta,
   idbListRecentFlashbacks,
   idbPutVocabEntry,
   idbQueryEpisodeProfiles,
+  idbReplaceAllVocab,
   idbSaveFlashback,
+  idbSetMeta,
   idbUpsertEpisodeProfile,
 } from '../core/idb-store';
 import { getStoredConvexAuth } from '../core/convex-auth';
 import {
   bulkSyncCloudVocab,
+  fetchCloudVocabDelta,
   fetchCloudVocabMap,
   fetchCloudVocabStats,
   upsertCloudVocabEntry,
@@ -135,10 +139,57 @@ async function syncEnabledAcrossTabs(enabled: boolean) {
 
 void getSettings().then((s) => syncActionBadge(s.enabled));
 
+const CLOUD_VOCAB_SYNC_META_KEY = 'cloud_vocab_sync_meta_v1';
+const CLOUD_CARDS_CACHE_META_KEY = 'cloud_cards_cache_v1';
+const CLOUD_VOCAB_SYNC_TTL_MS = 5 * 60 * 1000;
+const CLOUD_CARDS_SYNC_TTL_MS = 5 * 60 * 1000;
+const EPISODE_PROFILE_MISS_TTL_MS = 10 * 60 * 1000;
+
+interface CloudVocabSyncMeta {
+  accountKey: string;
+  hasFullSync: boolean;
+  lastSyncedAt: number;
+  maxUpdatedAt: number;
+}
+
+interface CloudCardsCacheMeta {
+  accountKey: string;
+  syncedAt: number;
+  cards: MinedCard[];
+}
+
 let cloudVocabCache: Record<string, VocabEntry> | null = null;
 let cloudVocabLoadPromise: Promise<Record<string, VocabEntry> | null> | null = null;
 let cloudCardsCache: MinedCard[] | null = null;
 let cloudCardsLoadPromise: Promise<MinedCard[] | null> | null = null;
+const episodeProfileMissCache = new Map<string, number>();
+
+function getAuthAccountKey(auth: { sessionToken?: string; userEmail?: string } | null): string | null {
+  if (!auth?.sessionToken) return null;
+  const email = auth.userEmail?.trim().toLowerCase();
+  return email || `tok:${auth.sessionToken.slice(0, 16)}`;
+}
+
+function getMaxVocabUpdatedAt(map: Record<string, VocabEntry>): number {
+  let max = 0;
+  for (const entry of Object.values(map)) {
+    if (typeof entry.updatedAt === 'number' && entry.updatedAt > max) {
+      max = entry.updatedAt;
+    }
+  }
+  return max;
+}
+
+async function persistCloudCardsCacheToIdb(cards: MinedCard[]): Promise<void> {
+  const auth = await getStoredConvexAuth();
+  const accountKey = getAuthAccountKey(auth);
+  if (!accountKey) return;
+  await idbSetMeta<CloudCardsCacheMeta>(CLOUD_CARDS_CACHE_META_KEY, {
+    accountKey,
+    syncedAt: Date.now(),
+    cards,
+  }).catch(() => {});
+}
 
 function broadcastCardsUpdated() {
   const msg: ExtensionMessage = { type: 'CARDS_UPDATED' };
@@ -147,7 +198,8 @@ function broadcastCardsUpdated() {
 
 async function getCloudCardsCached(forceRefresh = false): Promise<MinedCard[] | null> {
   const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) {
+  const accountKey = getAuthAccountKey(auth);
+  if (!accountKey) {
     cloudCardsCache = null;
     return null;
   }
@@ -158,14 +210,35 @@ async function getCloudCardsCached(forceRefresh = false): Promise<MinedCard[] | 
     return cloudCardsLoadPromise;
   }
 
-  cloudCardsLoadPromise = fetchCloudMinedCards()
-    .then((cards) => {
-      cloudCardsCache = cards;
-      return cards;
-    })
-    .finally(() => {
-      cloudCardsLoadPromise = null;
-    });
+  cloudCardsLoadPromise = (async () => {
+    if (!forceRefresh) {
+      const persisted = await idbGetMeta<CloudCardsCacheMeta>(CLOUD_CARDS_CACHE_META_KEY).catch(
+        () => null
+      );
+      if (
+        persisted &&
+        persisted.accountKey === accountKey &&
+        Array.isArray(persisted.cards) &&
+        Date.now() - persisted.syncedAt < CLOUD_CARDS_SYNC_TTL_MS
+      ) {
+        cloudCardsCache = persisted.cards;
+        return persisted.cards;
+      }
+    }
+
+    const cards = await fetchCloudMinedCards();
+    cloudCardsCache = cards;
+    if (cards !== null) {
+      void idbSetMeta<CloudCardsCacheMeta>(CLOUD_CARDS_CACHE_META_KEY, {
+        accountKey,
+        syncedAt: Date.now(),
+        cards,
+      }).catch(() => {});
+    }
+    return cards;
+  })().finally(() => {
+    cloudCardsLoadPromise = null;
+  });
 
   return cloudCardsLoadPromise;
 }
@@ -186,7 +259,8 @@ async function broadcastVocabUpdated() {
 
 async function getCloudVocabCached(forceRefresh = false): Promise<Record<string, VocabEntry> | null> {
   const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) {
+  const accountKey = getAuthAccountKey(auth);
+  if (!accountKey) {
     cloudVocabCache = null;
     return null;
   }
@@ -197,14 +271,73 @@ async function getCloudVocabCached(forceRefresh = false): Promise<Record<string,
     return cloudVocabLoadPromise;
   }
 
-  cloudVocabLoadPromise = fetchCloudVocabMap()
-    .then((map) => {
-      cloudVocabCache = map;
-      return map;
-    })
-    .finally(() => {
-      cloudVocabLoadPromise = null;
-    });
+  cloudVocabLoadPromise = (async () => {
+    const [localMap, meta] = await Promise.all([
+      idbGetAllVocab(),
+      idbGetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY).catch(() => null),
+    ]);
+    const now = Date.now();
+
+    if (meta?.hasFullSync && meta.accountKey === accountKey) {
+      if (!forceRefresh && now - meta.lastSyncedAt < CLOUD_VOCAB_SYNC_TTL_MS) {
+        cloudVocabCache = localMap;
+        return localMap;
+      }
+
+      try {
+        const delta = await fetchCloudVocabDelta(meta.maxUpdatedAt);
+        if (delta !== null) {
+          let nextMaxUpdatedAt = meta.maxUpdatedAt;
+          const mergedDelta: VocabEntry[] = [];
+          for (const entry of delta) {
+            const merged = mergeLocalAnkiTelemetry(entry, localMap[entry.word]);
+            localMap[merged.word] = merged;
+            mergedDelta.push(merged);
+            if (merged.updatedAt > nextMaxUpdatedAt) {
+              nextMaxUpdatedAt = merged.updatedAt;
+            }
+          }
+          if (mergedDelta.length > 0) {
+            await idbBulkPutVocab(mergedDelta).catch(() => {});
+          }
+          await idbSetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY, {
+            accountKey,
+            hasFullSync: true,
+            lastSyncedAt: now,
+            maxUpdatedAt: nextMaxUpdatedAt,
+          }).catch(() => {});
+          cloudVocabCache = localMap;
+          return localMap;
+        }
+      } catch {
+        // Offline or delta query unavailable — serve persistent local IndexedDB cache
+        cloudVocabCache = localMap;
+        return localMap;
+      }
+    }
+
+    // Initial full sync for this account (runs once, then persisted to IndexedDB)
+    const cloudMap = await fetchCloudVocabMap();
+    if (cloudMap !== null) {
+      const merged: Record<string, VocabEntry> = {};
+      for (const [word, cloudEntry] of Object.entries(cloudMap)) {
+        merged[word] = mergeLocalAnkiTelemetry(cloudEntry, localMap[word]);
+      }
+      await idbReplaceAllVocab(merged).catch(() => {});
+      await idbSetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY, {
+        accountKey,
+        hasFullSync: true,
+        lastSyncedAt: now,
+        maxUpdatedAt: getMaxVocabUpdatedAt(merged),
+      }).catch(() => {});
+      cloudVocabCache = merged;
+      return merged;
+    }
+
+    return null;
+  })().finally(() => {
+    cloudVocabLoadPromise = null;
+  });
 
   return cloudVocabLoadPromise;
 }
@@ -269,34 +402,40 @@ async function setVocabStatusInBackground(
 ): Promise<VocabEntry> {
   const word = rawWord.trim();
   const now = Date.now();
-  const localMap = await idbGetAllVocab();
-  const existingLocal = localMap[word];
+  const existingCached = cloudVocabCache?.[word];
+  const existingLocal = existingCached ?? (await idbGetAllVocab())[word];
 
-  let currentCloudMap: Record<string, VocabEntry> | null = null;
-  try {
-    currentCloudMap = await getCloudVocabCached(false);
-  } catch {
-    currentCloudMap = null;
-  }
-
-  const existing = currentCloudMap?.[word] ?? existingLocal;
   const entry: VocabEntry = mergeLocalAnkiTelemetry(
     {
       word,
-      reading: meta?.reading ?? existing?.reading ?? '',
-      meaning: meta?.meaning ?? existing?.meaning ?? '',
+      reading: meta?.reading ?? existingLocal?.reading ?? '',
+      meaning: meta?.meaning ?? existingLocal?.meaning ?? '',
       status,
-      encounters: (existing?.encounters ?? 0) + 1,
-      firstSeenAt: existing?.firstSeenAt ?? now,
+      encounters: (existingLocal?.encounters ?? 0) + 1,
+      firstSeenAt: existingLocal?.firstSeenAt ?? now,
       updatedAt: now,
     },
     existingLocal
   );
 
-  if (currentCloudMap !== null) {
+  if (cloudVocabCache !== null) {
+    cloudVocabCache[word] = entry;
+  }
+
+  const auth = await getStoredConvexAuth();
+  const accountKey = getAuthAccountKey(auth);
+  if (accountKey) {
     try {
       await upsertCloudVocabEntry(entry);
-      currentCloudMap[word] = entry;
+      const syncMeta = await idbGetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY).catch(
+        () => null
+      );
+      if (syncMeta?.hasFullSync && syncMeta.accountKey === accountKey && entry.updatedAt > syncMeta.maxUpdatedAt) {
+        await idbSetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY, {
+          ...syncMeta,
+          maxUpdatedAt: entry.updatedAt,
+        }).catch(() => {});
+      }
     } catch {
       // Offline / cloud unavailable — local IndexedDB still persists the update
     }
@@ -330,7 +469,15 @@ async function runTwoWayAnkiSync(options?: {
     const { updates, summary } = await syncFromAnki(settings.anki, vocabMap);
     if (updates.length > 0) {
       await mergeVocabAnkiMetadata(updates);
-      cloudVocabCache = null;
+      if (cloudVocabCache !== null) {
+        const refreshedLocal = await idbGetAllVocab();
+        for (const u of updates) {
+          const updatedEntry = refreshedLocal[u.word];
+          if (updatedEntry) {
+            cloudVocabCache[u.word] = updatedEntry;
+          }
+        }
+      }
       void broadcastVocabUpdated();
     }
     return summary;
@@ -381,10 +528,23 @@ if (chrome.alarms?.onAlarm) {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   if (changes.kotostream_convex_auth) {
-    cloudVocabCache = null;
-    cloudCardsCache = null;
-    void broadcastVocabUpdated();
-    broadcastCardsUpdated();
+    const prevSession = (
+      changes.kotostream_convex_auth.oldValue as { sessionToken?: string } | undefined
+    )?.sessionToken;
+    const nextSession = (
+      changes.kotostream_convex_auth.newValue as { sessionToken?: string } | undefined
+    )?.sessionToken;
+    // Only invalidate caches when the actual user session changes (sign-in/out/account switch),
+    // NOT on routine short-lived JWT refreshes that keep the same sessionToken.
+    if (prevSession !== nextSession) {
+      cloudVocabCache = null;
+      cloudCardsCache = null;
+      episodeProfileMissCache.clear();
+      void idbSetMeta(CLOUD_VOCAB_SYNC_META_KEY, null).catch(() => {});
+      void idbSetMeta(CLOUD_CARDS_CACHE_META_KEY, null).catch(() => {});
+      void broadcastVocabUpdated();
+      broadcastCardsUpdated();
+    }
   }
   if (!changes.kotostream_settings) return;
   void getSettings().then((s) => {
@@ -1713,6 +1873,16 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'VOCAB_INVALIDATE_CACHE': {
         cloudVocabCache = null;
+        void idbGetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY)
+          .then((meta) => {
+            if (meta?.hasFullSync) {
+              return idbSetMeta<CloudVocabSyncMeta>(CLOUD_VOCAB_SYNC_META_KEY, {
+                ...meta,
+                lastSyncedAt: 0,
+              });
+            }
+          })
+          .catch(() => {});
         void broadcastVocabUpdated();
         return { ok: true };
       }
@@ -1758,6 +1928,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
           });
           if (cloudCardsCache) {
             cloudCardsCache = [created, ...cloudCardsCache];
+            void persistCloudCardsCacheToIdb(cloudCardsCache);
           }
           broadcastCardsUpdated();
           return { ok: true, card: created };
@@ -1775,6 +1946,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
                 ? { ...c, ankiNoteId: updated.ankiNoteId, ankiSentAt: updated.ankiSentAt }
                 : c
             );
+            void persistCloudCardsCacheToIdb(cloudCardsCache);
           }
           broadcastCardsUpdated();
           return { ok: true, updated };
@@ -1788,6 +1960,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
           const deleted = await deleteCloudMinedCard(message.cardId);
           if (deleted && cloudCardsCache) {
             cloudCardsCache = cloudCardsCache.filter((c) => c.id !== message.cardId);
+            void persistCloudCardsCacheToIdb(cloudCardsCache);
           }
           broadcastCardsUpdated();
           return { ok: true, deleted };
@@ -2078,17 +2251,57 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
 
       case 'QUERY_EPISODE_PROFILES': {
         try {
-          const auth = await getStoredConvexAuth();
-          const [localProfiles, cloudProfiles] = await Promise.all([
-            idbQueryEpisodeProfiles(message.mediaKeys, message.titleNorms).catch(
-              () => [] as EpisodeProfile[]
-            ),
-            auth?.sessionToken
-              ? cloudQueryEpisodeProfiles(message.mediaKeys, message.titleNorms).catch(
-                  () => [] as EpisodeProfile[]
-                )
-              : Promise.resolve([] as EpisodeProfile[]),
-          ]);
+          const localProfiles = await idbQueryEpisodeProfiles(
+            message.mediaKeys,
+            message.titleNorms
+          ).catch(() => [] as EpisodeProfile[]);
+
+          const now = Date.now();
+          const localKeySet = new Set(localProfiles.map((p) => p.mediaKey));
+          const localNormSet = new Set(localProfiles.map((p) => p.titleNorm.trim().toLowerCase()));
+
+          const isRecentMiss = (cacheKey: string): boolean => {
+            const ts = episodeProfileMissCache.get(cacheKey);
+            if (ts === undefined) return false;
+            if (now - ts < EPISODE_PROFILE_MISS_TTL_MS) return true;
+            episodeProfileMissCache.delete(cacheKey);
+            return false;
+          };
+
+          const missingMediaKeys = (message.mediaKeys ?? [])
+            .map((k) => k.trim())
+            .filter((k) => k.length > 0 && !localKeySet.has(k) && !isRecentMiss(`k:${k}`));
+          const missingTitleNorms = (message.titleNorms ?? [])
+            .map((t) => t.trim().toLowerCase())
+            .filter((t) => t.length > 0 && !localNormSet.has(t) && !isRecentMiss(`n:${t}`));
+
+          let cloudProfiles: EpisodeProfile[] = [];
+          if (missingMediaKeys.length > 0 || missingTitleNorms.length > 0) {
+            const auth = await getStoredConvexAuth();
+            if (auth?.sessionToken) {
+              cloudProfiles = await cloudQueryEpisodeProfiles(
+                missingMediaKeys.length > 0 ? missingMediaKeys : undefined,
+                missingTitleNorms.length > 0 ? missingTitleNorms : undefined
+              ).catch(() => [] as EpisodeProfile[]);
+
+              // Persist cloud hits into IndexedDB so they are never re-fetched from Convex
+              for (const profile of cloudProfiles) {
+                void idbUpsertEpisodeProfile(profile).catch(() => {});
+              }
+
+              const foundKeySet = new Set(cloudProfiles.map((p) => p.mediaKey));
+              const foundNormSet = new Set(
+                cloudProfiles.map((p) => p.titleNorm.trim().toLowerCase())
+              );
+              for (const k of missingMediaKeys) {
+                if (!foundKeySet.has(k)) episodeProfileMissCache.set(`k:${k}`, now);
+              }
+              for (const n of missingTitleNorms) {
+                if (!foundNormSet.has(n)) episodeProfileMissCache.set(`n:${n}`, now);
+              }
+            }
+          }
+
           const profiles = mergeEpisodeProfiles(localProfiles, cloudProfiles);
           return { ok: true, profiles };
         } catch (err) {

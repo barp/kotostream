@@ -3,6 +3,7 @@ import type { VocabEntry } from '../types';
 import { getAuthenticatedConvexHttpClient } from './convex-auth';
 
 const PAGE_SIZE = 4000;
+const DELTA_PAGE_SIZE = 1000;
 const BULK_BATCH_SIZE = 250;
 
 export interface CloudBulkSyncResult {
@@ -74,6 +75,57 @@ export async function fetchCloudVocabMap(): Promise<Record<string, VocabEntry> |
   }
 
   return map;
+}
+
+/**
+ * Incrementally fetches only vocabulary entries updated strictly after `sinceUpdatedAt`.
+ * Reads 0 documents when nothing has changed since the last sync watermark.
+ * Returns `null` if the user is not signed in or Convex is not configured.
+ */
+export async function fetchCloudVocabDelta(sinceUpdatedAt: number): Promise<VocabEntry[] | null> {
+  const client = await getAuthenticatedConvexHttpClient();
+  if (!client) return null;
+
+  const entries: VocabEntry[] = [];
+  let cursor: string | null = null;
+  let isDone = false;
+
+  while (!isDone) {
+    const res: {
+      page: Array<{
+        word: string;
+        reading: string;
+        meaning: string;
+        status: VocabEntry['status'];
+        encounters: number;
+        firstSeenAt: number;
+        updatedAt: number;
+      }>;
+      isDone: boolean;
+      continueCursor: string;
+    } = await client.query(api.vocab.listUpdatedSince, {
+      sinceUpdatedAt,
+      paginationOpts: { numItems: DELTA_PAGE_SIZE, cursor },
+    });
+
+    for (const doc of res.page) {
+      entries.push({
+        word: doc.word,
+        reading: doc.reading,
+        meaning: doc.meaning,
+        status: doc.status,
+        encounters: doc.encounters,
+        firstSeenAt: doc.firstSeenAt,
+        updatedAt: doc.updatedAt,
+      });
+    }
+
+    isDone = res.isDone;
+    cursor = res.continueCursor;
+    if (!cursor) break;
+  }
+
+  return entries;
 }
 
 /**
