@@ -673,8 +673,11 @@ body {
 
 .input-base,
 .field input[type='text'],
+.field input[type='email'],
 .field input[type='password'],
 .field input[type='number'],
+.field input[type='url'],
+.field input[type='search'],
 .field select,
 .field textarea {
   background: var(--ks-bg);
@@ -685,6 +688,19 @@ body {
   font-size: 13px;
   font-family: inherit;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.input-base:-webkit-autofill,
+.field input:-webkit-autofill {
+  -webkit-box-shadow: 0 0 0 1000px var(--ks-bg) inset;
+  -webkit-text-fill-color: var(--ks-text);
+  caret-color: var(--ks-text);
+  transition: background-color 5000s ease-in-out 0s;
+}
+
+.input-base:-webkit-autofill:focus,
+.field input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px var(--ks-bg) inset, 0 0 0 3px rgba(116, 123, 255, 0.18);
 }
 
 .input-base::placeholder,
