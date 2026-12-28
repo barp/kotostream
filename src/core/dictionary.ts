@@ -1,6 +1,7 @@
-import type { DictionaryEntry } from '../types';
+import type { DictionaryEntry, LookupContext } from '../types';
 import { deconjugate } from './deconjugator';
-import { hasInstalledYomitanDicts, lookupYomitan } from './yomitan-dict';
+import { rankDictionaryMatches } from './match-ranker';
+import { hasInstalledYomitanDicts, lookupYomitanMatches } from './yomitan-dict';
 
 /**
  * Curated offline core Japanese dictionary (particles, grammar words, common
@@ -199,40 +200,67 @@ export function hasLocalExact(word: string): boolean {
 }
 
 /**
- * Instant synchronous lookup in the local bundled core dictionary.
+ * Instant synchronous lookup of all matching entries in the local bundled core dictionary.
  */
-export function lookupLocal(word: string): DictionaryEntry | null {
+export function lookupLocalMatches(word: string): DictionaryEntry[] {
   const candidates = deconjugate(word);
+  const results: DictionaryEntry[] = [];
+  const seen = new Set<string>();
   for (const candidate of candidates) {
     const hit = CORE_DICTIONARY[candidate];
     if (hit) {
-      return {
+      const key = `${candidate}\0${hit.reading}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push({
         word: candidate,
         reading: hit.reading,
         senses: [{ definitions: hit.definitions, partsOfSpeech: hit.pos }],
         jlpt: hit.jlpt,
         isCommon: true,
         source: 'local',
-      };
+      });
     }
   }
-  return null;
+  return results;
 }
 
 /**
- * Unified async word lookup:
- * 1. Installed local Yomitan IndexedDB dictionaries FIRST (0ms offline, checks surface/deconjugated candidates)
- * 2. Bundled offline core dictionary (`lookupLocal`)
- * 3. Jisho.org API fallback (only if neither local Yomitan nor core dictionary matched)
+ * Instant synchronous lookup in the local bundled core dictionary.
  */
-export async function lookupWord(
+export function lookupLocal(word: string): DictionaryEntry | null {
+  return lookupLocalMatches(word)[0] ?? null;
+}
+
+function dedupeEntries(entries: DictionaryEntry[], limit = 10): DictionaryEntry[] {
+  const out: DictionaryEntry[] = [];
+  const seen = new Set<string>();
+  for (const e of entries) {
+    const key = `${e.word}\0${e.reading}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * Unified async multi-match word lookup ranked by sentence & morphological context:
+ * 1. Installed local Yomitan IndexedDB dictionaries FIRST (0ms offline, collects homophones & deconjugations)
+ * 2. Bundled offline core dictionary (`lookupLocalMatches`)
+ * 3. Jisho.org API fallback (collects ALL matching JMdict homophones, not just the first)
+ * Finally orders matches by most likely for `options.context` using `rankDictionaryMatches`.
+ */
+export async function lookupWordMatches(
   word: string,
   surface?: string,
-  exactOnly = false
-): Promise<DictionaryEntry | null> {
+  options: { exactOnly?: boolean; context?: LookupContext } = {}
+): Promise<DictionaryEntry[]> {
+  const exactOnly = Boolean(options.exactOnly);
   const key = word.trim();
   const cleanSurface = surface?.trim() || undefined;
-  if (!key && !cleanSurface) return null;
+  if (!key && !cleanSurface) return [];
 
   const primary = key || cleanSurface!;
   const candidateList: string[] = [];
@@ -251,33 +279,69 @@ export async function lookupWord(
     addCandidates(cleanSurface);
   }
 
+  const finalize = (raw: DictionaryEntry[]): DictionaryEntry[] =>
+    rankDictionaryMatches(raw, {
+      word: primary,
+      surface: cleanSurface,
+      candidates: candidateList,
+      context: options.context,
+    });
+
   // 1. Local Yomitan IndexedDB dictionaries (instant offline lookup)
   if (await hasInstalledYomitanDicts()) {
-    for (const candidate of candidateList) {
-      const yomitanHit = await lookupYomitan(candidate);
-      if (yomitanHit) {
-        return yomitanHit;
+    const yomitanHits: DictionaryEntry[] = [];
+    const maxCandidatesToScan = exactOnly ? candidateList.length : Math.min(candidateList.length, 6);
+    for (let i = 0; i < maxCandidatesToScan; i++) {
+      const candidate = candidateList[i];
+      const hits = await lookupYomitanMatches(candidate);
+      if (hits.length > 0) {
+        yomitanHits.push(...hits);
+        // Once we have exact matches on the primary candidate, only also check the surface if different
+        if (exactOnly || (i === 0 && (!cleanSurface || cleanSurface === primary))) {
+          break;
+        }
       }
+    }
+    if (yomitanHits.length > 0) {
+      return finalize(dedupeEntries(yomitanHits, 10));
     }
   }
 
   // 2. Bundled offline core dictionary
-  const localHit =
-    lookupLocal(primary) ?? (!exactOnly && cleanSurface && cleanSurface !== primary ? lookupLocal(cleanSurface) : null);
-  if (localHit) {
-    return localHit;
+  const localHits = lookupLocalMatches(primary);
+  if (!exactOnly && cleanSurface && cleanSurface !== primary) {
+    localHits.push(...lookupLocalMatches(cleanSurface));
+  }
+  if (localHits.length > 0) {
+    return finalize(dedupeEntries(localHits, 10));
   }
 
-  // 3. Jisho.org API fallback
-  const jishoHit = await lookupOnJisho(primary, exactOnly);
-  if (jishoHit) {
-    return jishoHit;
+  // 3. Jisho.org API fallback (collects ALL matching homophones and ranks by context)
+  const jishoHits = await lookupOnJishoMatches(primary, exactOnly, candidateList);
+  if (jishoHits.length > 0) {
+    return finalize(jishoHits);
   }
   if (!exactOnly && cleanSurface && cleanSurface !== primary) {
-    return lookupOnJisho(cleanSurface, false);
+    const surfaceHits = await lookupOnJishoMatches(cleanSurface, false, candidateList);
+    if (surfaceHits.length > 0) {
+      return finalize(surfaceHits);
+    }
   }
 
-  return null;
+  return [];
+}
+
+/**
+ * Unified async word lookup returning the highest-ranked match for the given context.
+ */
+export async function lookupWord(
+  word: string,
+  surface?: string,
+  exactOnly = false,
+  context?: LookupContext
+): Promise<DictionaryEntry | null> {
+  const matches = await lookupWordMatches(word, surface, { exactOnly, context });
+  return matches[0] ?? null;
 }
 
 interface JishoApiResponse {
@@ -289,18 +353,33 @@ interface JishoApiResponse {
     senses: Array<{
       english_definitions: string[];
       parts_of_speech: string[];
+      tags?: string[];
     }>;
   }>;
 }
 
+function itemMatchesAnyCandidate(
+  item: JishoApiResponse['data'][number],
+  candidateSet: ReadonlySet<string>
+): boolean {
+  return item.japanese.some(
+    (j) => (j.word && candidateSet.has(j.word)) || (j.reading && candidateSet.has(j.reading))
+  );
+}
+
 /**
- * Looks up a Japanese word via Jisho.org's public JMdict API.
- * When `exactOnly` is true, returns a match ONLY if the word (or one of its deconjugated
+ * Looks up ALL matching Japanese dictionary entries via Jisho.org's public JMdict API.
+ * When `exactOnly` is true, returns matches ONLY where the word (or one of its deconjugated
  * dictionary forms, e.g. 見定めた -> 見定める) appears as an exact entry in JMdict's japanese[] forms.
  */
-export async function lookupOnJisho(word: string, exactOnly = false): Promise<DictionaryEntry | null> {
-  const candidates = deconjugate(word);
+export async function lookupOnJishoMatches(
+  word: string,
+  exactOnly = false,
+  extraCandidates: string[] = []
+): Promise<DictionaryEntry[]> {
+  const candidates = Array.from(new Set([...deconjugate(word), ...extraCandidates])).filter(Boolean);
   const query = candidates[0] || word;
+  const candidateSet = new Set(candidates);
 
   const url = `https://jisho.org/api/v1/search/words?keyword=${encodeURIComponent(query)}`;
   const response = await fetch(url);
@@ -308,67 +387,89 @@ export async function lookupOnJisho(word: string, exactOnly = false): Promise<Di
     throw new Error(`Jisho API error: ${response.status}`);
   }
   const json = (await response.json()) as JishoApiResponse;
-  const candidateSet = new Set(candidates);
+  const data = json.data ?? [];
 
-  if (!json.data || json.data.length === 0) {
+  const collected: DictionaryEntry[] = [];
+
+  if (data.length === 0) {
     if (candidates.length > 1) {
       const retryUrl = `https://jisho.org/api/v1/search/words?keyword=${encodeURIComponent(candidates[1])}`;
       const retryRes = await fetch(retryUrl);
       if (retryRes.ok) {
         const retryJson = (await retryRes.json()) as JishoApiResponse;
-        if (retryJson.data && retryJson.data.length > 0) {
-          const retryMatch = retryJson.data.find((item) =>
-            item.japanese.some(
-              (j) => (j.word && candidateSet.has(j.word)) || (j.reading && candidateSet.has(j.reading))
-            )
-          );
-          if (exactOnly) {
-            return retryMatch ? parseJishoItem(retryMatch, candidates[1], candidates) : null;
+        const retryData = retryJson.data ?? [];
+        const retryMatches = retryData.filter((item) => itemMatchesAnyCandidate(item, candidateSet));
+        if (retryMatches.length > 0) {
+          for (const item of retryMatches) {
+            collected.push(parseJishoItem(item, candidates[1], candidates));
           }
-          return parseJishoItem(retryMatch ?? retryJson.data[0], candidates[1], candidates);
+          return dedupeEntries(collected, 10);
+        }
+        if (!exactOnly && retryData.length > 0) {
+          for (const item of retryData.slice(0, 6)) {
+            collected.push(parseJishoItem(item, candidates[1], candidates));
+          }
+          return dedupeEntries(collected, 10);
         }
       }
     }
-    return null;
+    return [];
   }
 
-  // Prefer an exact match on the original word first, then any deconjugated candidate
-  const exactOriginal = json.data.find((item) =>
+  // Collect ALL exact matches on query or any deconjugated candidate (e.g. both 至極 and 扱く for しごく!)
+  const exactOriginalMatches = data.filter((item) =>
     item.japanese.some((j) => j.word === query || j.reading === query)
   );
-  const exactCandidate =
-    exactOriginal ??
-    json.data.find((item) =>
-      item.japanese.some(
-        (j) => (j.word && candidateSet.has(j.word)) || (j.reading && candidateSet.has(j.reading))
-      )
-    );
+  const exactOtherCandidateMatches = data.filter(
+    (item) => !exactOriginalMatches.includes(item) && itemMatchesAnyCandidate(item, candidateSet)
+  );
+  const allExactMatches = [...exactOriginalMatches, ...exactOtherCandidateMatches];
+
+  for (const item of allExactMatches) {
+    collected.push(parseJishoItem(item, query, candidates));
+  }
 
   // If the first query (e.g. potential 引き落とせる) didn't have an exact JMdict hit,
   // retry with the deconjugated root verb (e.g. 引き落とす)!
-  if (!exactCandidate && candidates.length > 1) {
+  if (collected.length === 0 && candidates.length > 1) {
     for (const fallback of candidates.slice(1, 3)) {
       const retryUrl = `https://jisho.org/api/v1/search/words?keyword=${encodeURIComponent(fallback)}`;
       const retryRes = await fetch(retryUrl);
       if (retryRes.ok) {
         const retryJson = (await retryRes.json()) as JishoApiResponse;
-        const retryExact = retryJson.data?.find((item) =>
-          item.japanese.some(
-            (j) => (j.word && candidateSet.has(j.word)) || (j.reading && candidateSet.has(j.reading))
-          )
+        const retryExact = (retryJson.data ?? []).filter((item) =>
+          itemMatchesAnyCandidate(item, candidateSet)
         );
-        if (retryExact) {
-          return parseJishoItem(retryExact, fallback, candidates);
+        if (retryExact.length > 0) {
+          for (const item of retryExact) {
+            collected.push(parseJishoItem(item, fallback, candidates));
+          }
+          break;
         }
       }
     }
   }
 
-  if (exactOnly) {
-    return exactCandidate ? parseJishoItem(exactCandidate, query, candidates) : null;
+  if (collected.length > 0) {
+    return dedupeEntries(collected, 10);
   }
 
-  return parseJishoItem(exactCandidate ?? json.data[0], query, candidates);
+  if (exactOnly) {
+    return [];
+  }
+
+  for (const item of data.slice(0, 6)) {
+    collected.push(parseJishoItem(item, query, candidates));
+  }
+  return dedupeEntries(collected, 10);
+}
+
+/**
+ * Looks up a Japanese word via Jisho.org's public JMdict API and returns the top match.
+ */
+export async function lookupOnJisho(word: string, exactOnly = false): Promise<DictionaryEntry | null> {
+  const matches = await lookupOnJishoMatches(word, exactOnly);
+  return matches[0] ?? null;
 }
 
 export function parseJishoItem(
@@ -398,16 +499,21 @@ export function parseJishoItem(
     if (j.reading) altSet.add(j.reading);
   }
 
+  const usuallyKana = item.senses.some((s) =>
+    s.tags?.some((t) => /usually written using kana/i.test(t))
+  );
+
   return {
     word,
     reading,
     altForms: Array.from(altSet),
     senses: item.senses.slice(0, 4).map((s) => ({
       definitions: s.english_definitions.slice(0, 5),
-      partsOfSpeech: s.parts_of_speech.slice(0, 2),
+      partsOfSpeech: s.parts_of_speech.slice(0, 4),
     })),
     jlpt: item.jlpt?.map((j) => j.replace('jlpt-', '').toUpperCase()),
     isCommon: item.is_common,
+    ...(usuallyKana ? { usuallyKana: true } : {}),
     source: 'jisho',
   };
 }

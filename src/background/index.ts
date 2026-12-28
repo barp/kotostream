@@ -5,6 +5,7 @@ import type {
   EpisodeProfile,
   ExtensionMessage,
   FlashbackMemory,
+  LookupContext,
   MinedCard,
   RmsFrameSample,
   SavedSubtitleTrack,
@@ -14,8 +15,8 @@ import type {
 } from '../types';
 import {
   getSettings,
-  getDictCache,
-  cacheDictEntry,
+  getDictMatchesCache,
+  cacheDictMatches,
   normalizeVideoUrlKey,
   saveSubtitleTrack,
   mergeVocabAnkiMetadata,
@@ -57,7 +58,8 @@ import {
   cloudRotatePodcastToken,
   cloudUpsertEpisodeProfile,
 } from '../core/cloud-podcasts';
-import { lookupWord } from '../core/dictionary';
+import { lookupWordMatches } from '../core/dictionary';
+import { rankDictionaryMatches } from '../core/match-ranker';
 import {
   deleteYomitanDict,
   hasInstalledYomitanDicts,
@@ -594,9 +596,9 @@ let previousTranscript = '';
 let inFlightChunks = 0;
 let chunkSeq = 0;
 let lastDeliveredSeq = 0;
-const memoryDictCache = new Map<string, DictionaryEntry>();
+const memoryDictCache = new Map<string, DictionaryEntry[]>();
 const nonExistentExactWords = new Set<string>();
-const pendingLookups = new Map<string, Promise<DictionaryEntry | null>>();
+const pendingLookups = new Map<string, Promise<DictionaryEntry[]>>();
 let lastKnownYomitanDictSig: string | null = null;
 
 void listYomitanDicts()
@@ -610,7 +612,7 @@ function clearBackgroundDictCache() {
   nonExistentExactWords.clear();
   pendingLookups.clear();
   if (chrome.storage?.local?.remove) {
-    chrome.storage.local.remove('kotostream_dict_cache').catch(() => {});
+    chrome.storage.local.remove(['kotostream_dict_cache', 'kotostream_dict_matches_v2']).catch(() => {});
   }
 }
 
@@ -1355,85 +1357,94 @@ async function handleAudioChunk(
   }
 }
 
+function filterExactMatches(entries: DictionaryEntry[], key: string): DictionaryEntry[] {
+  return entries.filter(
+    (e) => e.word === key || e.reading === key || Boolean(e.altForms?.includes(key))
+  );
+}
+
 async function handleWordLookup(
   word: string,
   surface?: string,
-  exactOnly = false
-): Promise<DictionaryEntry | null> {
+  exactOnly = false,
+  context?: LookupContext
+): Promise<{ entry: DictionaryEntry | null; matches: DictionaryEntry[] }> {
   const key = word.trim();
-  if (!key) return null;
+  if (!key) return { entry: null, matches: [] };
 
-  if (exactOnly && nonExistentExactWords.has(key)) return null;
+  if (exactOnly && nonExistentExactWords.has(key)) {
+    return { entry: null, matches: [] };
+  }
 
-  // 0. Instant in-memory cache (0ms)
+  const rankResult = (rawMatches: DictionaryEntry[]) => {
+    const filtered = exactOnly ? filterExactMatches(rawMatches, key) : rawMatches;
+    const ranked = rankDictionaryMatches(filtered, { word: key, surface, context });
+    return { entry: ranked[0] ?? null, matches: ranked };
+  };
+
+  // 0. Instant in-memory cache of raw matches (0ms), re-ranked dynamically for this sentence context
   const memHit =
     memoryDictCache.get(key) ?? (!exactOnly && surface ? memoryDictCache.get(surface) : undefined);
-  if (
-    memHit &&
-    (!exactOnly ||
-      memHit.word === key ||
-      memHit.reading === key ||
-      Boolean(memHit.altForms?.includes(key)))
-  ) {
-    return memHit;
+  if (memHit && memHit.length > 0) {
+    const filtered = exactOnly ? filterExactMatches(memHit, key) : memHit;
+    if (filtered.length > 0) {
+      return rankResult(filtered);
+    }
   }
 
   // Deduplicate concurrent requests for the same word (e.g. prefetch + hover)
   const cacheKey = exactOnly ? `exact:${key}` : key;
-  const existingPromise = pendingLookups.get(cacheKey);
-  if (existingPromise) return existingPromise;
+  let task = pendingLookups.get(cacheKey);
 
-  const task = (async (): Promise<DictionaryEntry | null> => {
-    const hasYomitan = await hasInstalledYomitanDicts().catch(() => false);
+  if (!task) {
+    task = (async (): Promise<DictionaryEntry[]> => {
+      const hasYomitan = await hasInstalledYomitanDicts().catch(() => false);
 
-    // 1. When no local Yomitan dicts are installed, check persistent Jisho cache first
-    if (!hasYomitan) {
-      const cache = await getDictCache();
-      if (cache[key]) {
-        const hit = cache[key];
-        if (
-          !exactOnly ||
-          hit.word === key ||
-          hit.reading === key ||
-          Boolean(hit.altForms?.includes(key))
-        ) {
-          memoryDictCache.set(key, hit);
-          return hit;
+      // 1. When no local Yomitan dicts are installed, check persistent v2 multi-match cache first
+      if (!hasYomitan) {
+        const cache = await getDictMatchesCache();
+        if (Array.isArray(cache[key]) && cache[key].length > 0) {
+          const filtered = exactOnly ? filterExactMatches(cache[key], key) : cache[key];
+          if (filtered.length > 0) {
+            memoryDictCache.set(key, cache[key]);
+            return filtered;
+          }
+        }
+        if (!exactOnly && surface && Array.isArray(cache[surface]) && cache[surface].length > 0) {
+          memoryDictCache.set(key, cache[surface]);
+          return cache[surface];
         }
       }
-      if (!exactOnly && surface && cache[surface]) {
-        memoryDictCache.set(key, cache[surface]);
-        return cache[surface];
-      }
-    }
 
-    // 2. Unified lookup: local Yomitan IndexedDB dicts -> bundled core dict -> Jisho.org fallback
-    try {
-      const entry = await lookupWord(key, surface, exactOnly);
-      if (entry) {
-        memoryDictCache.set(key, entry);
-        if (entry.source === 'jisho') {
-          await cacheDictEntry(key, entry);
+      // 2. Unified lookup: local Yomitan IndexedDB dicts -> bundled core dict -> Jisho.org fallback
+      try {
+        const matches = await lookupWordMatches(key, surface, { exactOnly, context });
+        if (matches.length > 0) {
+          memoryDictCache.set(key, matches);
+          if (matches.some((m) => m.source === 'jisho')) {
+            await cacheDictMatches(key, matches);
+          }
+          return matches;
         }
-        return entry;
+        if (exactOnly) {
+          nonExistentExactWords.add(key);
+          return [];
+        }
+      } catch {
+        if (exactOnly) return [];
       }
-      if (exactOnly) {
-        nonExistentExactWords.add(key);
-        return null;
-      }
-    } catch {
-      if (exactOnly) return null;
-    }
 
-    return null;
-  })();
+      return [];
+    })();
 
-  pendingLookups.set(cacheKey, task);
-  try {
-    return await task;
-  } finally {
-    pendingLookups.delete(cacheKey);
+    pendingLookups.set(cacheKey, task);
+    void task.finally(() => {
+      pendingLookups.delete(cacheKey);
+    });
   }
+
+  const rawMatches = await task;
+  return rankResult(rawMatches);
 }
 
 // Stop capture if the captured tab is closed
@@ -1562,8 +1573,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       }
 
       case 'LOOKUP_WORD': {
-        const entry = await handleWordLookup(message.word, message.surface, message.exactOnly);
-        return { entry };
+        return handleWordLookup(message.word, message.surface, message.exactOnly, message.context);
       }
 
       case 'TOKENIZE_TEXT': {

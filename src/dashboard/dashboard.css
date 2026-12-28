@@ -1830,3 +1830,113 @@ select.input-base,
   font-size: 13px;
   line-height: 1.48;
 }
+
+.pg-matches {
+  padding-top: 10px;
+  border-top: 1px solid var(--ks-border);
+}
+
+.pg-matches-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ks-text-muted);
+}
+
+.pg-matches-hint {
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0.01em;
+  color: var(--ks-accent-light);
+}
+
+.pg-matches-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.pg-match-item {
+  appearance: none;
+  font-family: inherit;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--ks-border);
+  color: var(--ks-text);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.pg-match-item:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(148, 155, 255, 0.4);
+}
+
+.pg-match-item.active {
+  background: rgba(116, 123, 255, 0.16);
+  border-color: rgba(148, 155, 255, 0.55);
+}
+
+.pg-match-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pg-match-word {
+  font-family: var(--ks-font-jp);
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.pg-match-reading {
+  font-family: var(--ks-font-jp);
+  font-size: 12px;
+  color: var(--ks-accent-light);
+}
+
+.pg-match-pos {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ks-text-soft);
+}
+
+.pg-match-best {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ks-known-bg);
+  border: 1px solid var(--ks-known-border);
+  color: var(--ks-known-text);
+}
+
+.pg-match-def {
+  font-size: 12px;
+  color: var(--ks-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -8,6 +8,7 @@ import type {
   FlashbackMemory,
   FuriganaMode,
   KotoMeshTranscript,
+  LookupContext,
   MinedCard,
   MonolingualGloss,
   PixelRubyRegion,
@@ -30,7 +31,12 @@ import { projectSceneOcrRegions, type ProjectedRubyBox } from '../../core/pixel-
 import { selectPreferredYouTubeTrack } from '../../core/youtube-subtitles';
 import { extractMediaKeyFromUrl } from '../../core/episode-profile';
 import { deconjugate } from '../../core/deconjugator';
-import { lookupLocal } from '../../core/dictionary';
+import { lookupLocal, lookupLocalMatches } from '../../core/dictionary';
+import {
+  buildLookupContextFromTokens,
+  formatEntryPosLabel,
+  rankDictionaryMatches,
+} from '../../core/match-ranker';
 import { parseSubtitleFile, findActiveSubtitlesAtTime, findCueIndexNearTime } from '../../core/subtitle-parser';
 import { alignFuriganaSegments } from '../../core/furigana';
 import { mergeLiveSubtitle } from '../../core/subtitle-merge';
@@ -72,7 +78,7 @@ export class OverlayManager {
   private settings: AppSettings;
   private vocabMap: Record<string, VocabEntry> = {};
   private readingCache: Record<string, string> = {};
-  private entryCache = new Map<string, DictionaryEntry>();
+  private matchesCache = new Map<string, DictionaryEntry[]>();
   private morphemeCache = new Map<string, KuromojiMorpheme[]>();
   private pendingMorphemeRequests = new Set<string>();
   private verifiedCompounds = new Set<string>();
@@ -106,6 +112,9 @@ export class OverlayManager {
 
   private activeToken: Token | null = null;
   private activePopoverEntry: DictionaryEntry | null = null;
+  private activePopoverMatches: DictionaryEntry[] = [];
+  private activePopoverMatchIndex = 0;
+  private activeLookupContext: LookupContext | undefined = undefined;
   private activePopoverWord: string | null = null;
   private activePopoverReading = '';
   private activePopoverMatchedAlias: string | null = null;
@@ -2124,7 +2133,8 @@ export class OverlayManager {
       renderedRows.push({ text: lineText, tokens, cue: displayedCues[rowIdx] });
       rowBuilds.push({ rowEl, difficulty: rowDifficulty });
 
-      for (const token of tokens) {
+      for (let tokenIdx = 0; tokenIdx < tokens.length; tokenIdx++) {
+        const token = tokens[tokenIdx];
         const span = document.createElement('span');
         span.className = `ks-token ks-status-${token.status}`;
         if (token.isWord) {
@@ -2174,6 +2184,7 @@ export class OverlayManager {
           span.tabIndex = 0;
           const captureRowContext = () => {
             this.activeRowSentence = lineText;
+            this.activeLookupContext = buildLookupContextFromTokens(tokens, tokenIdx, lineText);
             const rowCue = displayedCues[rowIdx];
             this.activePopoverCueId = rowCue?.id ?? this.currentSubtitle?.id ?? null;
             if (rowCue && rowCue.videoTimeSec !== undefined) {
@@ -2296,20 +2307,21 @@ export class OverlayManager {
       const renderedSubId = this.currentSubtitle?.id;
       for (const compound of compoundCandidates) {
         this.checkedCompounds.add(compound);
-        void safeSendMessage<{ entry?: DictionaryEntry | null }>({
+        void safeSendMessage<{ entry?: DictionaryEntry | null; matches?: DictionaryEntry[] }>({
           type: 'LOOKUP_WORD',
           word: compound,
           exactOnly: true,
         }).then((res) => {
           const entry = res?.entry;
-          if (entry) {
+          const matches = res?.matches && res.matches.length > 0 ? res.matches : entry ? [entry] : [];
+          if (entry && matches.length > 0) {
             this.verifiedCompounds.add(compound);
             this.verifiedCompounds.add(entry.word);
             for (const alt of entry.altForms ?? []) {
               this.verifiedCompounds.add(alt);
             }
-            this.entryCache.set(compound, entry);
-            this.entryCache.set(entry.word, entry);
+            this.matchesCache.set(compound, matches);
+            this.matchesCache.set(entry.word, matches);
             if (entry.reading) {
               this.readingCache[compound] = entry.reading;
               this.readingCache[entry.word] = entry.reading;
@@ -2329,20 +2341,25 @@ export class OverlayManager {
     }
 
     const toFetch = tokens
-      .filter((t) => t.isWord && t.status !== 'ignored')
-      .filter((t) => !this.entryCache.has(t.baseForm) && !lookupLocal(t.baseForm))
+      .map((t, idx) => ({ token: t, idx }))
+      .filter(({ token: t }) => t.isWord && t.status !== 'ignored')
+      .filter(({ token: t }) => !this.matchesCache.has(t.baseForm) && !lookupLocal(t.baseForm))
       .slice(0, 8);
 
-    for (const token of toFetch) {
-      void safeSendMessage<{ entry?: DictionaryEntry | null }>({
+    const sentenceForPrefetch = this.currentSubtitle?.text.replace(/\n+/g, ' ').trim();
+    for (const { token, idx } of toFetch) {
+      const ctx = buildLookupContextFromTokens(tokens, idx, sentenceForPrefetch);
+      void safeSendMessage<{ entry?: DictionaryEntry | null; matches?: DictionaryEntry[] }>({
         type: 'LOOKUP_WORD',
         word: token.baseForm,
         surface: token.surface,
+        context: ctx,
       }).then((res) => {
         const entry = res?.entry;
-        if (entry) {
-          this.entryCache.set(token.baseForm, entry);
-          if (entry.reading) {
+        const matches = res?.matches && res.matches.length > 0 ? res.matches : entry ? [entry] : [];
+        if (matches.length > 0) {
+          this.matchesCache.set(token.baseForm, matches);
+          if (entry?.reading) {
             this.readingCache[token.baseForm] = entry.reading;
             this.readingCache[token.surface] = entry.reading;
           }
@@ -2482,45 +2499,75 @@ export class OverlayManager {
     this.popoverEl.classList.add('ks-open');
     this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
 
-    const cached =
-      this.entryCache.get(token.baseForm) ??
-      this.entryCache.get(token.surface) ??
-      lookupLocal(token.baseForm) ??
-      lookupLocal(token.surface);
+    const lookupContext = this.activeLookupContext;
+    const rawCached =
+      this.matchesCache.get(token.baseForm) ??
+      this.matchesCache.get(token.surface);
+    const localFallback =
+      !rawCached
+        ? (() => {
+            const local = lookupLocalMatches(token.baseForm);
+            if (token.surface !== token.baseForm) {
+              local.push(...lookupLocalMatches(token.surface));
+            }
+            return local;
+          })()
+        : [];
+    const immediateRaw = rawCached && rawCached.length > 0 ? rawCached : localFallback;
 
-    if (cached) {
-      this.renderPopoverContent(token, cached, false);
+    if (immediateRaw.length > 0) {
+      const ranked = rankDictionaryMatches(immediateRaw, {
+        word: token.baseForm,
+        surface: token.surface,
+        context: lookupContext,
+      });
+      this.renderPopoverContent(token, ranked[0] ?? null, false, ranked, 0);
       this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
       return;
     }
 
-    this.renderPopoverContent(token, null, true);
+    this.renderPopoverContent(token, null, true, [], 0);
     this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
 
     try {
-      const response = await safeSendMessage<{ entry?: DictionaryEntry | null }>({
+      const response = await safeSendMessage<{
+        entry?: DictionaryEntry | null;
+        matches?: DictionaryEntry[];
+      }>({
         type: 'LOOKUP_WORD',
         word: token.baseForm,
         surface: token.surface,
+        context: lookupContext,
       });
 
       if (this.activeToken?.surface !== token.surface) return;
 
-      const entry = response?.entry ?? null;
-      if (entry) {
-        this.entryCache.set(token.baseForm, entry);
-        if (entry.reading) {
+      const rawMatches =
+        response?.matches && response.matches.length > 0
+          ? response.matches
+          : response?.entry
+            ? [response.entry]
+            : [];
+      const ranked = rankDictionaryMatches(rawMatches, {
+        word: token.baseForm,
+        surface: token.surface,
+        context: lookupContext,
+      });
+      const entry = ranked[0] ?? null;
+      if (ranked.length > 0) {
+        this.matchesCache.set(token.baseForm, ranked);
+        if (entry?.reading) {
           this.readingCache[token.baseForm] = entry.reading;
           this.readingCache[token.surface] = entry.reading;
         }
       }
-      this.renderPopoverContent(token, entry, false);
+      this.renderPopoverContent(token, entry, false, ranked, 0);
       if (anchorEl.isConnected) {
         this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
       }
     } catch {
       if (this.activeToken?.surface === token.surface) {
-        this.renderPopoverContent(token, null, false);
+        this.renderPopoverContent(token, null, false, [], 0);
         if (anchorEl.isConnected) {
           this.positionPopoverAboveSubtitles(anchorEl, fromPanel);
         }
@@ -2610,12 +2657,24 @@ export class OverlayManager {
       this.popoverEl.classList.contains('ks-open') &&
       this.activeToken?.surface === token.surface
     ) {
-      this.renderPopoverContent({ ...token, status }, entry, false);
+      this.renderPopoverContent(
+        { ...token, status },
+        entry,
+        false,
+        this.activePopoverMatches,
+        this.activePopoverMatchIndex
+      );
     }
     this.showToast(`Marked「${word}」as ${status}`, 2200);
   }
 
-  private renderPopoverContent(token: Token, entry: DictionaryEntry | null, loading: boolean) {
+  private renderPopoverContent(
+    token: Token,
+    entry: DictionaryEntry | null,
+    loading: boolean,
+    matches: DictionaryEntry[] = entry ? [entry] : [],
+    selectedMatchIndex = 0
+  ) {
     // Capture focus target inside popover before replacing innerHTML so keyboard focus is never dropped
     const activeEl = this.shadow.activeElement instanceof HTMLElement ? this.shadow.activeElement : null;
     const hadPopoverFocus = Boolean(activeEl && this.popoverEl.contains(activeEl));
@@ -2623,6 +2682,8 @@ export class OverlayManager {
     if (hadPopoverFocus && activeEl) {
       if (activeEl.dataset.setStatus) {
         restoreSelector = `[data-set-status="${activeEl.dataset.setStatus}"]`;
+      } else if (activeEl.dataset.matchIdx !== undefined) {
+        restoreSelector = `[data-match-idx="${activeEl.dataset.matchIdx}"]`;
       } else if (activeEl.dataset.glossOpt) {
         restoreSelector = `[data-gloss-opt="${activeEl.dataset.glossOpt}"]`;
       } else if (activeEl.dataset.popAudio) {
@@ -2636,8 +2697,15 @@ export class OverlayManager {
       }
     }
 
-    const word = entry?.word || token.baseForm || token.surface;
-    const reading = entry?.reading || token.reading || '';
+    const effectiveMatches = matches.length > 0 ? matches : entry ? [entry] : [];
+    const safeMatchIndex =
+      effectiveMatches.length > 0
+        ? Math.max(0, Math.min(selectedMatchIndex, effectiveMatches.length - 1))
+        : 0;
+    const activeEntry = effectiveMatches[safeMatchIndex] ?? entry;
+
+    const word = activeEntry?.word || token.baseForm || token.surface;
+    const reading = activeEntry?.reading || token.reading || '';
     const sentence = (this.activeRowSentence ?? this.currentSubtitle?.text ?? token.surface)
       .replace(/\n+/g, ' ')
       .trim();
@@ -2646,14 +2714,16 @@ export class OverlayManager {
         word,
         token.baseForm,
         token.surface,
-        ...(entry?.altForms ?? []),
+        ...(activeEntry?.altForms ?? []),
         ...(this.getTargetLanguage() === 'ja' ? deconjugate(token.surface) : []),
       ])
     );
     const matchedVocab = findVocabEntry(lookupCandidates, reading || undefined, this.vocabMap);
     const currentStatus = matchedVocab?.entry.status ?? token.status;
 
-    this.activePopoverEntry = entry;
+    this.activePopoverMatches = effectiveMatches;
+    this.activePopoverMatchIndex = safeMatchIndex;
+    this.activePopoverEntry = activeEntry;
     this.activePopoverWord = word;
     this.activePopoverReading = reading;
     this.activePopoverMatchedAlias =
@@ -2669,15 +2739,15 @@ export class OverlayManager {
         : '';
 
     const yomitanBadgeHtml =
-      entry?.source === 'yomitan' && entry.dictionaryName
-        ? `<span class="ks-badge ks-badge-yomitan" title="Local offline Yomitan dictionary">📚 ${escapeHtml(entry.dictionaryName)}</span>`
+      activeEntry?.source === 'yomitan' && activeEntry.dictionaryName
+        ? `<span class="ks-badge ks-badge-yomitan" title="Local offline Yomitan dictionary">📚 ${escapeHtml(activeEntry.dictionaryName)}</span>`
         : '';
 
     const badgesHtml = [
       yomitanBadgeHtml,
       ankiBadgeHtml,
-      ...(entry?.jlpt ?? []).map((j) => `<span class="ks-badge">${escapeHtml(j)}</span>`),
-      entry?.isCommon ? `<span class="ks-badge common">Common</span>` : '',
+      ...(activeEntry?.jlpt ?? []).map((j) => `<span class="ks-badge">${escapeHtml(j)}</span>`),
+      activeEntry?.isCommon ? `<span class="ks-badge common">Common</span>` : '',
     ].join('');
 
     const mweBannerHtml = token.isMwe
@@ -2690,8 +2760,8 @@ export class OverlayManager {
     let sensesHtml = '';
     if (loading) {
       sensesHtml = `<div class="ks-def ks-muted-msg">Looking up in JMdict…</div>`;
-    } else if (entry && entry.senses.length > 0) {
-      sensesHtml = entry.senses
+    } else if (activeEntry && activeEntry.senses.length > 0) {
+      sensesHtml = activeEntry.senses
         .map(
           (s, idx) => `
           <div class="ks-sense">
@@ -2705,6 +2775,35 @@ export class OverlayManager {
     } else {
       sensesHtml = `<div class="ks-def ks-muted-msg">No dictionary entry found for “${escapeHtml(token.surface)}”.</div>`;
     }
+
+    const visibleMatches = effectiveMatches.slice(0, 6);
+    const matchPickerHtml =
+      !loading && visibleMatches.length > 1
+        ? `<div class="ks-pop-matches" role="region" aria-label="Possible word matches ordered by context">
+             <div class="ks-pop-matches-head">
+               <span>Possible matches (${visibleMatches.length})</span>
+               <span class="ks-pop-matches-hint">Ordered by context</span>
+             </div>
+             <div class="ks-pop-matches-list" role="listbox" aria-label="Select dictionary match">
+               ${visibleMatches
+                 .map((m, idx) => {
+                   const isSelected = idx === safeMatchIndex;
+                   const posLabel = formatEntryPosLabel(m);
+                   const firstDef = m.senses[0]?.definitions.slice(0, 3).join('; ') ?? '';
+                   return `<button type="button" class="ks-pop-match-item ${isSelected ? 'ks-active' : ''}" data-match-idx="${idx}" role="option" aria-selected="${isSelected}" title="Switch target word to ${escapeHtml(m.word)}">
+                     <span class="ks-pop-match-top">
+                       <span class="ks-pop-match-word">${escapeHtml(m.word)}</span>
+                       ${m.reading && m.reading !== m.word ? `<span class="ks-pop-match-reading">${escapeHtml(m.reading)}</span>` : ''}
+                       ${posLabel ? `<span class="ks-pop-match-pos">${escapeHtml(posLabel)}</span>` : ''}
+                       ${idx === 0 ? `<span class="ks-pop-match-best">Likely</span>` : ''}
+                     </span>
+                     ${firstDef ? `<span class="ks-pop-match-def">${escapeHtml(firstDef)}</span>` : ''}
+                   </button>`;
+                 })
+                 .join('')}
+             </div>
+           </div>`
+        : '';
 
     const isJpMode = this.popoverGlossMode === 'jp';
 
@@ -2727,6 +2826,7 @@ export class OverlayManager {
       </div>
       <div class="ks-pop-senses ${isJpMode ? 'ks-hidden' : ''}" aria-live="polite">${sensesHtml}</div>
       <div class="ks-pop-mono ${!isJpMode ? 'ks-hidden' : ''}" data-pop-mono aria-live="polite"></div>
+      ${matchPickerHtml}
       <div class="ks-pop-flashback-slot ks-hidden" data-pop-flashback></div>
       <div class="ks-status-row" role="group" aria-label="Word mastery status">
         <button type="button" class="ks-status-btn ${currentStatus === 'known' ? 'active-known' : ''}" data-set-status="known" aria-pressed="${currentStatus === 'known'}" title="Mark as Known (1)">Known<kbd class="ks-pop-kbd">1</kbd></button>
@@ -2746,6 +2846,20 @@ export class OverlayManager {
         : this.popoverEl.querySelector<HTMLElement>('button:not([disabled])');
       (targetEl ?? this.popoverEl).focus();
     }
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-match-idx]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const nextIdx = Number(btn.dataset.matchIdx);
+        if (!Number.isInteger(nextIdx) || nextIdx < 0 || nextIdx >= this.activePopoverMatches.length) {
+          return;
+        }
+        if (nextIdx === this.activePopoverMatchIndex) return;
+        const chosen = this.activePopoverMatches[nextIdx];
+        this.renderPopoverContent(token, chosen, false, this.activePopoverMatches, nextIdx);
+        this.repositionOpenPopover();
+      });
+    });
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-gloss-opt]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -2832,7 +2946,7 @@ export class OverlayManager {
       e.stopPropagation();
       mineBtn.disabled = true;
       mineBtn.textContent = this.settings.anki.openPreviewBeforeSaving ? 'Preparing…' : 'Mining…';
-      await this.startMineWorkflow(token.surface, word, reading, entry);
+      await this.startMineWorkflow(token.surface, word, reading, activeEntry);
       mineBtn.disabled = false;
       mineBtn.textContent = this.settings.anki.enabled ? 'Edit Card' : 'Mine Card';
     });
@@ -3372,13 +3486,14 @@ export class OverlayManager {
     if (this.popoverEl.classList.contains('ks-open') && this.activeToken) {
       const token = this.activeToken;
       const entry = this.activePopoverEntry;
+      const lookupContext = this.activeLookupContext;
       const sentence =
         this.activeRowSentence ??
         this.currentSubtitle?.text.replace(/\n+/g, ' ').trim() ??
         token.surface;
       const audioRange = this.getActiveAudioRange();
       this.closePopover();
-      await this.ghostMineTarget({ token, entry, sentence, audioRange });
+      await this.ghostMineTarget({ token, entry, sentence, audioRange, lookupContext });
       return;
     }
 
@@ -3404,15 +3519,30 @@ export class OverlayManager {
     const matchingRow = this.lastRenderedRows.find((r) =>
       r.tokens.some((t) => t.surface === targetToken.surface && t.baseForm === targetToken.baseForm)
     );
+    const matchingTokenIdx = matchingRow
+      ? matchingRow.tokens.findIndex(
+          (t) => t.surface === targetToken.surface && t.baseForm === targetToken.baseForm
+        )
+      : -1;
     const sentence =
       matchingRow?.text ?? this.currentSubtitle.text.replace(/\n+/g, ' ').trim();
     const audioRange = this.getAudioRangeForCue(matchingRow?.cue ?? this.currentSubtitle);
+    const lookupContext =
+      matchingRow && matchingTokenIdx >= 0
+        ? buildLookupContextFromTokens(matchingRow.tokens, matchingTokenIdx, sentence)
+        : {
+            sentence,
+            pos: targetToken.pos,
+            posDetail: targetToken.posDetail,
+            conjugatedType: targetToken.conjugatedType,
+          };
 
     await this.ghostMineTarget({
       token: targetToken,
       entry: null,
       sentence,
       audioRange,
+      lookupContext,
     });
   }
 
@@ -3422,8 +3552,9 @@ export class OverlayManager {
     sentence: string;
     audioRange: { startTimeSec?: number; endTimeSec?: number; durationMs: number };
     extraNotes?: string;
+    lookupContext?: LookupContext;
   }): Promise<void> {
-    const { token, sentence, audioRange, extraNotes } = opts;
+    const { token, sentence, audioRange, extraNotes, lookupContext } = opts;
     const lockKey = token?.baseForm || token?.surface || sentence.slice(0, 24);
     if (this.ghostMiningWords.has(lockKey)) return;
     this.ghostMiningWords.add(lockKey);
@@ -3432,14 +3563,31 @@ export class OverlayManager {
     this.showToast(`Ghost-mining「${displayWord}」…`, 4000);
 
     try {
+      const effectiveCtx =
+        lookupContext ??
+        (token
+          ? {
+              sentence,
+              pos: token.pos,
+              posDetail: token.posDetail,
+              conjugatedType: token.conjugatedType,
+            }
+          : undefined);
+      const cachedRaw = token
+        ? this.matchesCache.get(token.baseForm) ?? this.matchesCache.get(token.surface)
+        : undefined;
+      const cachedRanked =
+        token && cachedRaw && cachedRaw.length > 0
+          ? rankDictionaryMatches(cachedRaw, {
+              word: token.baseForm,
+              surface: token.surface,
+              context: effectiveCtx,
+            })
+          : [];
       const cachedEntry =
         opts.entry ??
-        (token
-          ? this.entryCache.get(token.baseForm) ??
-            this.entryCache.get(token.surface) ??
-            lookupLocal(token.baseForm) ??
-            lookupLocal(token.surface)
-          : null);
+        cachedRanked[0] ??
+        (token ? lookupLocal(token.baseForm) ?? lookupLocal(token.surface) : null);
 
       const needDictLookup = Boolean(token && !cachedEntry);
       const wantScreenshot = this.settings.anki.includeScreenshot;
@@ -3458,12 +3606,13 @@ export class OverlayManager {
             })
           : Promise.resolve(undefined),
         needDictLookup && token
-          ? safeSendMessage<{ entry?: DictionaryEntry | null }>({
+          ? safeSendMessage<{ entry?: DictionaryEntry | null; matches?: DictionaryEntry[] }>({
               type: 'LOOKUP_WORD',
               word: token.baseForm,
               surface: token.surface,
+              context: effectiveCtx,
             })
-          : Promise.resolve({ entry: cachedEntry }),
+          : Promise.resolve({ entry: cachedEntry, matches: cachedRanked }),
         wantTranslation
           ? this.fetchSentenceTranslation(sentence, displayWord)
           : Promise.resolve({ translation: '', providerUsed: 'off' }),
@@ -3480,14 +3629,21 @@ export class OverlayManager {
           audio = directFallback;
         }
       }
-      const dictEntry =
-        dictRes.status === 'fulfilled' ? (dictRes.value?.entry ?? cachedEntry) : cachedEntry;
+      const dictMatches =
+        dictRes.status === 'fulfilled' && dictRes.value?.matches && dictRes.value.matches.length > 0
+          ? dictRes.value.matches
+          : dictRes.status === 'fulfilled' && dictRes.value?.entry
+            ? [dictRes.value.entry]
+            : cachedEntry
+              ? [cachedEntry]
+              : [];
+      const dictEntry = dictMatches[0] ?? cachedEntry;
       const translation =
         transRes.status === 'fulfilled' ? transRes.value?.translation?.trim() ?? '' : '';
 
-      if (dictEntry && token) {
-        this.entryCache.set(token.baseForm, dictEntry);
-        if (dictEntry.reading) {
+      if (dictMatches.length > 0 && token) {
+        this.matchesCache.set(token.baseForm, dictMatches);
+        if (dictEntry?.reading) {
           this.readingCache[token.baseForm] = dictEntry.reading;
           this.readingCache[token.surface] = dictEntry.reading;
         }
@@ -3811,7 +3967,8 @@ export class OverlayManager {
       allOcrTokens.push(...tokens);
       const ocrCueId = `pixelruby-${boxIdx}`;
 
-      for (const token of tokens) {
+      for (let tokenIdx = 0; tokenIdx < tokens.length; tokenIdx++) {
+        const token = tokens[tokenIdx];
         const span = document.createElement('span');
         span.className = `ks-token ks-pixelruby-token ks-status-${token.status}`;
         if (token.isWord) {
@@ -3849,6 +4006,7 @@ export class OverlayManager {
           span.tabIndex = 0;
           const captureOcrContext = () => {
             this.activeRowSentence = regionText;
+            this.activeLookupContext = buildLookupContextFromTokens(tokens, tokenIdx, regionText);
             this.activePopoverCueId = ocrCueId;
             if (this.video && Number.isFinite(this.video.currentTime)) {
               const t = this.video.currentTime;
@@ -4205,6 +4363,9 @@ export class OverlayManager {
       this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
       this.activeToken = null;
       this.activePopoverEntry = null;
+      this.activePopoverMatches = [];
+      this.activePopoverMatchIndex = 0;
+      this.activeLookupContext = undefined;
       this.activePopoverWord = null;
       this.activePopoverReading = '';
       this.activePopoverMatchedAlias = null;
@@ -4431,6 +4592,9 @@ export class OverlayManager {
     this.shadow.querySelectorAll('.ks-selected').forEach((el) => el.classList.remove('ks-selected'));
     this.activeToken = null;
     this.activePopoverEntry = null;
+    this.activePopoverMatches = [];
+    this.activePopoverMatchIndex = 0;
+    this.activeLookupContext = undefined;
     this.activePopoverWord = null;
     this.activePopoverReading = '';
     this.activePopoverMatchedAlias = null;
@@ -4710,7 +4874,8 @@ export class OverlayManager {
 
     const furiganaMode = this.settings.overlay.furiganaMode;
 
-    for (const token of tokens) {
+    for (let tokenIdx = 0; tokenIdx < tokens.length; tokenIdx++) {
+      const token = tokens[tokenIdx];
       const span = document.createElement('span');
       span.className = `ks-token ks-status-${token.status}`;
       if (token.isWord) {
@@ -4747,6 +4912,7 @@ export class OverlayManager {
         span.tabIndex = 0;
         const captureRowContext = () => {
           this.activeRowSentence = lineText;
+          this.activeLookupContext = buildLookupContextFromTokens(tokens, tokenIdx, lineText);
           this.activePopoverCueId = cue.id;
           if (cue.videoTimeSec !== undefined) {
             this.activeRowRange = {

@@ -228,8 +228,21 @@ export interface DictionaryEntry {
   senses: DictionarySense[];
   jlpt?: string[];
   isCommon?: boolean;
+  usuallyKana?: boolean;
+  inflectionRules?: string[];
   source: 'local' | 'yomitan' | 'jisho';
   dictionaryName?: string;
+}
+
+export interface LookupContext {
+  sentence?: string;
+  pos?: string;
+  posDetail?: string;
+  conjugatedType?: string;
+  prevSurface?: string;
+  prevPos?: string;
+  nextSurface?: string;
+  nextPos?: string;
 }
 
 export interface YomitanDictMeta {
@@ -353,6 +366,12 @@ export interface Token {
   isWord: boolean;
   hasKanji: boolean;
   status: WordStatus;
+  /** Morphological part-of-speech from MeCab/IPADIC (e.g. '動詞', '名詞', '副詞') */
+  pos?: string;
+  /** Morphological POS sub-category from MeCab/IPADIC (e.g. '自立', 'サ変接続', '形容動詞語幹') */
+  posDetail?: string;
+  /** Conjugation class from MeCab/IPADIC (e.g. '五段・カ行イ音便', '一段') */
+  conjugatedType?: string;
   /** True when this token represents a matched multi-word expression or grammar pattern */
   isMwe?: boolean;
   /** Concise gloss for matched MWE / grammar patterns */
@@ -498,7 +517,13 @@ export type ExtensionMessage =
   | { type: 'GET_CAPTURE_STATE'; tabId?: number }
   | { type: 'CAPTURE_STATE_CHANGED'; state: CaptureState; tabId?: number }
   | { type: 'SUBTITLE_RECEIVED'; subtitle: SubtitleLine; tabId?: number }
-  | { type: 'LOOKUP_WORD'; word: string; surface?: string; exactOnly?: boolean }
+  | {
+      type: 'LOOKUP_WORD';
+      word: string;
+      surface?: string;
+      exactOnly?: boolean;
+      context?: LookupContext;
+    }
   | { type: 'TOKENIZE_TEXT'; text: string }
   | {
       type: 'TRANSLATE_SENTENCE';

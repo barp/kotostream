@@ -20,10 +20,13 @@ import {
 const STORAGE_KEYS = {
   SETTINGS: 'kotostream_settings',
   DICT_CACHE: 'kotostream_dict_cache',
+  DICT_MATCHES_CACHE: 'kotostream_dict_matches_v2',
   SUBTITLE_LIBRARY: 'kotostream_subtitle_library',
 } as const;
 
 const MAX_DICT_CACHE_ENTRIES = 600;
+const MAX_DICT_MATCHES_CACHE_KEYS = 400;
+const MAX_CACHED_MATCHES_PER_WORD = 8;
 
 function hasChromeStorage(): boolean {
   return (
@@ -615,6 +618,24 @@ export async function cacheDictEntry(key: string, entry: DictionaryEntry): Promi
     }
   }
   await storageSet({ [STORAGE_KEYS.DICT_CACHE]: cache });
+}
+
+export async function getDictMatchesCache(): Promise<Record<string, DictionaryEntry[]>> {
+  return storageGet<Record<string, DictionaryEntry[]>>(STORAGE_KEYS.DICT_MATCHES_CACHE, {});
+}
+
+export async function cacheDictMatches(key: string, matches: DictionaryEntry[]): Promise<void> {
+  if (matches.length === 0) return;
+  const cache = await getDictMatchesCache();
+  cache[key] = matches.slice(0, MAX_CACHED_MATCHES_PER_WORD);
+  const keys = Object.keys(cache);
+  if (keys.length > MAX_DICT_MATCHES_CACHE_KEYS) {
+    const excess = keys.length - MAX_DICT_MATCHES_CACHE_KEYS;
+    for (let i = 0; i < excess; i++) {
+      delete cache[keys[i]];
+    }
+  }
+  await storageSet({ [STORAGE_KEYS.DICT_MATCHES_CACHE]: cache });
 }
 
 /**

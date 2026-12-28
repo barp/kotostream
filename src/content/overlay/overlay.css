@@ -951,6 +951,126 @@
   line-height: 1.48;
 }
 
+/* Possible Matches Picker (Ordered by Context) */
+.ks-pop-matches {
+  margin: 0 0 11px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ks-pop-matches-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ks-text-muted);
+}
+
+.ks-pop-matches-hint {
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0.01em;
+  color: rgba(165, 173, 255, 0.85);
+}
+
+.ks-pop-matches-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 122px;
+  overflow-y: auto;
+  padding-right: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ks-scrollbar-thumb) transparent;
+}
+
+.ks-pop-match-item {
+  appearance: none;
+  font-family: inherit;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--ks-text);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.ks-pop-match-item:hover:not(.ks-active) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(148, 155, 255, 0.34);
+}
+
+.ks-pop-match-item.ks-active {
+  background: rgba(116, 123, 255, 0.18);
+  border-color: rgba(148, 155, 255, 0.55);
+}
+
+.ks-pop-match-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ks-pop-match-word {
+  font-family: var(--ks-font-jp);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.ks-pop-match-reading {
+  font-family: var(--ks-font-jp);
+  font-size: 11.5px;
+  color: var(--ks-accent-light);
+}
+
+.ks-pop-match-pos {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ks-text-soft);
+}
+
+.ks-pop-match-best {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+}
+
+.ks-pop-match-def {
+  font-size: 11.5px;
+  color: var(--ks-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ks-pop-match-item.ks-active .ks-pop-match-def {
+  color: #dce3f7;
+}
+
 /* Segmented 4-way mastery rail */
 .ks-status-row {
   display: grid;

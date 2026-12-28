@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   DictionaryEntry,
@@ -11,7 +11,13 @@ import type {
 import { addMinedCard, markCardSentToAnki, setWordStatus } from '../../core/storage';
 import { buildAnkiFieldPreview, exportCardToAnki } from '../../core/anki';
 import { tokenizeJapanese } from '../../core/tokenizer';
-import { lookupLocal } from '../../core/dictionary';
+import { buildTokensFromMorphemes, type KuromojiMorpheme } from '../../core/mecab-tokenizer';
+import { lookupLocalMatches } from '../../core/dictionary';
+import {
+  buildLookupContextFromTokens,
+  formatEntryPosLabel,
+  rankDictionaryMatches,
+} from '../../core/match-ranker';
 import { alignFuriganaSegments } from '../../core/furigana';
 
 const SAMPLE_SENTENCES = [
@@ -37,8 +43,10 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   onNotice,
 }) => {
   const [pgText, setPgText] = useState(SAMPLE_SENTENCES[0]);
+  const [pgMorphemes, setPgMorphemes] = useState<{ text: string; morphemes: KuromojiMorpheme[] } | null>(null);
   const [pgSelectedIndex, setPgSelectedIndex] = useState<number | null>(null);
-  const [pgEntry, setPgEntry] = useState<DictionaryEntry | null>(null);
+  const [pgMatches, setPgMatches] = useState<DictionaryEntry[]>([]);
+  const [pgSelectedMatchIndex, setPgSelectedMatchIndex] = useState(0);
   const [pgTranslation, setPgTranslation] = useState('');
   const [pgTranslating, setPgTranslating] = useState(false);
   const [pgTransStatus, setPgTransStatus] = useState('');
@@ -51,8 +59,39 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
 
   const activeFuriganaMode: FuriganaMode = pgFuriganaOverride ?? settings.overlay.furiganaMode;
 
-  const pgTokens = useMemo(() => tokenizeJapanese(pgText, vocabMap), [pgText, vocabMap]);
+  useEffect(() => {
+    const trimmed = pgText.trim();
+    if (!trimmed) {
+      setPgMorphemes(null);
+      return;
+    }
+    let cancelled = false;
+    void chrome.runtime
+      ?.sendMessage({
+        type: 'TOKENIZE_TEXT',
+        text: pgText,
+      } satisfies ExtensionMessage)
+      .then((res: unknown) => {
+        if (cancelled) return;
+        const typed = res as { morphemes?: KuromojiMorpheme[] } | undefined;
+        if (typed?.morphemes && typed.morphemes.length > 0) {
+          setPgMorphemes({ text: pgText, morphemes: typed.morphemes });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pgText]);
+
+  const pgTokens = useMemo(() => {
+    if (pgMorphemes && pgMorphemes.text === pgText) {
+      return buildTokensFromMorphemes(pgMorphemes.morphemes, vocabMap);
+    }
+    return tokenizeJapanese(pgText, vocabMap);
+  }, [pgText, pgMorphemes, vocabMap]);
   const pgSelectedToken = pgSelectedIndex !== null ? pgTokens[pgSelectedIndex] ?? null : null;
+  const pgEntry: DictionaryEntry | null = pgMatches[pgSelectedMatchIndex] ?? pgMatches[0] ?? null;
 
   const selectedWordKey = pgEntry?.word || pgSelectedToken?.baseForm || '';
   const selectedStatus: WordStatus =
@@ -105,10 +144,21 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     if (!token.isWord) return;
     const seq = ++lookupSeqRef.current;
     const transSeq = ++translateSeqRef.current;
+    const lookupContext = buildLookupContextFromTokens(pgTokens, idx, pgText);
     setPgSelectedIndex(idx);
+    setPgSelectedMatchIndex(0);
     setPgTransStatus('');
-    const local = lookupLocal(token.baseForm) ?? lookupLocal(token.surface);
-    setPgEntry(local);
+
+    const localRaw = lookupLocalMatches(token.baseForm);
+    if (token.surface !== token.baseForm) {
+      localRaw.push(...lookupLocalMatches(token.surface));
+    }
+    const localRanked = rankDictionaryMatches(localRaw, {
+      word: token.baseForm,
+      surface: token.surface,
+      context: lookupContext,
+    });
+    setPgMatches(localRanked);
     setPgLoading(true);
 
     const wordPromise = chrome.runtime
@@ -116,6 +166,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         type: 'LOOKUP_WORD',
         word: token.baseForm,
         surface: token.surface,
+        context: lookupContext,
       } satisfies ExtensionMessage)
       .catch(() => ({}));
 
@@ -128,8 +179,22 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     try {
       const res = await wordPromise;
       if (seq !== lookupSeqRef.current) return;
-      const typed = res as { entry?: DictionaryEntry | null };
-      if (typed?.entry) setPgEntry(typed.entry);
+      const typed = res as { entry?: DictionaryEntry | null; matches?: DictionaryEntry[] };
+      const fetchedMatches =
+        typed?.matches && typed.matches.length > 0
+          ? typed.matches
+          : typed?.entry
+            ? [typed.entry]
+            : [];
+      if (fetchedMatches.length > 0) {
+        const ranked = rankDictionaryMatches(fetchedMatches, {
+          word: token.baseForm,
+          surface: token.surface,
+          context: lookupContext,
+        });
+        setPgMatches(ranked);
+        setPgSelectedMatchIndex(0);
+      }
     } finally {
       if (seq === lookupSeqRef.current) {
         setPgLoading(false);
@@ -233,7 +298,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               translateSeqRef.current++;
               setPgText(s);
               setPgSelectedIndex(null);
-              setPgEntry(null);
+              setPgMatches([]);
+              setPgSelectedMatchIndex(0);
               setPgTranslation('');
               setPgTransStatus('');
               setPgNotes('');
@@ -257,7 +323,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             translateSeqRef.current++;
             setPgText(e.target.value);
             setPgSelectedIndex(null);
-            setPgEntry(null);
+            setPgMatches([]);
+            setPgSelectedMatchIndex(0);
             setPgTranslation('');
             setPgTransStatus('');
             setPgNotes('');
@@ -415,6 +482,41 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               )}
               {!pgLoading && !pgEntry && (
                 <p className="muted-note mb-md">No JMdict entry found for “{pgSelectedToken.surface}”.</p>
+              )}
+              {!pgLoading && pgMatches.length > 1 && (
+                <div className="pg-matches mb-md" role="region" aria-label="Possible word matches ordered by context">
+                  <div className="pg-matches-head">
+                    <span>Possible matches ({Math.min(pgMatches.length, 6)})</span>
+                    <span className="pg-matches-hint">Ordered by context</span>
+                  </div>
+                  <div className="pg-matches-list" role="listbox" aria-label="Select dictionary match">
+                    {pgMatches.slice(0, 6).map((m, idx) => {
+                      const isSelected = idx === pgSelectedMatchIndex;
+                      const posLabel = formatEntryPosLabel(m);
+                      const firstDef = m.senses[0]?.definitions.slice(0, 3).join('; ') ?? '';
+                      return (
+                        <button
+                          key={`${m.word}-${m.reading}-${idx}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`pg-match-item ${isSelected ? 'active' : ''}`}
+                          onClick={() => setPgSelectedMatchIndex(idx)}
+                        >
+                          <span className="pg-match-top">
+                            <span className="pg-match-word">{m.word}</span>
+                            {m.reading && m.reading !== m.word && (
+                              <span className="pg-match-reading">{m.reading}</span>
+                            )}
+                            {posLabel && <span className="pg-match-pos">{posLabel}</span>}
+                            {idx === 0 && <span className="pg-match-best">Likely</span>}
+                          </span>
+                          {firstDef && <span className="pg-match-def">{firstDef}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
             </div>
 

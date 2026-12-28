@@ -672,30 +672,54 @@ async function queryTermsByIndex(
   }
 }
 
+const KANJI_CHAR_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/;
+const UK_TAG_RE = /^(?:uk|usually[-_\s]?kana)$/i;
+
 /**
- * Looks up a word in all installed local Yomitan dictionaries.
- * Queries `by_expression` first, falls back to `by_reading` for kana-only queries,
- * sorts by dictionary score descending, deduplicates glosses, and returns a `DictionaryEntry`.
+ * Looks up ALL distinct candidate entries matching a word or reading in all installed
+ * local Yomitan dictionaries.
+ * - For kana-only queries (e.g. しごく), queries BOTH `by_expression` and `by_reading`
+ *   so kanji homophones sharing that reading (e.g. 至極 and 扱く) are both returned.
+ * - Groups rows by distinct `(expression, reading)` so unrelated homophones remain
+ *   separate selectable entries instead of being merged together.
  */
-export async function lookupYomitan(
+export async function lookupYomitanMatches(
   word: string,
   reading?: string
-): Promise<DictionaryEntry | null> {
+): Promise<DictionaryEntry[]> {
   const query = word.trim();
   const targetReading = reading?.trim() || undefined;
-  if (!query) return null;
+  if (!query) return [];
+
+  const isKanaQuery = !KANJI_CHAR_RE.test(query);
 
   let hits = await queryTermsByIndex('by_expression', query);
 
-  if (hits.length === 0) {
-    hits = await queryTermsByIndex('by_reading', query);
+  if (isKanaQuery || hits.length === 0) {
+    const readingHits = await queryTermsByIndex('by_reading', query);
+    if (readingHits.length > 0) {
+      if (hits.length === 0) {
+        hits = readingHits;
+      } else {
+        const seenRows = new Set(
+          hits.map((h) => `${h.dictId}\0${h.expression}\0${h.reading}\0${h.sequence}\0${h.glosses.join('|')}`)
+        );
+        for (const rh of readingHits) {
+          const rowKey = `${rh.dictId}\0${rh.expression}\0${rh.reading}\0${rh.sequence}\0${rh.glosses.join('|')}`;
+          if (!seenRows.has(rowKey)) {
+            seenRows.add(rowKey);
+            hits.push(rh);
+          }
+        }
+      }
+    }
   }
 
   if (hits.length === 0 && targetReading && targetReading !== query) {
     hits = await queryTermsByIndex('by_reading', targetReading);
   }
 
-  if (hits.length === 0) return null;
+  if (hits.length === 0) return [];
 
   hits.sort((a, b) => {
     if (targetReading) {
@@ -711,44 +735,87 @@ export async function lookupYomitan(
     return a.sequence - b.sequence;
   });
 
-  const top = hits[0];
   const dicts = await listYomitanDicts();
   const dictTitleMap = new Map(dicts.map((d) => [d.id, d.title]));
-  const dictionaryName = dictTitleMap.get(top.dictId) ?? 'Yomitan';
 
-  const seenGlosses = new Set<string>();
-  const senses: DictionarySense[] = [];
-  const altSet = new Set<string>();
-
+  // Group hits by distinct (expression, reading) so homophones like 至極 and 扱く stay separate
+  const groups = new Map<string, YomitanStoredTerm[]>();
   for (const term of hits) {
-    if (term.expression) altSet.add(term.expression);
-    if (term.reading) altSet.add(term.reading);
-
-    const uniqueDefs: string[] = [];
-    for (const gloss of term.glosses) {
-      const normalized = gloss.trim();
-      if (!normalized || seenGlosses.has(normalized)) continue;
-      seenGlosses.add(normalized);
-      uniqueDefs.push(normalized);
-    }
-
-    if (uniqueDefs.length > 0 && senses.length < 8) {
-      senses.push({
-        definitions: uniqueDefs,
-        partsOfSpeech: term.definitionTags.slice(0, 3),
-      });
+    const groupKey = `${term.expression}\0${term.reading || term.expression}`;
+    const bucket = groups.get(groupKey);
+    if (bucket) {
+      bucket.push(term);
+    } else {
+      groups.set(groupKey, [term]);
     }
   }
 
-  if (senses.length === 0) return null;
+  const entries: DictionaryEntry[] = [];
+  for (const groupHits of groups.values()) {
+    const top = groupHits[0];
+    const dictionaryName = dictTitleMap.get(top.dictId) ?? 'Yomitan';
+    const seenGlosses = new Set<string>();
+    const senses: DictionarySense[] = [];
+    const altSet = new Set<string>();
+    const ruleSet = new Set<string>();
+    let usuallyKana = false;
 
-  return {
-    word: top.expression,
-    reading: top.reading || top.expression,
-    altForms: Array.from(altSet),
-    senses,
-    isCommon: hits.some(isCommonTerm),
-    source: 'yomitan',
-    dictionaryName,
-  };
+    for (const term of groupHits) {
+      if (term.expression) altSet.add(term.expression);
+      if (term.reading) altSet.add(term.reading);
+      for (const r of term.rules) {
+        if (r) ruleSet.add(r);
+      }
+      if (
+        term.definitionTags.some((t) => UK_TAG_RE.test(t)) ||
+        term.termTags.some((t) => UK_TAG_RE.test(t))
+      ) {
+        usuallyKana = true;
+      }
+
+      const uniqueDefs: string[] = [];
+      for (const gloss of term.glosses) {
+        const normalized = gloss.trim();
+        if (!normalized || seenGlosses.has(normalized)) continue;
+        seenGlosses.add(normalized);
+        uniqueDefs.push(normalized);
+      }
+
+      if (uniqueDefs.length > 0 && senses.length < 8) {
+        senses.push({
+          definitions: uniqueDefs,
+          partsOfSpeech: term.definitionTags.slice(0, 4),
+        });
+      }
+    }
+
+    if (senses.length === 0) continue;
+
+    entries.push({
+      word: top.expression,
+      reading: top.reading || top.expression,
+      altForms: Array.from(altSet),
+      senses,
+      isCommon: groupHits.some(isCommonTerm),
+      ...(usuallyKana ? { usuallyKana: true } : {}),
+      ...(ruleSet.size > 0 ? { inflectionRules: Array.from(ruleSet) } : {}),
+      source: 'yomitan',
+      dictionaryName,
+    });
+
+    if (entries.length >= 10) break;
+  }
+
+  return entries;
+}
+
+/**
+ * Looks up a word in all installed local Yomitan dictionaries and returns the top match.
+ */
+export async function lookupYomitan(
+  word: string,
+  reading?: string
+): Promise<DictionaryEntry | null> {
+  const matches = await lookupYomitanMatches(word, reading);
+  return matches[0] ?? null;
 }

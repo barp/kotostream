@@ -82,6 +82,7 @@ export function buildTokensFromMorphemes(
     reading: string;
     pos: string;
     posDetail1: string;
+    conjugatedType?: string;
   } | null => {
     const first = units[start];
     if (!first?.isWord || PARTICLE_SET.has(first.surface)) return null;
@@ -109,6 +110,7 @@ export function buildTokensFromMorphemes(
           parts.map((u) => u.reading).join(''),
         pos: lastUnit.pos,
         posDetail1: lastUnit.posDetail1,
+        conjugatedType: lastUnit.conjugatedType,
       };
     }
     return null;
@@ -120,6 +122,7 @@ export function buildTokensFromMorphemes(
     reading: string;
     pos: string;
     posDetail1: string;
+    conjugatedType?: string;
     isWord: boolean;
   }
 
@@ -193,6 +196,7 @@ export function buildTokensFromMorphemes(
         reading: combinedReading,
         pos: m.pos,
         posDetail1: m.pos_detail_1,
+        conjugatedType: m.conjugated_type && m.conjugated_type !== '*' ? m.conjugated_type : undefined,
         isWord: isJapaneseWord(combinedSurface) && !NON_WORD_KANA_REGEX.test(combinedSurface),
       });
       continue;
@@ -253,6 +257,7 @@ export function buildTokensFromMorphemes(
       reading,
       pos: m.pos,
       posDetail1: m.pos_detail_1,
+      conjugatedType: m.conjugated_type && m.conjugated_type !== '*' ? m.conjugated_type : undefined,
       isWord: !isSymbol,
     });
   }
@@ -277,6 +282,7 @@ export function buildTokensFromMorphemes(
         reading: chain.reading,
         pos: chain.pos,
         posDetail1: chain.posDetail1,
+        conjugatedType: chain.conjugatedType,
         isWord: true,
       });
       i = chain.end;
@@ -304,6 +310,7 @@ export function buildTokensFromMorphemes(
             cur.reading + mid.reading + third.reading,
           pos: third.pos,
           posDetail1: third.posDetail1,
+          conjugatedType: third.conjugatedType,
           isWord: true,
         });
         i += 2;
@@ -325,8 +332,9 @@ export function buildTokensFromMorphemes(
             readingCache[pairSurface] ||
             (pairSurface === resolvedBase ? readingCache[resolvedBase] : undefined) ||
             cur.reading + mid.reading,
-          pos: cur.pos,
-          posDetail1: cur.posDetail1,
+          pos: mid.pos === '動詞' ? mid.pos : cur.pos,
+          posDetail1: mid.pos === '動詞' ? mid.posDetail1 : cur.posDetail1,
+          conjugatedType: mid.conjugatedType ?? cur.conjugatedType,
           isWord: true,
         });
         i += 1;
@@ -391,6 +399,9 @@ export function buildTokensFromMorphemes(
       isWord: true,
       hasKanji,
       status,
+      ...(u.pos && u.pos !== '*' ? { pos: u.pos } : {}),
+      ...(u.posDetail1 && u.posDetail1 !== '*' ? { posDetail: u.posDetail1 } : {}),
+      ...(u.conjugatedType ? { conjugatedType: u.conjugatedType } : {}),
     };
     if (vocabHit?.isLeech) token.isLeech = true;
     if (vocabHit?.ankiInterval !== undefined) token.ankiInterval = vocabHit.ankiInterval;
