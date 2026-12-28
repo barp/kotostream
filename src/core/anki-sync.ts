@@ -41,6 +41,19 @@ export interface GhostMineResult {
   error?: string;
 }
 
+export interface FlushedOutboxItem {
+  outboxId: string;
+  card: MinedCard;
+  cloudCardId?: string;
+  noteId?: number;
+  upgraded?: boolean;
+  sentAt: number;
+}
+
+export interface FlushOutboxOptions {
+  onItemFlushed?: (item: FlushedOutboxItem) => void | Promise<void>;
+}
+
 export interface FlushOutboxResult {
   flushed: number;
   remaining: number;
@@ -127,10 +140,66 @@ export async function ghostMineCardToAnki(
 }
 
 /**
+ * Matches a flushed outbox item to its corresponding cloud MinedCard ID:
+ * 1. Exact match on linked `cloudCardId` or `card.id` (when already a cloud ID)
+ * 2. Fallback match among unsent cloud cards (`!ankiNoteId && !ankiSentAt`) sharing the same
+ *    trimmed `(word, sentence)`, choosing the one closest in `createdAt` (handles cards queued
+ *    before `cloudCardId` linking existed).
+ */
+export function findMatchingCloudCardId(
+  flushed: FlushedOutboxItem,
+  cloudCards: readonly MinedCard[],
+  alreadyMatchedIds: ReadonlySet<string> = new Set()
+): string | null {
+  if (flushed.cloudCardId && !alreadyMatchedIds.has(flushed.cloudCardId)) {
+    return flushed.cloudCardId;
+  }
+
+  const exactById = cloudCards.find(
+    (c) => c.id === flushed.card.id && !alreadyMatchedIds.has(c.id)
+  );
+  if (exactById) {
+    return exactById.id;
+  }
+
+  const targetWord = flushed.card.word.trim();
+  const targetSentence = flushed.card.sentence.trim();
+  if (!targetWord) return null;
+
+  const unsentCandidates = cloudCards.filter(
+    (c) =>
+      !alreadyMatchedIds.has(c.id) &&
+      !c.ankiNoteId &&
+      !c.ankiSentAt &&
+      c.word.trim() === targetWord &&
+      c.sentence.trim() === targetSentence
+  );
+
+  if (unsentCandidates.length === 0) return null;
+  if (unsentCandidates.length === 1) return unsentCandidates[0].id;
+
+  const targetTime = flushed.card.createdAt || flushed.sentAt;
+  let best = unsentCandidates[0];
+  let bestDelta = Math.abs((best.createdAt || 0) - targetTime);
+  for (let i = 1; i < unsentCandidates.length; i++) {
+    const candidate = unsentCandidates[i];
+    const delta = Math.abs((candidate.createdAt || 0) - targetTime);
+    if (delta < bestDelta) {
+      best = candidate;
+      bestDelta = delta;
+    }
+  }
+  return best.id;
+}
+
+/**
  * Drains queued ghost-mined cards from IndexedDB to AnkiConnect.
  * Stops early if AnkiConnect is unreachable so we don't spam failed requests while Anki is closed.
  */
-export async function flushAnkiOutbox(settings: AnkiSettings): Promise<FlushOutboxResult> {
+export async function flushAnkiOutbox(
+  settings: AnkiSettings,
+  options?: FlushOutboxOptions
+): Promise<FlushOutboxResult> {
   const items = await idbListAnkiOutbox();
   if (items.length === 0) {
     return { flushed: 0, remaining: 0, errors: [] };
@@ -141,9 +210,23 @@ export async function flushAnkiOutbox(settings: AnkiSettings): Promise<FlushOutb
 
   for (const item of items) {
     try {
-      await sendCardToAnkiWithUpgrade(item.card, settings);
+      const { noteId, upgraded } = await sendCardToAnkiWithUpgrade(item.card, settings);
       await idbRemoveAnkiOutboxItem(item.id);
       flushed++;
+      if (options?.onItemFlushed) {
+        try {
+          await options.onItemFlushed({
+            outboxId: item.id,
+            card: item.card,
+            cloudCardId: item.cloudCardId,
+            noteId,
+            upgraded,
+            sentAt: Date.now(),
+          });
+        } catch {
+          // Never fail outbox draining if post-flush callback throws
+        }
+      }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       errors.push(errMsg);
@@ -233,7 +316,8 @@ interface AggregatedAnkiWordStats {
  */
 export async function syncFromAnki(
   settings: AnkiSettings,
-  currentVocabMap: Record<string, VocabEntry>
+  currentVocabMap: Record<string, VocabEntry>,
+  options?: FlushOutboxOptions
 ): Promise<{ updates: VocabEntry[]; summary: AnkiSyncSummary }> {
   const syncedAt = Date.now();
   const deckName = settings.deckName.trim();
@@ -365,7 +449,7 @@ export async function syncFromAnki(
       });
     }
 
-    const outboxRes = await flushAnkiOutbox(settings);
+    const outboxRes = await flushAnkiOutbox(settings, options);
 
     const summary: AnkiSyncSummary = {
       syncedAt,

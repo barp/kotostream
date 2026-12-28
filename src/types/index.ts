@@ -437,6 +437,8 @@ export interface SubtextAnalysis {
 
 export interface PendingAnkiCard {
   id: string;
+  /** Linked Convex minedCards document ID once mirrored to cloud */
+  cloudCardId?: string;
   card: MinedCard;
   createdAt: number;
   attempts: number;

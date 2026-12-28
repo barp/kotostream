@@ -26,12 +26,14 @@ import {
   idbGetAllVocab,
   idbGetFlashbacksByWord,
   idbGetMeta,
+  idbListAnkiOutbox,
   idbListRecentFlashbacks,
   idbPutVocabEntry,
   idbQueryEpisodeProfiles,
   idbReplaceAllVocab,
   idbSaveFlashback,
   idbSetMeta,
+  idbUpdateAnkiOutboxItem,
   idbUpsertEpisodeProfile,
 } from '../core/idb-store';
 import { getStoredConvexAuth } from '../core/convex-auth';
@@ -68,11 +70,13 @@ import {
 import { type AnkiBoosterClip, buildAnkiBoosterMix } from '../core/condensed-audio';
 import { invokeAnkiConnect } from '../core/anki';
 import {
+  findMatchingCloudCardId,
   flushAnkiOutbox,
   getAnkiOutboxCount,
   getLastAnkiSyncSummary,
   ghostMineCardToAnki,
   syncFromAnki,
+  type FlushedOutboxItem,
 } from '../core/anki-sync';
 import { estimateSubtitleOffset } from '../core/acoustic-sync';
 import { transcribeAudioChunk, transcribeBatchChunkWithTimestamps } from './stt';
@@ -450,6 +454,82 @@ async function setVocabStatusInBackground(
 
 const ANKI_SYNC_ALARM_NAME = 'kotostream-anki-sync';
 let activeAnkiSyncPromise: Promise<AnkiSyncSummary> | null = null;
+const recentlyFlushedOutboxMap = new Map<string, { noteId?: number; sentAt: number }>();
+
+function recordRecentlyFlushedOutbox(outboxId: string, noteId: number | undefined, sentAt: number) {
+  recentlyFlushedOutboxMap.set(outboxId, { noteId, sentAt });
+  if (recentlyFlushedOutboxMap.size > 100) {
+    const oldestKey = recentlyFlushedOutboxMap.keys().next().value;
+    if (oldestKey) recentlyFlushedOutboxMap.delete(oldestKey);
+  }
+}
+
+async function markFlushedOutboxItemsInCloud(flushedItems: FlushedOutboxItem[]): Promise<void> {
+  if (flushedItems.length === 0) return;
+
+  for (const item of flushedItems) {
+    recordRecentlyFlushedOutbox(item.outboxId, item.noteId, item.sentAt);
+  }
+
+  try {
+    const auth = await getStoredConvexAuth();
+    if (auth?.sessionToken) {
+      let cards = (await getCloudCardsCached(false)) ?? [];
+      const matchedIds = new Set<string>();
+      const pendingUpdates: Array<{ cloudCardId: string; item: FlushedOutboxItem }> = [];
+      const unmatched: FlushedOutboxItem[] = [];
+
+      for (const item of flushedItems) {
+        const matchId = findMatchingCloudCardId(item, cards, matchedIds);
+        if (matchId) {
+          matchedIds.add(matchId);
+          pendingUpdates.push({ cloudCardId: matchId, item });
+        } else {
+          unmatched.push(item);
+        }
+      }
+
+      // If any flushed card wasn't in our local cache yet, refresh cloud cards once and retry matching
+      if (unmatched.length > 0) {
+        cards = (await getCloudCardsCached(true)) ?? cards;
+        for (const item of unmatched) {
+          const matchId = findMatchingCloudCardId(item, cards, matchedIds);
+          if (matchId) {
+            matchedIds.add(matchId);
+            pendingUpdates.push({ cloudCardId: matchId, item });
+          }
+        }
+      }
+
+      const patchMap = new Map<string, { ankiNoteId?: number; ankiSentAt: number }>();
+      for (const { cloudCardId, item } of pendingUpdates) {
+        try {
+          const updated = await markCloudCardSentToAnki(cloudCardId, item.noteId);
+          patchMap.set(cloudCardId, {
+            ankiNoteId: updated?.ankiNoteId ?? item.noteId,
+            ankiSentAt: updated?.ankiSentAt ?? item.sentAt,
+          });
+        } catch {
+          // Best-effort per card so one cloud error doesn't block updating the rest
+        }
+      }
+
+      if (patchMap.size > 0 && cloudCardsCache) {
+        cloudCardsCache = cloudCardsCache.map((c) => {
+          const patch = patchMap.get(c.id);
+          return patch
+            ? { ...c, ankiNoteId: patch.ankiNoteId ?? c.ankiNoteId, ankiSentAt: patch.ankiSentAt }
+            : c;
+        });
+        await persistCloudCardsCacheToIdb(cloudCardsCache);
+      }
+    }
+  } catch {
+    // Cloud update is best-effort; still broadcast so UI refreshes outbox counts & cards
+  }
+
+  broadcastCardsUpdated();
+}
 
 async function runTwoWayAnkiSync(options?: {
   onlyIfAutoEnabled?: boolean;
@@ -468,7 +548,12 @@ async function runTwoWayAnkiSync(options?: {
 
   activeAnkiSyncPromise = (async () => {
     const { vocabMap } = await getEffectiveVocabMap(false);
-    const { updates, summary } = await syncFromAnki(settings.anki, vocabMap);
+    const flushedItems: FlushedOutboxItem[] = [];
+    const { updates, summary } = await syncFromAnki(settings.anki, vocabMap, {
+      onItemFlushed: (item) => {
+        flushedItems.push(item);
+      },
+    });
     if (updates.length > 0) {
       await mergeVocabAnkiMetadata(updates);
       if (cloudVocabCache !== null) {
@@ -481,6 +566,9 @@ async function runTwoWayAnkiSync(options?: {
         }
       }
       void broadcastVocabUpdated();
+    }
+    if (flushedItems.length > 0) {
+      await markFlushedOutboxItemsInCloud(flushedItems);
     }
     return summary;
   })().finally(() => {
@@ -2116,8 +2204,37 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
                 ankiNoteId: result.noteId ?? message.card.ankiNoteId,
                 ankiSentAt: result.sent ? Date.now() : message.card.ankiSentAt,
               });
+
+              let finalCard = created;
+              if (result.queued && message.card.id) {
+                const alreadyFlushed = recentlyFlushedOutboxMap.get(message.card.id);
+                if (alreadyFlushed) {
+                  try {
+                    const updated = await markCloudCardSentToAnki(created.id, alreadyFlushed.noteId);
+                    finalCard = {
+                      ...created,
+                      ankiNoteId: updated?.ankiNoteId ?? alreadyFlushed.noteId,
+                      ankiSentAt: updated?.ankiSentAt ?? alreadyFlushed.sentAt,
+                    };
+                  } catch {
+                    // Best-effort
+                  }
+                } else {
+                  try {
+                    const outboxItems = await idbListAnkiOutbox();
+                    const queuedItem = outboxItems.find((item) => item.id === message.card.id);
+                    if (queuedItem && !queuedItem.cloudCardId) {
+                      await idbUpdateAnkiOutboxItem({ ...queuedItem, cloudCardId: created.id });
+                    }
+                  } catch {
+                    // Best-effort linking; fallback matcher handles unlinked items too
+                  }
+                }
+              }
+
               if (cloudCardsCache) {
-                cloudCardsCache = [created, ...cloudCardsCache];
+                cloudCardsCache = [finalCard, ...cloudCardsCache];
+                void persistCloudCardsCacheToIdb(cloudCardsCache);
               }
               broadcastCardsUpdated();
             } catch {
@@ -2146,7 +2263,15 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
       case 'ANKI_FLUSH_OUTBOX': {
         try {
           const settings = await getSettings();
-          const result = await flushAnkiOutbox(settings.anki);
+          const flushedItems: FlushedOutboxItem[] = [];
+          const result = await flushAnkiOutbox(settings.anki, {
+            onItemFlushed: (item) => {
+              flushedItems.push(item);
+            },
+          });
+          if (flushedItems.length > 0) {
+            await markFlushedOutboxItemsInCloud(flushedItems);
+          }
           return { ok: true, ...result };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };

@@ -210,4 +210,11 @@ describe('tokenizeJapanese', () => {
     expect(atsuiThick?.status).toBe('unknown');
     expect(atsuiThick?.isLeech).toBeUndefined();
   });
+
+  it('keeps small yōon kana attached and merges reduplicated kana onomatopoeia (わしゃわしゃできる)', () => {
+    const tokens = tokenizeJapanese('わしゃわしゃできる');
+    expect(tokens.map((t) => t.surface)).toEqual(['わしゃわしゃ', 'できる']);
+    expect(tokens[0].baseForm).toBe('わしゃわしゃ');
+    expect(tokens[1].baseForm).toBe('できる');
+  });
 });

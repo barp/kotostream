@@ -1,5 +1,5 @@
 import kuromoji from '@sglkc/kuromoji';
-import type { KuromojiMorpheme } from '../core/mecab-tokenizer';
+import { repairMeCabMorphemes, type KuromojiMorpheme } from '../core/mecab-tokenizer';
 
 interface KuromojiTokenizer {
   tokenize(text: string): KuromojiMorpheme[];
@@ -38,5 +38,5 @@ export function getMeCabTokenizer(): Promise<KuromojiTokenizer> {
 
 export async function analyzeWithMeCab(text: string): Promise<KuromojiMorpheme[]> {
   const tokenizer = await getMeCabTokenizer();
-  return tokenizer.tokenize(text);
+  return repairMeCabMorphemes(tokenizer.tokenize(text), (sub) => tokenizer.tokenize(sub));
 }

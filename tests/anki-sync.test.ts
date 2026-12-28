@@ -1,14 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sendCardToAnkiWithUpgrade } from '../src/core/anki';
 import {
+  findMatchingCloudCardId,
   flushAnkiOutbox,
   getAnkiOutboxCount,
   getLastAnkiSyncSummary,
   ghostMineCardToAnki,
   stripAnkiFieldToWord,
   syncFromAnki,
+  type FlushedOutboxItem,
 } from '../src/core/anki-sync';
-import { idbListAnkiOutbox, resetMemoryIdbForTests } from '../src/core/idb-store';
+import {
+  idbListAnkiOutbox,
+  idbUpdateAnkiOutboxItem,
+  resetMemoryIdbForTests,
+} from '../src/core/idb-store';
 import {
   bulkImportVocabEntries,
   getVocabMap,
@@ -248,6 +254,62 @@ describe('ghostMineCardToAnki & flushAnkiOutbox', () => {
     expect(onlineFlush).toEqual({ flushed: 1, remaining: 0, errors: [] });
     expect(await getAnkiOutboxCount()).toBe(0);
     expect(sentActions).toContain('addNote');
+  });
+
+  it('reports flushed item noteId and linked cloudCardId via onItemFlushed and matches cloud cards reliably', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const offlineRes = await ghostMineCardToAnki(sampleCard, enabledAnkiSettings);
+    expect(offlineRes.queued).toBe(true);
+
+    // Simulate background linking the Convex cloudCardId onto the queued outbox entry
+    const [queued] = await idbListAnkiOutbox();
+    await idbUpdateAnkiOutboxItem({ ...queued, cloudCardId: 'convex_card_42' });
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { action: string; params: Record<string, unknown> };
+      if (body.action === 'storeMediaFile') return ankiJsonResponse(body.params.filename);
+      if (body.action === 'addNote') return ankiJsonResponse(991122);
+      return ankiJsonResponse(null);
+    });
+
+    const flushedItems: FlushedOutboxItem[] = [];
+    const flushRes = await flushAnkiOutbox(enabledAnkiSettings, {
+      onItemFlushed: (item) => {
+        flushedItems.push(item);
+      },
+    });
+
+    expect(flushRes).toEqual({ flushed: 1, remaining: 0, errors: [] });
+    expect(flushedItems).toHaveLength(1);
+    expect(flushedItems[0]).toMatchObject({
+      outboxId: sampleCard.id,
+      cloudCardId: 'convex_card_42',
+      noteId: 991122,
+      upgraded: false,
+    });
+    expect(typeof flushedItems[0].sentAt).toBe('number');
+
+    // Direct cloudCardId match takes priority
+    expect(findMatchingCloudCardId(flushedItems[0], [])).toBe('convex_card_42');
+
+    // Legacy queued card without cloudCardId falls back to matching unsent cloud card by (word, sentence)
+    const legacyFlushed: FlushedOutboxItem = {
+      outboxId: 'ghost_legacy_1',
+      card: { ...sampleCard, id: 'ghost_legacy_1', createdAt: 2000 },
+      noteId: 991123,
+      sentAt: 3000,
+    };
+    const cloudCards: MinedCard[] = [
+      { ...sampleCard, id: 'cloud_already_sent', createdAt: 2000, ankiNoteId: 111, ankiSentAt: 2100 },
+      { ...sampleCard, id: 'cloud_unsent_old', createdAt: 1000 },
+      { ...sampleCard, id: 'cloud_unsent_closest', createdAt: 2050 },
+    ];
+    expect(findMatchingCloudCardId(legacyFlushed, cloudCards)).toBe('cloud_unsent_closest');
+    // Respects alreadyMatchedIds so duplicate cards don't collide
+    expect(
+      findMatchingCloudCardId(legacyFlushed, cloudCards, new Set(['cloud_unsent_closest']))
+    ).toBe('cloud_unsent_old');
   });
 });
 

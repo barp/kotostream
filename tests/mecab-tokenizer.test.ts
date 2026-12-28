@@ -230,4 +230,107 @@ describe('MeCab / Kuromoji tokenizer on real anime subtitles (とある暗部の
     expect(change?.status).toBe('unknown');
     expect(change?.isLeech).toBeUndefined();
   });
+
+  it('never splits small yōon/sokuon kana across tokens and repairs unknown onomatopoeia (わしゃわしゃできる, もふもふできる, きゅんとする)', async () => {
+    const cases: Array<{ line: string; expectedSurfaces: string[]; expectedBases?: Record<string, string> }> = [
+      {
+        line: 'わしゃわしゃできる',
+        expectedSurfaces: ['わしゃわしゃ', 'できる'],
+        expectedBases: { わしゃわしゃ: 'わしゃわしゃ', できる: 'できる' },
+      },
+      {
+        line: '頭をわしゃわしゃできるよ',
+        expectedSurfaces: ['頭', 'を', 'わしゃわしゃ', 'できる', 'よ'],
+      },
+      {
+        line: '猫をわしゃわしゃした',
+        expectedSurfaces: ['猫', 'を', 'わしゃわしゃ', 'した'],
+        expectedBases: { した: 'する' },
+      },
+      {
+        line: 'わしゃわしゃされてる',
+        expectedSurfaces: ['わしゃわしゃ', 'されてる'],
+        expectedBases: { されてる: 'する' },
+      },
+      {
+        line: 'わしゃわしゃの頭',
+        expectedSurfaces: ['わしゃわしゃ', 'の', '頭'],
+      },
+      {
+        line: 'きゃっきゃっしてる',
+        expectedSurfaces: ['きゃっきゃっ', 'してる'],
+      },
+      {
+        line: 'にゃんにゃんする',
+        expectedSurfaces: ['にゃんにゃん', 'する'],
+      },
+      {
+        line: 'きゅんとする',
+        expectedSurfaces: ['きゅん', 'とする'],
+      },
+      {
+        line: 'びゅんと飛ぶ',
+        expectedSurfaces: ['びゅん', 'と', '飛ぶ'],
+      },
+      {
+        line: 'ぷにぷにしてる',
+        expectedSurfaces: ['ぷにぷに', 'してる'],
+      },
+      {
+        line: 'もふもふできる',
+        expectedSurfaces: ['もふもふ', 'できる'],
+      },
+      {
+        line: 'もふもふの毛',
+        expectedSurfaces: ['もふもふ', 'の', '毛'],
+      },
+      {
+        line: 'わちゃわちゃしてる',
+        expectedSurfaces: ['わちゃわちゃ', 'してる'],
+      },
+      {
+        line: 'ぽよぽよしてる',
+        expectedSurfaces: ['ぽよぽよ', 'してる'],
+      },
+      {
+        line: 'ふにふにしてる',
+        expectedSurfaces: ['ふにふに', 'してる'],
+      },
+      {
+        line: 'にゃーと鳴く',
+        expectedSurfaces: ['にゃー', 'と', '鳴く'],
+      },
+      {
+        line: 'やったぁ！',
+        expectedSurfaces: ['やったぁ', '！'],
+        expectedBases: { やったぁ: 'やる' },
+      },
+    ];
+
+    for (const c of cases) {
+      const morphemes = await analyzeWithMeCab(c.line);
+      const tokens = buildTokensFromMorphemes(morphemes);
+      expect(
+        tokens.map((t) => t.surface),
+        `Token surfaces mismatch for "${c.line}"`
+      ).toEqual(c.expectedSurfaces);
+
+      if (c.expectedBases) {
+        for (const [surface, base] of Object.entries(c.expectedBases)) {
+          const tok = tokens.find((t) => t.surface === surface);
+          expect(tok?.baseForm, `baseForm mismatch for "${surface}" in "${c.line}"`).toBe(base);
+        }
+      }
+    }
+
+    // Negative guards: legitimate grammar and clean repeated pronouns must NOT be corrupted
+    const miteite = buildTokensFromMorphemes(await analyzeWithMeCab('見ていていいよ'));
+    expect(miteite.map((t) => t.surface)).toEqual(['見ていて', 'いい', 'よ']);
+
+    const naninani = buildTokensFromMorphemes(await analyzeWithMeCab('なになに'));
+    expect(naninani.map((t) => t.surface)).toEqual(['なに', 'なに']);
+
+    const madadame = buildTokensFromMorphemes(await analyzeWithMeCab('まだだめだよ'));
+    expect(madadame.map((t) => t.surface)).toEqual(['まだ', 'だめ', 'だ', 'よ']);
+  });
 });

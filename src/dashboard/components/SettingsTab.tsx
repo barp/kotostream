@@ -496,8 +496,16 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         }
       }
     };
+    const onRuntimeMessage = (msg: { type?: string }) => {
+      if (msg?.type === 'CARDS_UPDATED') {
+        void refreshOutboxCount();
+      }
+    };
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       chrome.storage.onChanged.addListener(onStorageChange);
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener(onRuntimeMessage);
     }
 
     return () => {
@@ -508,8 +516,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
         chrome.storage.onChanged.removeListener(onStorageChange);
       }
+      if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      }
     };
-  }, [loadYomitanDicts, loadPodcastFeed]);
+  }, [loadYomitanDicts, loadPodcastFeed, refreshOutboxCount]);
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(savedSettings),

@@ -5,6 +5,13 @@ import { mergeMweTokens } from './mwe';
 
 const KANJI_REGEX = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/;
 const JAPANESE_WORD_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBFー]/;
+const LEADING_SMALL_KANA_SEGMENT_RE = /^[ゃゅょぁぃぅぇぉゎっャュョァィゥェォヮッー]/;
+const ENDS_WITH_KANA_SEGMENT_RE = /[\u3041-\u3096\u30A1-\u30FAー]$/;
+const PURE_KANA_SEGMENT_RE = /^[\u3041-\u3096\u30A1-\u30FAー]+$/;
+const NON_REDUPLICATED_KANA = new Set([
+  'なに', 'それ', 'これ', 'あれ', 'どれ', 'どこ', 'いつ', 'だれ',
+  'でも', 'から', 'まで', 'けど', 'なら', 'また', 'まだ', 'もう',
+]);
 
 /**
  * Auxiliary segments that Intl.Segmenter often splits off from a conjugated verb/adjective.
@@ -286,10 +293,45 @@ export function tokenizeJapanese(
   const rawSegments: Array<{ text: string; isWordLike: boolean }> = [];
 
   for (const part of seg.segment(text)) {
-    rawSegments.push({
-      text: part.segment,
-      isWordLike: Boolean(part.isWordLike) && isJapaneseWord(part.segment),
-    });
+    const segText = part.segment;
+    const isWordLike = Boolean(part.isWordLike) && isJapaneseWord(segText);
+    const prev = rawSegments[rawSegments.length - 1];
+
+    // Never split a small yōon / sokuon / prolonged-sound kana from its preceding kana
+    // (e.g. Intl.Segmenter splits わしゃわしゃ into わし | ゃ | わし | ゃ)
+    if (
+      prev &&
+      prev.isWordLike &&
+      LEADING_SMALL_KANA_SEGMENT_RE.test(segText) &&
+      ENDS_WITH_KANA_SEGMENT_RE.test(prev.text)
+    ) {
+      prev.text += segText;
+      continue;
+    }
+
+    rawSegments.push({ text: segText, isWordLike });
+  }
+
+  // Merge adjacent identical 2-4 char kana mimetic units (e.g. わしゃ + わしゃ -> わしゃわしゃ)
+  const kanaNormalized: Array<{ text: string; isWordLike: boolean }> = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const cur = rawSegments[i];
+    const next = rawSegments[i + 1];
+    if (
+      cur.isWordLike &&
+      next?.isWordLike &&
+      cur.text === next.text &&
+      cur.text.length >= 2 &&
+      cur.text.length <= 4 &&
+      PURE_KANA_SEGMENT_RE.test(cur.text) &&
+      !NON_REDUPLICATED_KANA.has(cur.text) &&
+      new Set(cur.text).size >= 2
+    ) {
+      kanaNormalized.push({ text: cur.text + next.text, isWordLike: true });
+      i += 1;
+      continue;
+    }
+    kanaNormalized.push(cur);
   }
 
   const isVerifiedCompound = (word: string): boolean => {
@@ -315,10 +357,10 @@ export function tokenizeJapanese(
 
   // Pass 1: Dictionary-verified compound merging (checks 3-segment then 2-segment compounds)
   const compoundMerged: Array<{ text: string; isWordLike: boolean }> = [];
-  for (let i = 0; i < rawSegments.length; i++) {
-    const cur = rawSegments[i];
-    const next = rawSegments[i + 1];
-    const next2 = rawSegments[i + 2];
+  for (let i = 0; i < kanaNormalized.length; i++) {
+    const cur = kanaNormalized[i];
+    const next = kanaNormalized[i + 1];
+    const next2 = kanaNormalized[i + 2];
 
     if (
       cur.isWordLike &&
