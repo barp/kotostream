@@ -91,6 +91,8 @@ export class OverlayManager {
   private loadedFileSubtitles: SubtitleLine[] = [];
   private activeTrackId: string | null = null;
   private activeTrackName: string | null = null;
+  private activeTrackSource: SavedSubtitleTrack['source'] | null = null;
+  private activeTrackUrlKey: string | null = null;
   private subtitleOffsetSec = 0;
   private lastAutoLoadedUrl = '';
   private lastNormalizedUrlKey = '';
@@ -1066,6 +1068,7 @@ export class OverlayManager {
 
   public ensureMounted() {
     if (!this.settings.enabled) return;
+    this.syncUrlChange(window.location.href);
     this.attachDocumentListeners();
     this.host.style.display = '';
     const container =
@@ -1080,11 +1083,17 @@ export class OverlayManager {
     this.resetFullscreenIdleTimer();
   }
 
-  public mount(video: HTMLVideoElement) {
-    if (!this.settings.enabled) return;
-    this.video = video;
-    this.ensureMounted();
+  public syncUrlChange(rawUrl = window.location.href) {
+    const nextUrlKey = normalizeVideoUrlKey(rawUrl);
+    if (this.lastNormalizedUrlKey && this.lastNormalizedUrlKey !== nextUrlKey) {
+      this.userTrackOverrideUrlKey = null;
+      this.clearLoadedTrack();
+      this.lastNormalizedUrlKey = nextUrlKey;
+      this.lastAutoLoadedUrl = '';
+    }
+  }
 
+  private detachVideoListeners(video: HTMLVideoElement) {
     video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
     video.removeEventListener('play', this.handleVideoStateSync);
     video.removeEventListener('playing', this.handleVideoStateSync);
@@ -1092,6 +1101,17 @@ export class OverlayManager {
     video.removeEventListener('waiting', this.handleVideoWaiting);
     video.removeEventListener('seeked', this.handleVideoSeeked);
     video.removeEventListener('ratechange', this.handleVideoStateSync);
+  }
+
+  public mount(video: HTMLVideoElement) {
+    if (!this.settings.enabled) return;
+    if (this.video && this.video !== video) {
+      this.detachVideoListeners(this.video);
+    }
+    this.video = video;
+    this.ensureMounted();
+
+    this.detachVideoListeners(video);
 
     video.addEventListener('timeupdate', this.handleVideoTimeUpdate);
     video.addEventListener('play', this.handleVideoStateSync);
@@ -1187,7 +1207,18 @@ export class OverlayManager {
   }
 
   public hasFullTrackLoaded(): boolean {
-    return this.loadedFileSubtitles.length > 0;
+    if (this.loadedFileSubtitles.length === 0) return false;
+    if (this.activeTrackUrlKey && this.activeTrackUrlKey !== normalizeVideoUrlKey(window.location.href)) {
+      return false;
+    }
+    return true;
+  }
+
+  public getActiveNetflixTrackCues(): SubtitleLine[] | null {
+    if (this.activeTrackSource !== 'netflix' || !this.hasFullTrackLoaded()) {
+      return null;
+    }
+    return this.loadedFileSubtitles;
   }
 
   public hasUserTrackOverrideForCurrentUrl(): boolean {
@@ -1197,6 +1228,8 @@ export class OverlayManager {
   public clearLoadedTrack() {
     this.activeTrackId = null;
     this.activeTrackName = null;
+    this.activeTrackSource = null;
+    this.activeTrackUrlKey = null;
     this.subtitleOffsetSec = 0;
     this.loadedFileSubtitles = [];
     this.subtitleHistory = [];
@@ -1398,6 +1431,8 @@ export class OverlayManager {
     }
     this.activeTrackId = track.id;
     this.activeTrackName = track.fileName;
+    this.activeTrackSource = track.source;
+    this.activeTrackUrlKey = currentUrlKey;
     this.subtitleOffsetSec = track.offsetSec || 0;
     this.loadedFileSubtitles = track.cues;
     this.subtitleHistory = [...track.cues];

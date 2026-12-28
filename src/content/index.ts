@@ -134,6 +134,14 @@ async function init() {
       isEnabled: () => isEnabled,
       hasFullTrackLoaded: () => overlay.hasFullTrackLoaded(),
       hasUserTrackOverride: () => overlay.hasUserTrackOverrideForCurrentUrl(),
+      getActiveNetflixCues: () => overlay.getActiveNetflixTrackCues(),
+      onMovieChanged: () => {
+        overlay.syncUrlChange(window.location.href);
+      },
+      onTrackMismatch: () => {
+        overlay.clearLoadedTrack();
+        overlay.showToast('Detected mismatched Netflix subtitle track — switched to live captions');
+      },
       onAutoLoadTrack: (track) => {
         if (!isEnabled) return;
         tryMount();
@@ -167,7 +175,10 @@ async function init() {
     });
 
     netflixSubs.start();
-    window.addEventListener('popstate', () => netflixSubs?.syncUrl(window.location.href));
+    window.addEventListener('popstate', () => {
+      overlay.syncUrlChange(window.location.href);
+      netflixSubs?.syncUrl(window.location.href);
+    });
   }
 
   tryMount();

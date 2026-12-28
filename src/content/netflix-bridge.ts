@@ -2,8 +2,10 @@ import {
   NETFLIX_BRIDGE_CHANNEL,
   extractMovieIdFromUrl,
   extractNetflixJapaneseTracks,
+  extractNetflixManifestUrlEntries,
   isAllowedNetflixSubtitleUrl,
-  isJapaneseSubtitleText,
+  isJapaneseSubtitleDocument,
+  type NetflixManifestUrlEntry,
   type NetflixSubtitleTrackInfo,
 } from '../core/netflix-subtitles';
 
@@ -17,20 +19,33 @@ function initNetflixBridge() {
   win.__kotostreamNetflixBridgeInstalled = true;
 
   const tracksByMovieId = new Map<string, NetflixSubtitleTrackInfo[]>();
-  const directTextByMovieId = new Map<string, { url: string; text: string }>();
-  const knownJapaneseUrls = new Set<string>();
+  const directTextByMovieId = new Map<string, { url: string; text: string; unverified: boolean }>();
+  const urlMetaByUrl = new Map<string, NetflixManifestUrlEntry>();
+
+  const rememberUrlEntries = (entries: NetflixManifestUrlEntry[]) => {
+    for (const entry of entries) {
+      if (!entry.movieId || !entry.url) continue;
+      urlMetaByUrl.delete(entry.url);
+      urlMetaByUrl.set(entry.url, entry);
+      if (urlMetaByUrl.size > 600) {
+        const oldest = urlMetaByUrl.keys().next().value;
+        if (oldest !== undefined) urlMetaByUrl.delete(oldest);
+      }
+    }
+  };
 
   const rememberTracks = (movieId: string, tracks: NetflixSubtitleTrackInfo[]) => {
-    if (tracks.length === 0) return;
-    const key = movieId || extractMovieIdFromUrl(window.location.href) || '__current__';
-    const existing = tracksByMovieId.get(key) ?? [];
-    const mergedMap = new Map<string, NetflixSubtitleTrackInfo>();
-    for (const t of [...existing, ...tracks]) {
-      mergedMap.set(`${t.trackId}:${t.urls[0]}`, { ...t, movieId: t.movieId || key });
-      for (const u of t.urls) knownJapaneseUrls.add(u);
+    if (!movieId || !/^\d+$/.test(movieId) || tracks.length === 0) return;
+
+    // Replace with the fresh manifest's tracks so expired/stale URLs from an earlier
+    // manifest never outrank fresh tracks for the same movieId.
+    const dedupedMap = new Map<string, NetflixSubtitleTrackInfo>();
+    for (const t of tracks) {
+      dedupedMap.set(`${t.trackId}:${t.urls[0]}`, { ...t, movieId });
     }
-    const merged = Array.from(mergedMap.values());
-    tracksByMovieId.set(key, merged);
+    const freshTracks = Array.from(dedupedMap.values());
+    tracksByMovieId.delete(movieId);
+    tracksByMovieId.set(movieId, freshTracks);
     if (tracksByMovieId.size > 30) {
       const oldest = tracksByMovieId.keys().next().value;
       if (oldest !== undefined) tracksByMovieId.delete(oldest);
@@ -40,8 +55,8 @@ function initNetflixBridge() {
       {
         channel: NETFLIX_BRIDGE_CHANNEL,
         type: 'TRACKS_DISCOVERED',
-        movieId: key,
-        tracks: merged,
+        movieId,
+        tracks: freshTracks,
       },
       '*'
     );
@@ -56,13 +71,37 @@ function initNetflixBridge() {
     const isVtt = /^\s*(?:\uFEFF)?WEBVTT/i.test(head);
     if (!isTtml && !isVtt) return;
 
-    const isKnownJpUrl = knownJapaneseUrls.has(url);
-    const hasJaLangAttr = /xml:lang\s*=\s*["']ja(?:[-_][^"']*)?["']/i.test(head);
-    const looksJapanese = isKnownJpUrl || hasJaLangAttr || isJapaneseSubtitleText(text.slice(0, 6000));
-    if (!looksJapanese) return;
+    const meta = urlMetaByUrl.get(url);
+    let movieId = '';
+    let unverified = false;
 
-    const movieId = extractMovieIdFromUrl(window.location.href) || '__current__';
-    directTextByMovieId.set(movieId, { url, text });
+    if (meta) {
+      // Authoritative match from a parsed Netflix manifest: never let non-Japanese or
+      // forced-narrative tracks hijack an episode, and always bind to the manifest's movieId
+      // (NOT window.location.href, which may still point at the previous episode during prefetch).
+      if (!meta.isJapanese || meta.isForcedNarrative) return;
+      movieId = meta.movieId;
+      unverified = false;
+    } else {
+      // Unknown URL (not seen in any intercepted manifest).
+      if (!isJapaneseSubtitleDocument(text)) return;
+
+      const currentUrlMovieId = extractMovieIdFromUrl(window.location.href);
+      if (!currentUrlMovieId) return;
+
+      // If we already captured the real manifest for the currently playing episode, an unknown
+      // subtitle URL does NOT belong to this episode (e.g. prefetched next episode, preview,
+      // trailer, or mid-roll ad) — never attribute it to the current episode!
+      if (tracksByMovieId.has(currentUrlMovieId)) return;
+
+      movieId = currentUrlMovieId;
+      unverified = true;
+    }
+
+    if (!movieId) return;
+
+    directTextByMovieId.delete(movieId);
+    directTextByMovieId.set(movieId, { url, text, unverified });
     if (directTextByMovieId.size > 20) {
       const oldest = directTextByMovieId.keys().next().value;
       if (oldest !== undefined) directTextByMovieId.delete(oldest);
@@ -75,6 +114,7 @@ function initNetflixBridge() {
         movieId,
         url,
         text,
+        unverified,
       },
       '*'
     );
@@ -89,15 +129,22 @@ function initNetflixBridge() {
     const parsed = originalJsonParse.call(this, text, reviver);
     try {
       if (typeof text === 'string' && text.includes('"timedtexttracks"')) {
-        const fallbackMovieId = extractMovieIdFromUrl(window.location.href) ?? '';
-        const jpTracks = extractNetflixJapaneseTracks(parsed, fallbackMovieId);
+        // Never pass window.location.href as a fallback movieId: real Netflix playback
+        // manifests explicitly declare movieId/viewableId, and guessing from the URL would
+        // misattribute ad/preview/auxiliary manifests to the currently playing episode.
+        const urlEntries = extractNetflixManifestUrlEntries(parsed, '');
+        if (urlEntries.length > 0) {
+          rememberUrlEntries(urlEntries);
+        }
+
+        const jpTracks = extractNetflixJapaneseTracks(parsed, '');
         if (jpTracks.length > 0) {
           const grouped = new Map<string, NetflixSubtitleTrackInfo[]>();
           for (const track of jpTracks) {
-            const mid = track.movieId || fallbackMovieId || '__current__';
-            const list = grouped.get(mid) ?? [];
+            if (!track.movieId || !/^\d+$/.test(track.movieId)) continue;
+            const list = grouped.get(track.movieId) ?? [];
             list.push(track);
-            grouped.set(mid, list);
+            grouped.set(track.movieId, list);
           }
           for (const [mid, list] of grouped.entries()) {
             rememberTracks(mid, list);
@@ -212,8 +259,9 @@ function initNetflixBridge() {
     if (msg.channel !== NETFLIX_BRIDGE_CHANNEL) return;
 
     if (msg.type === 'REQUEST_TRACKS') {
-      const movieId = msg.movieId || extractMovieIdFromUrl(window.location.href) || '__current__';
-      const tracks = tracksByMovieId.get(movieId) ?? tracksByMovieId.get('__current__') ?? [];
+      const movieId = msg.movieId || extractMovieIdFromUrl(window.location.href) || '';
+      if (!movieId || !/^\d+$/.test(movieId)) return;
+      const tracks = tracksByMovieId.get(movieId) ?? [];
       if (tracks.length > 0) {
         window.postMessage(
           {
@@ -226,7 +274,7 @@ function initNetflixBridge() {
         );
       }
       const direct = directTextByMovieId.get(movieId);
-      if (direct) {
+      if (direct && (!direct.unverified || tracks.length === 0)) {
         window.postMessage(
           {
             channel: NETFLIX_BRIDGE_CHANNEL,
@@ -234,6 +282,7 @@ function initNetflixBridge() {
             movieId,
             url: direct.url,
             text: direct.text,
+            unverified: direct.unverified,
           },
           '*'
         );

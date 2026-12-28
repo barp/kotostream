@@ -1,6 +1,7 @@
-import type { ExtensionMessage, SavedSubtitleTrack } from '../types';
+import type { ExtensionMessage, SavedSubtitleTrack, SubtitleLine } from '../types';
 import {
   NETFLIX_BRIDGE_CHANNEL,
+  doesDomSubtitleMatchTrack,
   extractMovieIdFromUrl,
   isAllowedNetflixSubtitleUrl,
   isJapaneseSubtitleText,
@@ -11,6 +12,8 @@ import { parseSubtitleFile } from '../core/subtitle-parser';
 import { normalizeVideoUrlKey } from '../core/storage';
 
 const HIDE_NATIVE_STYLE_ID = 'kotostream-hide-netflix-native-subs';
+const DOM_MISMATCH_THRESHOLD = 5;
+const MIN_UNVERIFIED_DIRECT_CUES = 15;
 
 export interface NetflixSubtitleControllerOptions {
   getMediaTitle: () => string;
@@ -19,6 +22,12 @@ export interface NetflixSubtitleControllerOptions {
   hasFullTrackLoaded: () => boolean;
   /** Returns true if the user manually chose or has a saved non-Netflix track for the current URL */
   hasUserTrackOverride: () => boolean;
+  /** Returns the cues of the currently active track ONLY if its source is 'netflix' */
+  getActiveNetflixCues?: () => SubtitleLine[] | null;
+  /** Called immediately when the watched Netflix movieId changes (including popstate / SPA transitions) */
+  onMovieChanged?: (movieId: string | null) => void;
+  /** Called when an auto-loaded Netflix track fails live consistency against Netflix's native Japanese DOM */
+  onTrackMismatch?: () => void;
   onAutoLoadTrack: (track: SavedSubtitleTrack) => void;
   onAvailableTracksChanged: (tracks: NetflixSubtitleTrackInfo[]) => void;
   onDomSubtitle: (text: string | null) => void;
@@ -27,7 +36,7 @@ export interface NetflixSubtitleControllerOptions {
 /**
  * Coordinates with the MAIN-world `netflix-bridge.js` to discover, fetch, parse,
  * and auto-load Netflix's native Japanese subtitles on `netflix.com/watch/*`,
- * with smart native-overlay suppression and DOM fallback.
+ * with smart native-overlay suppression, strict movieId isolation, and DOM fallback.
  */
 export class NetflixSubtitleController {
   private opts: NetflixSubtitleControllerOptions;
@@ -36,7 +45,8 @@ export class NetflixSubtitleController {
   private tracksByMovieId = new Map<string, NetflixSubtitleTrackInfo[]>();
   private parsedTrackCache = new Map<string, SavedSubtitleTrack>();
   private inFlightAutoLoadMovieId: string | null = null;
-  private autoLoadedMovieIds = new Set<string>();
+  private autoLoadedMovieId: string | null = null;
+  private mismatchedMovieId: string | null = null;
   private pendingBridgeFetches = new Map<
     string,
     { resolve: (text: string) => void; reject: (err: Error) => void; timer: number }
@@ -45,6 +55,8 @@ export class NetflixSubtitleController {
   private domObserver: MutationObserver | null = null;
   private domCheckTimer: number | null = null;
   private lastDomSubtitleText = '';
+  private lastCheckedDomText = '';
+  private consecutiveDomMismatchCount = 0;
   private domFallbackActive = false;
   private nativeSubLooksNonJapanese = false;
 
@@ -91,10 +103,18 @@ export class NetflixSubtitleController {
 
     this.currentMovieId = nextMovieId;
     this.inFlightAutoLoadMovieId = null;
+    this.autoLoadedMovieId = null;
+    this.mismatchedMovieId = null;
     this.lastDomSubtitleText = '';
+    this.lastCheckedDomText = '';
+    this.consecutiveDomMismatchCount = 0;
     this.domFallbackActive = false;
     this.nativeSubLooksNonJapanese = false;
     this.setNativeSubsHidden(false);
+
+    // Notify host immediately so any loaded track from the previous episode is cleared
+    // before we evaluate hasFullTrackLoaded() for the new movieId.
+    this.opts.onMovieChanged?.(nextMovieId);
 
     if (!nextMovieId) {
       this.opts.onAvailableTracksChanged([]);
@@ -147,30 +167,40 @@ export class NetflixSubtitleController {
     const cacheKey = `${trackInfo.movieId}:${trackInfo.trackId}:${trackInfo.urls[0] ?? ''}`;
     const cached = this.parsedTrackCache.get(cacheKey);
     if (cached && cached.cues.length > 0) {
+      this.consecutiveDomMismatchCount = 0;
+      this.lastCheckedDomText = '';
       return {
         ...cached,
         title: this.opts.getMediaTitle() || cached.title,
       };
     }
 
-    let rawText: string | null = null;
-    for (const url of trackInfo.urls) {
+    const candidateUrls = [...trackInfo.urls, ...(trackInfo.fallbackUrls ?? [])];
+    let cues: SubtitleLine[] = [];
+    for (const url of candidateUrls) {
       if (!isAllowedNetflixSubtitleUrl(url)) continue;
-      rawText = await this.fetchSubtitleText(url);
-      if (rawText) break;
+      const rawText = await this.fetchSubtitleText(url);
+      if (!rawText) continue;
+      const parsed = parseSubtitleFile(rawText);
+      if (parsed.length > 0) {
+        cues = parsed;
+        break;
+      }
     }
 
-    if (!rawText) return null;
-
-    const cues = parseSubtitleFile(rawText);
     if (cues.length === 0) return null;
 
     const now = Date.now();
+    const canonicalUrlKey =
+      trackInfo.movieId && /^\d+$/.test(trackInfo.movieId)
+        ? `netflix.com/watch/${trackInfo.movieId}`
+        : normalizeVideoUrlKey(window.location.href);
+
     const savedLikeTrack: SavedSubtitleTrack = {
       id: `netflix:${trackInfo.movieId || 'current'}:${trackInfo.trackId}`,
       title: this.opts.getMediaTitle() || 'Netflix',
       fileName: trackInfo.displayName,
-      urlKey: normalizeVideoUrlKey(window.location.href),
+      urlKey: canonicalUrlKey,
       offsetSec: 0,
       source: 'netflix',
       cues,
@@ -184,13 +214,28 @@ export class NetflixSubtitleController {
       if (oldest !== undefined) this.parsedTrackCache.delete(oldest);
     }
 
+    this.consecutiveDomMismatchCount = 0;
+    this.lastCheckedDomText = '';
+    if (this.mismatchedMovieId === trackInfo.movieId) {
+      this.mismatchedMovieId = null;
+    }
+
     return savedLikeTrack;
   }
 
   private getFullJapaneseTracksForMovie(movieId: string): NetflixSubtitleTrackInfo[] {
+    if (!movieId || !/^\d+$/.test(movieId)) return [];
     const exact = this.tracksByMovieId.get(movieId) ?? [];
-    const fallback = exact.length > 0 ? exact : (this.tracksByMovieId.get('__current__') ?? []);
-    return fallback.filter((t) => !t.isForcedNarrative && t.urls.length > 0);
+    return exact.filter((t) => !t.isForcedNarrative && t.urls.length > 0);
+  }
+
+  private purgeParsedCacheForMovie(movieId: string) {
+    const prefix = `${movieId}:`;
+    for (const key of Array.from(this.parsedTrackCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.parsedTrackCache.delete(key);
+      }
+    }
   }
 
   private handleWindowMessage = (event: MessageEvent) => {
@@ -202,6 +247,7 @@ export class NetflixSubtitleController {
       tracks?: NetflixSubtitleTrackInfo[];
       url?: string;
       text?: string;
+      unverified?: boolean;
       requestId?: string;
       error?: string;
     };
@@ -221,14 +267,25 @@ export class NetflixSubtitleController {
     }
 
     if (msg.type === 'TRACKS_DISCOVERED' && Array.isArray(msg.tracks)) {
-      const movieId = msg.movieId || this.currentMovieId || '__current__';
+      const movieId = typeof msg.movieId === 'string' && /^\d+$/.test(msg.movieId) ? msg.movieId : '';
+      if (!movieId) return;
+
+      const prevTracks = this.tracksByMovieId.get(movieId);
+      const prevSig = prevTracks?.map((t) => `${t.trackId}:${t.urls[0] ?? ''}`).join('|') ?? '';
+      const nextSig = msg.tracks.map((t) => `${t.trackId}:${t.urls[0] ?? ''}`).join('|');
+
+      this.tracksByMovieId.delete(movieId);
       this.tracksByMovieId.set(movieId, msg.tracks);
       if (this.tracksByMovieId.size > 30) {
         const oldest = this.tracksByMovieId.keys().next().value;
         if (oldest !== undefined) this.tracksByMovieId.delete(oldest);
       }
 
-      if (this.currentMovieId && (movieId === this.currentMovieId || movieId === '__current__')) {
+      if (prevSig !== nextSig && this.mismatchedMovieId === movieId) {
+        this.mismatchedMovieId = null;
+      }
+
+      if (this.currentMovieId && movieId === this.currentMovieId) {
         const fullTracks = this.getFullJapaneseTracksForMovie(this.currentMovieId);
         this.opts.onAvailableTracksChanged(fullTracks);
         if (fullTracks.length > 0) {
@@ -239,30 +296,45 @@ export class NetflixSubtitleController {
     }
 
     if (msg.type === 'DIRECT_SUBTITLE_TEXT' && typeof msg.text === 'string' && msg.text.length > 0) {
-      const movieId = msg.movieId || this.currentMovieId || '__current__';
-      if (!this.currentMovieId || (movieId !== this.currentMovieId && movieId !== '__current__')) {
+      const movieId = typeof msg.movieId === 'string' && /^\d+$/.test(msg.movieId) ? msg.movieId : '';
+      if (!this.currentMovieId || movieId !== this.currentMovieId) {
+        return;
+      }
+      if (this.mismatchedMovieId === this.currentMovieId) {
         return;
       }
       if (!this.opts.isEnabled() || this.opts.hasUserTrackOverride() || this.opts.hasFullTrackLoaded()) {
         return;
       }
+      // If we already have authoritative manifest tracks for this episode, ignore any
+      // unverified XHR/fetch subtitle payload (which could be a prefetched next episode,
+      // trailer, or ad).
+      if (msg.unverified && this.getFullJapaneseTracksForMovie(this.currentMovieId).length > 0) {
+        return;
+      }
+
       const cues = parseSubtitleFile(msg.text);
       if (cues.length === 0) return;
+      if (msg.unverified && cues.length < MIN_UNVERIFIED_DIRECT_CUES) {
+        return;
+      }
 
       const now = Date.now();
       const track: SavedSubtitleTrack = {
         id: `netflix:${this.currentMovieId}:direct`,
         title: this.opts.getMediaTitle() || 'Netflix',
         fileName: 'Netflix · Japanese',
-        urlKey: normalizeVideoUrlKey(window.location.href),
+        urlKey: `netflix.com/watch/${this.currentMovieId}`,
         offsetSec: 0,
         source: 'netflix',
         cues,
         createdAt: now,
         updatedAt: now,
       };
-      this.autoLoadedMovieIds.add(this.currentMovieId);
+      this.autoLoadedMovieId = this.currentMovieId;
       this.domFallbackActive = false;
+      this.consecutiveDomMismatchCount = 0;
+      this.lastCheckedDomText = '';
       this.opts.onAutoLoadTrack(track);
       this.syncNativeSubtitleSuppression();
     }
@@ -272,8 +344,9 @@ export class NetflixSubtitleController {
     if (!this.opts.isEnabled()) return;
     const movieId = this.currentMovieId;
     if (!movieId) return;
+    if (this.mismatchedMovieId === movieId) return;
     if (this.opts.hasUserTrackOverride() || this.opts.hasFullTrackLoaded()) return;
-    if (this.inFlightAutoLoadMovieId === movieId || this.autoLoadedMovieIds.has(movieId)) return;
+    if (this.inFlightAutoLoadMovieId === movieId || this.autoLoadedMovieId === movieId) return;
 
     const candidates = this.getFullJapaneseTracksForMovie(movieId);
     const best = pickBestNetflixJapaneseTrack(candidates);
@@ -285,10 +358,13 @@ export class NetflixSubtitleController {
       if (!loaded) return;
       // Guard against SPA navigation or user manual override while fetch was in flight
       if (!this.opts.isEnabled() || this.currentMovieId !== movieId) return;
+      if (this.mismatchedMovieId === movieId) return;
       if (this.opts.hasUserTrackOverride() || this.opts.hasFullTrackLoaded()) return;
 
-      this.autoLoadedMovieIds.add(movieId);
+      this.autoLoadedMovieId = movieId;
       this.domFallbackActive = false;
+      this.consecutiveDomMismatchCount = 0;
+      this.lastCheckedDomText = '';
       this.opts.onAutoLoadTrack(loaded);
       this.syncNativeSubtitleSuppression();
     } finally {
@@ -408,6 +484,35 @@ export class NetflixSubtitleController {
     }
 
     if (this.opts.hasFullTrackLoaded()) {
+      // Live consistency guard: if Netflix's own native `.player-timedtext` DOM is rendering
+      // Japanese dialogue and 5 consecutive distinct dialogue lines do not appear anywhere in
+      // an auto-loaded `netflix` track, that track belongs to a different episode/asset.
+      // Automatically discard it and fall back cleanly to live Netflix DOM captions.
+      if (text && isJapaneseSubtitleText(text) && text !== this.lastCheckedDomText) {
+        this.lastCheckedDomText = text;
+        const activeNetflixCues = this.opts.getActiveNetflixCues?.();
+        if (activeNetflixCues && activeNetflixCues.length > 0) {
+          const matched = doesDomSubtitleMatchTrack(text, activeNetflixCues);
+          if (matched === true) {
+            this.consecutiveDomMismatchCount = 0;
+          } else if (matched === false) {
+            this.consecutiveDomMismatchCount += 1;
+            if (this.consecutiveDomMismatchCount >= DOM_MISMATCH_THRESHOLD) {
+              this.consecutiveDomMismatchCount = 0;
+              this.mismatchedMovieId = this.currentMovieId;
+              this.autoLoadedMovieId = null;
+              this.purgeParsedCacheForMovie(this.currentMovieId);
+              this.opts.onTrackMismatch?.();
+              this.domFallbackActive = true;
+              this.setNativeSubsHidden(true);
+              this.lastDomSubtitleText = text;
+              this.opts.onDomSubtitle(text);
+              return;
+            }
+          }
+        }
+      }
+
       this.domFallbackActive = false;
       this.syncNativeSubtitleSuppression();
       return;

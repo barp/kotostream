@@ -390,16 +390,36 @@ export function parseTtmlSubtitle(xml: string): SubtitleLine[] {
   };
 
   const bodyNode = collectElementsByLocalName(root, 'body')[0] ?? root;
-  const pNodes = collectElementsByLocalName(bodyNode, 'p');
+  const pEntries: Array<{ node: XmlElementNode; parentOffsetSec: number }> = [];
+
+  const collectParagraphsWithOffset = (node: XmlElementNode, inheritedOffsetSec: number) => {
+    const localBegin =
+      node.localName === 'body' || node.localName === 'div'
+        ? parseTtmlTimestamp(node.attrs['begin'], tickRate, frameRate)
+        : null;
+    const nextOffsetSec = inheritedOffsetSec + (localBegin ?? 0);
+
+    for (const child of node.children) {
+      if (child.type !== 'element') continue;
+      if (child.localName === 'p') {
+        pEntries.push({ node: child, parentOffsetSec: nextOffsetSec });
+      } else {
+        collectParagraphsWithOffset(child, nextOffsetSec);
+      }
+    }
+  };
+  collectParagraphsWithOffset(bodyNode, 0);
 
   const lines: SubtitleLine[] = [];
   const seen = new Set<string>();
 
-  for (const p of pNodes) {
-    const startSec = parseTtmlTimestamp(p.attrs['begin'], tickRate, frameRate);
-    if (startSec === null) continue;
+  for (const { node: p, parentOffsetSec } of pEntries) {
+    const rawStartSec = parseTtmlTimestamp(p.attrs['begin'], tickRate, frameRate);
+    if (rawStartSec === null) continue;
+    const startSec = parentOffsetSec + rawStartSec;
 
-    let endSec = parseTtmlTimestamp(p.attrs['end'], tickRate, frameRate);
+    const rawEndSec = parseTtmlTimestamp(p.attrs['end'], tickRate, frameRate);
+    let endSec = rawEndSec !== null ? parentOffsetSec + rawEndSec : null;
     if (endSec === null && p.attrs['dur']) {
       const durSec = parseTtmlTimestamp(p.attrs['dur'], tickRate, frameRate);
       if (durSec !== null) {

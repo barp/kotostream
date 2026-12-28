@@ -110,6 +110,27 @@ describe('subtitle-parser & library helpers', () => {
     expect(parseTtmlSubtitle(ttml)).toHaveLength(2);
   });
 
+  it('accumulates parent div begin offsets in multi-part TTML files', () => {
+    const ttml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="ja">
+  <body>
+    <div>
+      <p begin="00:00:10.000" end="00:00:12.000">前半のセリフ</p>
+    </div>
+    <div begin="00:12:00.000">
+      <p begin="00:00:05.000" end="00:00:08.500">後半のセリフ</p>
+    </div>
+  </body>
+</tt>`;
+    const cues = parseTtmlSubtitle(ttml);
+    expect(cues).toHaveLength(2);
+    expect(cues[0].videoTimeSec).toBeCloseTo(10, 3);
+    expect(cues[0].endTimeSec).toBeCloseTo(12, 3);
+    expect(cues[1].videoTimeSec).toBeCloseTo(725, 3);
+    expect(cues[1].endTimeSec).toBeCloseTo(728.5, 3);
+    expect(cues[1].text).toBe('後半のセリフ');
+  });
+
   it('parses ASS files and returns both overlapping speaker cues at the same timestamp', () => {
     const ass = `[Script Info]
 Title: Test

@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  doesDomSubtitleMatchTrack,
   extractMovieIdFromUrl,
   extractNetflixJapaneseTracks,
+  extractNetflixManifestUrlEntries,
   isAllowedNetflixSubtitleUrl,
   isJapaneseLanguage,
+  isJapaneseSubtitleDocument,
   isJapaneseSubtitleText,
   pickBestNetflixJapaneseTrack,
 } from '../src/core/netflix-subtitles';
@@ -158,5 +161,206 @@ describe('netflix-subtitles helpers', () => {
       },
     };
     expect(pickBestNetflixJapaneseTrack(extractNetflixJapaneseTracks(forcedOnlyManifest))).toBeNull();
+  });
+
+  it('drops ad manifests and manifests without an explicit numeric movieId to prevent episode cross-contamination', () => {
+    const idlessManifest = {
+      result: {
+        timedtexttracks: [
+          {
+            language: 'ja',
+            languageDescription: 'Japanese',
+            trackType: 'PRIMARY',
+            ttDownloadables: {
+              'dfxp-ls-sdh': {
+                downloadUrls: { '1': 'https://c1.nflxvideo.net/idless-ja.xml' },
+              },
+            },
+          },
+        ],
+      },
+    };
+    expect(extractNetflixJapaneseTracks(idlessManifest)).toEqual([]);
+
+    const adManifest = {
+      result: {
+        adverts: {
+          adBreaks: [
+            {
+              ads: [
+                {
+                  movieId: 777777,
+                  isAd: true,
+                  timedtexttracks: [
+                    {
+                      language: 'ja',
+                      languageDescription: 'Japanese',
+                      ttDownloadables: {
+                        'dfxp-ls-sdh': {
+                          downloadUrls: { '1': 'https://c1.nflxvideo.net/ad-ja.xml' },
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    expect(extractNetflixJapaneseTracks(adManifest)).toEqual([]);
+  });
+
+  it('isolates multi-episode viewables maps and skips binary/image profiles while keeping fallbackUrls', () => {
+    const multiEpisode = {
+      result: {
+        viewables: {
+          '81000001': {
+            timedtexttracks: [
+              {
+                new_track_id: 'T:ep1:ja',
+                language: 'ja',
+                languageDescription: 'Japanese',
+                trackType: 'PRIMARY',
+                ttDownloadables: {
+                  'nflx-cmisc': {
+                    downloadUrls: { '1': 'https://c1.nflxvideo.net/ep1-binary.cmisc' },
+                  },
+                  'imsc1.1': {
+                    isImageBased: true,
+                    downloadUrls: { '1': 'https://c1.nflxvideo.net/ep1-img.xml' },
+                  },
+                  'dfxp-ls-sdh': {
+                    downloadUrls: { '1': 'https://c1.nflxvideo.net/ep1-ja.xml' },
+                  },
+                  'webvtt-lssdh-ios8': {
+                    downloadUrls: { '1': 'https://c1.nflxvideo.net/ep1-ja.vtt' },
+                  },
+                },
+              },
+            ],
+          },
+          '81000002': {
+            timedtexttracks: [
+              {
+                new_track_id: 'T:ep2:ja',
+                language: 'ja',
+                languageDescription: 'Japanese',
+                trackType: 'PRIMARY',
+                ttDownloadables: {
+                  'dfxp-ls-sdh': {
+                    downloadUrls: { '1': 'https://c1.nflxvideo.net/ep2-ja.xml' },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const tracks = extractNetflixJapaneseTracks(multiEpisode);
+    expect(tracks).toHaveLength(2);
+    const ep1 = tracks.find((t) => t.movieId === '81000001');
+    const ep2 = tracks.find((t) => t.movieId === '81000002');
+    expect(ep1?.urls).toEqual(['https://c1.nflxvideo.net/ep1-ja.xml']);
+    expect(ep1?.fallbackUrls).toEqual(['https://c1.nflxvideo.net/ep1-ja.vtt']);
+    expect(ep2?.urls).toEqual(['https://c1.nflxvideo.net/ep2-ja.xml']);
+  });
+
+  it('indexes all manifest URLs with exact movieId, language, and forced-narrative metadata', () => {
+    const manifest = {
+      result: {
+        movieId: 82000002,
+        timedtexttracks: [
+          {
+            new_track_id: 'T:en',
+            language: 'en',
+            languageDescription: 'English',
+            trackType: 'PRIMARY',
+            ttDownloadables: {
+              'dfxp-ls-sdh': {
+                downloadUrls: { '1': 'https://c1.nflxvideo.net/ep2-en.xml' },
+              },
+            },
+          },
+          {
+            new_track_id: 'T:ja:forced',
+            language: 'ja',
+            languageDescription: 'Japanese (Forced)',
+            trackType: 'FORCED_NARRATIVE',
+            isForcedNarrative: true,
+            ttDownloadables: {
+              'dfxp-ls-sdh': {
+                downloadUrls: { '1': 'https://c1.nflxvideo.net/ep2-ja-forced.xml' },
+              },
+            },
+          },
+          {
+            new_track_id: 'T:ja:full',
+            language: 'ja',
+            languageDescription: 'Japanese',
+            trackType: 'PRIMARY',
+            ttDownloadables: {
+              'dfxp-ls-sdh': {
+                downloadUrls: { '1': 'https://c1.nflxvideo.net/ep2-ja-full.xml' },
+              },
+            },
+          },
+        ],
+      },
+    };
+
+    const entries = extractNetflixManifestUrlEntries(manifest);
+    expect(entries).toHaveLength(3);
+    expect(entries.find((e) => e.url.endsWith('ep2-en.xml'))).toMatchObject({
+      movieId: '82000002',
+      isJapanese: false,
+      isForcedNarrative: false,
+    });
+    expect(entries.find((e) => e.url.endsWith('ep2-ja-forced.xml'))).toMatchObject({
+      movieId: '82000002',
+      isJapanese: true,
+      isForcedNarrative: true,
+    });
+    expect(entries.find((e) => e.url.endsWith('ep2-ja-full.xml'))).toMatchObject({
+      movieId: '82000002',
+      isJapanese: true,
+      isForcedNarrative: false,
+    });
+  });
+
+  it('distinguishes Japanese TTML/VTT documents from Chinese/English documents', () => {
+    expect(
+      isJapaneseSubtitleDocument('<tt xml:lang="zh-Hant"><body><div><p>今天天氣很好</p></div></body></tt>')
+    ).toBe(false);
+    expect(
+      isJapaneseSubtitleDocument('WEBVTT\n\n00:01.000 --> 00:03.000\n今天天氣很好')
+    ).toBe(false);
+    expect(
+      isJapaneseSubtitleDocument('<tt xml:lang="ja"><body><div><p>今日はいい天気</p></div></body></tt>')
+    ).toBe(true);
+    expect(
+      isJapaneseSubtitleDocument('WEBVTT\n\n00:01.000 --> 00:03.000\n今日はいい天気ですね')
+    ).toBe(true);
+  });
+
+  it('detects when live Netflix DOM Japanese dialogue matches or mismatches the loaded track', () => {
+    const episodeCues = [
+      { text: 'もうすぐ駅に着くから待っててね' },
+      { text: '大丈夫、急がなくていいよ' },
+      { text: '昨日の約束を覚えてる？' },
+    ];
+
+    // Exact or CC-annotated dialogue from the same episode matches
+    expect(doesDomSubtitleMatchTrack('（電話の音）もうすぐ駅に着くから待っててね', episodeCues)).toBe(true);
+    expect(doesDomSubtitleMatchTrack('昨日の約束を覚えてる？', episodeCues)).toBe(true);
+
+    // Very short lines (< 5 Japanese chars after stripping CC) are treated as inconclusive (null)
+    expect(doesDomSubtitleMatchTrack('（ため息）はい', episodeCues)).toBeNull();
+
+    // Unrelated dialogue from a different episode returns false
+    expect(doesDomSubtitleMatchTrack('宇宙船のエンジンが故障してしまった', episodeCues)).toBe(false);
   });
 });
