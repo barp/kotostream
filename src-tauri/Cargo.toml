@@ -1,0 +1,23 @@
+[package]
+name = "kotostream-vn"
+version = "0.1.0"
+description = "KotoStream Visual Novel sentence-mining desktop client & overlay"
+authors = ["KotoStream"]
+edition = "2021"
+
+[lib]
+name = "kotostream_vn_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

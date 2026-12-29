@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "KotoStream VN",
+  "version": "0.1.0",
+  "identifier": "dev.kotostream.vn",
+  "build": {
+    "beforeDevCommand": "node scripts/vn-dev.mjs",
+    "devUrl": "http://localhost:5179",
+    "beforeBuildCommand": "node scripts/build-vn.mjs",
+    "frontendDist": "../dist-vn"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "KotoStream VN",
+        "width": 1020,
+        "height": 720,
+        "minWidth": 420,
+        "minHeight": 150,
+        "resizable": true,
+        "decorations": true,
+        "transparent": true,
+        "alwaysOnTop": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.png"
+    ]
+  }
+}

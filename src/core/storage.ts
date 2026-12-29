@@ -8,8 +8,21 @@ import {
   type VocabEntry,
   type WordStatus,
 } from '../types';
-import { bulkSyncCloudVocab } from './cloud-vocab';
+import {
+  bulkSyncCloudVocab,
+  fetchCloudVocabMap,
+  fetchCloudVocabStats,
+  upsertCloudVocabEntry,
+} from './cloud-vocab';
+import {
+  createCloudMinedCard,
+  deleteCloudMinedCard,
+  fetchCloudMinedCardCount,
+  fetchCloudMinedCards,
+  markCloudCardSentToAnki,
+} from './cloud-cards';
 import { getStoredConvexAuth } from './convex-auth';
+import { kvGet, kvRemove, kvSet } from './kv-store';
 import {
   idbBulkPutVocab,
   idbGetAllVocab,
@@ -28,40 +41,16 @@ const MAX_DICT_CACHE_ENTRIES = 600;
 const MAX_DICT_MATCHES_CACHE_KEYS = 400;
 const MAX_CACHED_MATCHES_PER_WORD = 8;
 
-function hasChromeStorage(): boolean {
-  return (
-    typeof chrome !== 'undefined' &&
-    Boolean(chrome.runtime?.id) &&
-    Boolean(chrome.storage?.local)
-  );
-}
-
 async function storageGet<T>(key: string, fallback: T): Promise<T> {
-  if (!hasChromeStorage()) return fallback;
-  try {
-    const result = await chrome.storage.local.get(key);
-    return (result[key] as T) ?? fallback;
-  } catch {
-    return fallback;
-  }
+  return kvGet(key, fallback);
 }
 
 async function storageSet(items: Record<string, unknown>): Promise<void> {
-  if (!hasChromeStorage()) return;
-  try {
-    await chrome.storage.local.set(items);
-  } catch {
-    // Ignore when extension context has been invalidated after reload
-  }
+  await kvSet(items);
 }
 
 async function storageRemove(keys: string | string[]): Promise<void> {
-  if (!hasChromeStorage() || !chrome.storage.local.remove) return;
-  try {
-    await chrome.storage.local.remove(keys);
-  } catch {
-    // Ignore when extension context has been invalidated after reload
-  }
+  await kvRemove(keys);
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -203,36 +192,52 @@ function applyBulkEntriesToLocalMap(
  */
 export async function getVocabMap(forceRefresh = false): Promise<Record<string, VocabEntry>> {
   const localMap = await idbGetAllVocab();
-  if (!hasChromeRuntimeMessaging()) return localMap;
-
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return localMap;
 
+  if (hasChromeRuntimeMessaging()) {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'VOCAB_GET_MAP',
+        forceRefresh,
+      } satisfies ExtensionMessage)) as
+        | { ok: boolean; vocabMap?: Record<string, VocabEntry> | null; source?: 'cloud' | 'local' }
+        | undefined;
+      if (res?.ok && res.vocabMap) {
+        const merged: Record<string, VocabEntry> = {};
+        for (const [word, cloudEntry] of Object.entries(res.vocabMap)) {
+          merged[word] = mergeAnkiTelemetry(cloudEntry, localMap[word]);
+        }
+        void idbReplaceAllVocab(merged).catch(() => {});
+        return merged;
+      }
+    } catch {
+      // Background worker or cloud unavailable — fall back to local IndexedDB cache
+    }
+    return localMap;
+  }
+
+  // Standalone desktop client (Tauri / web): fetch directly from Convex Cloud when signed in
   try {
-    const res = (await chrome.runtime.sendMessage({
-      type: 'VOCAB_GET_MAP',
-      forceRefresh,
-    } satisfies ExtensionMessage)) as
-      | { ok: boolean; vocabMap?: Record<string, VocabEntry> | null; source?: 'cloud' | 'local' }
-      | undefined;
-    if (res?.ok && res.vocabMap) {
+    const cloudMap = await fetchCloudVocabMap();
+    if (cloudMap) {
       const merged: Record<string, VocabEntry> = {};
-      for (const [word, cloudEntry] of Object.entries(res.vocabMap)) {
+      for (const [word, cloudEntry] of Object.entries(cloudMap)) {
         merged[word] = mergeAnkiTelemetry(cloudEntry, localMap[word]);
       }
       void idbReplaceAllVocab(merged).catch(() => {});
       return merged;
     }
   } catch {
-    // Background worker or cloud unavailable — fall back to local IndexedDB cache
+    // Offline or Convex unavailable — return local IndexedDB cache
   }
   return localMap;
 }
 
 export async function getVocabStats(): Promise<{ known: number; learning: number; ignored: number; total: number }> {
-  if (hasChromeRuntimeMessaging()) {
-    const auth = await getStoredConvexAuth();
-    if (auth?.sessionToken) {
+  const auth = await getStoredConvexAuth();
+  if (auth?.sessionToken) {
+    if (hasChromeRuntimeMessaging()) {
       try {
         const res = (await chrome.runtime.sendMessage({
           type: 'VOCAB_GET_STATS',
@@ -242,6 +247,12 @@ export async function getVocabStats(): Promise<{ known: number; learning: number
         if (res?.ok && res.stats) {
           return res.stats;
         }
+      } catch {
+        // Fall through to local IndexedDB stats
+      }
+    } else {
+      try {
+        return await fetchCloudVocabStats();
       } catch {
         // Fall through to local IndexedDB stats
       }
@@ -302,6 +313,15 @@ export async function setWordStatus(
     existingLocal
   );
   await idbPutVocabEntry(entry);
+
+  // Direct Convex mirror for standalone desktop client
+  if (!hasChromeRuntimeMessaging()) {
+    const auth = await getStoredConvexAuth();
+    if (auth?.sessionToken) {
+      void upsertCloudVocabEntry(entry).catch(() => {});
+    }
+  }
+
   return entry;
 }
 
@@ -455,98 +475,140 @@ export async function mergeVocabAnkiMetadata(entries: VocabEntry[]): Promise<voi
  * Reads mined card history exclusively from the Convex backend (cached in background memory only).
  */
 export async function getMinedCards(forceRefresh = false): Promise<MinedCard[]> {
-  if (!hasChromeRuntimeMessaging()) return [];
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return [];
-  try {
-    const res = (await chrome.runtime.sendMessage({
-      type: 'CARDS_GET_LIST',
-      forceRefresh,
-    } satisfies ExtensionMessage)) as { ok: boolean; cards?: MinedCard[] } | undefined;
-    if (res?.ok && Array.isArray(res.cards)) {
-      return res.cards;
+  if (hasChromeRuntimeMessaging()) {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'CARDS_GET_LIST',
+        forceRefresh,
+      } satisfies ExtensionMessage)) as { ok: boolean; cards?: MinedCard[] } | undefined;
+      if (res?.ok && Array.isArray(res.cards)) {
+        return res.cards;
+      }
+    } catch {
+      // Background worker unavailable
     }
-  } catch {
-    // Background worker unavailable
+    return [];
   }
-  return [];
+  try {
+    return (await fetchCloudMinedCards()) ?? [];
+  } catch {
+    return [];
+  }
 }
 
 /**
  * Lightweight count of mined cards for the popup without transferring the full list.
  */
 export async function getMinedCardCount(): Promise<number> {
-  if (!hasChromeRuntimeMessaging()) return 0;
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return 0;
-  try {
-    const res = (await chrome.runtime.sendMessage({
-      type: 'CARDS_GET_COUNT',
-    } satisfies ExtensionMessage)) as { ok: boolean; count?: number } | undefined;
-    if (res?.ok && typeof res.count === 'number') {
-      return res.count;
+  if (hasChromeRuntimeMessaging()) {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'CARDS_GET_COUNT',
+      } satisfies ExtensionMessage)) as { ok: boolean; count?: number } | undefined;
+      if (res?.ok && typeof res.count === 'number') {
+        return res.count;
+      }
+    } catch {
+      // Background worker unavailable
     }
-  } catch {
-    // Background worker unavailable
+    return 0;
   }
-  return 0;
+  try {
+    return await fetchCloudMinedCardCount();
+  } catch {
+    return 0;
+  }
 }
 
 /**
- * Records a lightweight mined card in Convex Cloud (no media blobs persisted).
+ * Records a mined card in Convex Cloud (or directly via ConvexHttpClient in desktop mode).
  * Returns the card with the caller's transient audio/screenshot fields intact so immediate
  * AnkiConnect export at mine time can still include them.
  */
 export async function addMinedCard(
   cardInput: Omit<MinedCard, 'id' | 'createdAt'>
 ): Promise<MinedCard> {
-  if (!hasChromeRuntimeMessaging()) {
-    throw new Error('Sign in to KotoStream Cloud to save mined cards.');
-  }
   const auth = await getStoredConvexAuth();
-  if (!auth?.sessionToken) {
-    throw new Error('Sign in to KotoStream Cloud to save mined cards.');
-  }
 
-  const res = (await chrome.runtime.sendMessage({
-    type: 'CARDS_CREATE',
-    card: {
-      word: cardInput.word,
-      surfaceWord: cardInput.surfaceWord,
-      reading: cardInput.reading,
-      meaning: cardInput.meaning,
-      sentence: cardInput.sentence,
-      translation: cardInput.translation,
-      notes: cardInput.notes,
-      cardType: cardInput.cardType,
-      sourceTitle: cardInput.sourceTitle,
-      sourceUrl: cardInput.sourceUrl,
-      screenshotDataUrl: cardInput.screenshotDataUrl,
-      screenshotFormat: cardInput.screenshotFormat,
+  if (hasChromeRuntimeMessaging()) {
+    if (!auth?.sessionToken) {
+      throw new Error('Sign in to KotoStream Cloud to save mined cards.');
+    }
+
+    const res = (await chrome.runtime.sendMessage({
+      type: 'CARDS_CREATE',
+      card: {
+        word: cardInput.word,
+        surfaceWord: cardInput.surfaceWord,
+        reading: cardInput.reading,
+        meaning: cardInput.meaning,
+        sentence: cardInput.sentence,
+        translation: cardInput.translation,
+        notes: cardInput.notes,
+        cardType: cardInput.cardType,
+        sourceTitle: cardInput.sourceTitle,
+        sourceUrl: cardInput.sourceUrl,
+        screenshotDataUrl: cardInput.screenshotDataUrl,
+        screenshotFormat: cardInput.screenshotFormat,
+        audioBase64: cardInput.audioBase64,
+        audioMimeType: cardInput.audioMimeType,
+        ankiNoteId: cardInput.ankiNoteId,
+        ankiSentAt: cardInput.ankiSentAt,
+      },
+    } satisfies ExtensionMessage)) as { ok: boolean; card?: MinedCard; error?: string } | undefined;
+
+    if (!res?.ok || !res.card) {
+      throw new Error(res?.error || 'Failed to save mined card to Convex Cloud.');
+    }
+
+    try {
+      await setWordStatus(res.card.word, 'learning', {
+        reading: res.card.reading,
+        meaning: res.card.meaning,
+      });
+    } catch {
+      // Best-effort
+    }
+
+    return {
+      ...res.card,
       audioBase64: cardInput.audioBase64,
       audioMimeType: cardInput.audioMimeType,
-      ankiNoteId: cardInput.ankiNoteId,
-      ankiSentAt: cardInput.ankiSentAt,
-    },
-  } satisfies ExtensionMessage)) as { ok: boolean; card?: MinedCard; error?: string } | undefined;
-
-  if (!res?.ok || !res.card) {
-    throw new Error(res?.error || 'Failed to save mined card to Convex Cloud.');
+      screenshotDataUrl: cardInput.screenshotDataUrl,
+      screenshotFormat: cardInput.screenshotFormat,
+    };
   }
 
-  // Also ensure the word is marked as learning in Convex Cloud vocab tracker
+  // Standalone desktop mode: save to Convex Cloud when signed in, otherwise create a local card
+  // so offline AnkiConnect mining still works seamlessly.
+  let savedCard: MinedCard;
+  if (auth?.sessionToken) {
+    savedCard = await createCloudMinedCard(cardInput);
+  } else {
+    savedCard = {
+      ...cardInput,
+      id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+      hasScreenshot: Boolean(cardInput.screenshotDataUrl),
+      hasAudio: Boolean(cardInput.audioBase64),
+    };
+  }
+
   try {
-    await setWordStatus(res.card.word, 'learning', {
-      reading: res.card.reading,
-      meaning: res.card.meaning,
+    await setWordStatus(savedCard.word, 'learning', {
+      reading: savedCard.reading,
+      meaning: savedCard.meaning,
     });
   } catch {
     // Best-effort
   }
 
-  // Return transient media fields in memory so immediate Anki export can attach them
   return {
-    ...res.card,
+    ...savedCard,
     audioBase64: cardInput.audioBase64,
     audioMimeType: cardInput.audioMimeType,
     screenshotDataUrl: cardInput.screenshotDataUrl,
@@ -558,21 +620,26 @@ export async function markCardSentToAnki(
   cardId: string,
   ankiNoteId?: number
 ): Promise<void> {
-  if (!hasChromeRuntimeMessaging()) return;
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return;
-  const res = (await chrome.runtime.sendMessage({
-    type: 'CARDS_MARK_ANKI_SENT',
-    cardId,
-    ankiNoteId,
-  } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
-  if (res && res.ok === false) {
-    throw new Error(res.error || 'Failed to mark card as sent to Anki.');
+  if (hasChromeRuntimeMessaging()) {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'CARDS_MARK_ANKI_SENT',
+      cardId,
+      ankiNoteId,
+    } satisfies ExtensionMessage)) as { ok?: boolean; error?: string } | undefined;
+    if (res && res.ok === false) {
+      throw new Error(res.error || 'Failed to mark card as sent to Anki.');
+    }
+    return;
+  }
+  if (!cardId.startsWith('local_')) {
+    await markCloudCardSentToAnki(cardId, ankiNoteId);
   }
 }
 
 export async function markAllCardsSentToAnki(cardIds: string[]): Promise<number> {
-  if (cardIds.length === 0 || !hasChromeRuntimeMessaging()) return 0;
+  if (cardIds.length === 0) return 0;
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return 0;
 
@@ -591,15 +658,20 @@ export async function markAllCardsSentToAnki(cardIds: string[]): Promise<number>
 }
 
 export async function deleteMinedCard(cardId: string): Promise<void> {
-  if (!hasChromeRuntimeMessaging()) return;
   const auth = await getStoredConvexAuth();
   if (!auth?.sessionToken) return;
-  const res = (await chrome.runtime.sendMessage({
-    type: 'CARDS_DELETE',
-    cardId,
-  } satisfies ExtensionMessage)) as { ok: boolean; error?: string } | undefined;
-  if (!res?.ok) {
-    throw new Error(res?.error || 'Failed to delete mined card.');
+  if (hasChromeRuntimeMessaging()) {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'CARDS_DELETE',
+      cardId,
+    } satisfies ExtensionMessage)) as { ok: boolean; error?: string } | undefined;
+    if (res && res.ok === false) {
+      throw new Error(res.error || 'Failed to delete mined card.');
+    }
+    return;
+  }
+  if (!cardId.startsWith('local_')) {
+    await deleteCloudMinedCard(cardId);
   }
 }
 

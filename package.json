@@ -6,6 +6,10 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "vn:dev": "node scripts/vn-dev.mjs",
+    "vn:build": "node scripts/build-vn.mjs",
+    "vn:tauri:dev": "node scripts/vn-tauri-dev.mjs",
+    "vn:tauri:build": "node scripts/build-vn.mjs && cargo build --release --manifest-path src-tauri/Cargo.toml",
     "typecheck": "tsc --noEmit && tsc -p convex/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

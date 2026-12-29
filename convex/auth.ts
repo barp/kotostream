@@ -13,7 +13,15 @@ export const authComponent = createClient<DataModel>(components.betterAuth);
 export function createAuth(ctx: GenericCtx<DataModel>) {
   const siteUrl = process.env.SITE_URL?.trim() || 'http://localhost:5173';
   const extensionOrigin = process.env.EXTENSION_ORIGIN?.trim();
-  const trustedOrigins = [siteUrl, ...(extensionOrigin ? [extensionOrigin] : [])];
+  const vnDesktopOrigins = [
+    'http://localhost:5179',
+    'tauri://localhost',
+    'http://tauri.localhost',
+    'https://tauri.localhost',
+  ];
+  const trustedOrigins = Array.from(
+    new Set([siteUrl, ...vnDesktopOrigins, ...(extensionOrigin ? [extensionOrigin] : [])])
+  );
 
   return betterAuth({
     baseURL: process.env.CONVEX_SITE_URL,

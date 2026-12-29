@@ -1,5 +1,6 @@
 import { ConvexHttpClient } from 'convex/browser';
 import { api } from '../../convex/_generated/api';
+import { kvGet, kvRemove, kvSet } from './kv-store';
 
 const CONVEX_AUTH_STORAGE_KEY = 'kotostream_convex_auth';
 
@@ -45,32 +46,17 @@ export function isConvexConfigured(): boolean {
   return Boolean(getConvexUrl() && getConvexSiteUrl());
 }
 
-function hasChromeStorage(): boolean {
-  return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id) && Boolean(chrome.storage?.local);
-}
-
 export async function getStoredConvexAuth(): Promise<StoredConvexAuth | null> {
-  if (!hasChromeStorage()) return null;
-  try {
-    const res = await chrome.storage.local.get(CONVEX_AUTH_STORAGE_KEY);
-    const data = res[CONVEX_AUTH_STORAGE_KEY] as StoredConvexAuth | undefined;
-    if (!data?.sessionToken) return null;
-    return data;
-  } catch {
-    return null;
-  }
+  const data = await kvGet<StoredConvexAuth | null>(CONVEX_AUTH_STORAGE_KEY, null);
+  if (!data?.sessionToken) return null;
+  return data;
 }
 
 export async function setStoredConvexAuth(auth: StoredConvexAuth | null): Promise<void> {
-  if (!hasChromeStorage()) return;
-  try {
-    if (!auth) {
-      await chrome.storage.local.remove(CONVEX_AUTH_STORAGE_KEY);
-    } else {
-      await chrome.storage.local.set({ [CONVEX_AUTH_STORAGE_KEY]: auth });
-    }
-  } catch {
-    // Ignore extension context invalidation
+  if (!auth) {
+    await kvRemove(CONVEX_AUTH_STORAGE_KEY);
+  } else {
+    await kvSet({ [CONVEX_AUTH_STORAGE_KEY]: auth });
   }
 }
 
@@ -87,6 +73,60 @@ function decodeJwtExpMs(jwt: string): number | undefined {
 }
 
 /**
+ * Routes Better Auth HTTP calls through Tauri's native Rust `http_fetch` when running
+ * inside the desktop client (bypassing WebKitGTK CORS / `set-auth-token` header
+ * stripping and untrusted browser Origin checks), falling back to standard `fetch()`.
+ */
+async function authFetch(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {}
+): Promise<Response> {
+  const tauriInvoke = (
+    typeof window !== 'undefined'
+      ? (window as unknown as {
+          __TAURI__?: {
+            core?: {
+              invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+            };
+          };
+        }).__TAURI__?.core?.invoke
+      : undefined
+  );
+
+  if (typeof tauriInvoke === 'function') {
+    const res = await tauriInvoke<{
+      status: number;
+      ok: boolean;
+      headers?: Record<string, string>;
+      body: string;
+    }>('http_fetch', {
+      request: {
+        url,
+        method: init.method ?? 'GET',
+        headers: init.headers,
+        body: init.body,
+      },
+    });
+    const responseHeaders = new Headers();
+    if (res.headers) {
+      for (const [k, v] of Object.entries(res.headers)) {
+        try {
+          responseHeaders.set(k, v);
+        } catch {
+          // Ignore invalid header names if any
+        }
+      }
+    }
+    return new Response(res.body, {
+      status: res.status,
+      headers: responseHeaders,
+    });
+  }
+
+  return fetch(url, init);
+}
+
+/**
  * Fetches a fresh Convex JWT from Better Auth's `/api/auth/convex/token` endpoint
  * using the stored Better Auth Bearer session token.
  */
@@ -96,7 +136,7 @@ async function fetchConvexJwt(sessionToken: string): Promise<{ jwt: string; expi
     throw new Error('VITE_CONVEX_SITE_URL is not configured.');
   }
 
-  const res = await fetch(`${siteUrl}/api/auth/convex/token`, {
+  const res = await authFetch(`${siteUrl}/api/auth/convex/token`, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${sessionToken}`,
@@ -253,7 +293,7 @@ export async function signInWithEmail(email: string, password: string): Promise<
   const siteUrl = requireConvexSiteUrl();
   const trimmedEmail = email.trim();
 
-  const res = await fetch(`${siteUrl}/api/auth/sign-in/email`, {
+  const res = await authFetch(`${siteUrl}/api/auth/sign-in/email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: trimmedEmail, password }),
@@ -266,7 +306,7 @@ export async function signUpWithEmail(name: string, email: string, password: str
   const siteUrl = requireConvexSiteUrl();
   const trimmedEmail = email.trim();
 
-  const res = await fetch(`${siteUrl}/api/auth/sign-up/email`, {
+  const res = await authFetch(`${siteUrl}/api/auth/sign-up/email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -291,7 +331,7 @@ export async function signUpWithEmail(name: string, email: string, password: str
 
 export async function sendEmailVerificationOtp(email: string): Promise<void> {
   const siteUrl = requireConvexSiteUrl();
-  const res = await fetch(`${siteUrl}/api/auth/email-otp/send-verification-otp`, {
+  const res = await authFetch(`${siteUrl}/api/auth/email-otp/send-verification-otp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -305,7 +345,7 @@ export async function sendEmailVerificationOtp(email: string): Promise<void> {
 export async function verifyEmailWithOtp(email: string, otp: string): Promise<StoredConvexAuth | null> {
   const siteUrl = requireConvexSiteUrl();
   const trimmedEmail = email.trim();
-  const res = await fetch(`${siteUrl}/api/auth/email-otp/verify-email`, {
+  const res = await authFetch(`${siteUrl}/api/auth/email-otp/verify-email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -324,7 +364,7 @@ export async function verifyEmailWithOtp(email: string, otp: string): Promise<St
 
 export async function requestPasswordResetOtp(email: string): Promise<void> {
   const siteUrl = requireConvexSiteUrl();
-  const res = await fetch(`${siteUrl}/api/auth/email-otp/request-password-reset`, {
+  const res = await authFetch(`${siteUrl}/api/auth/email-otp/request-password-reset`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -340,7 +380,7 @@ export async function resetPasswordWithOtp(
   newPassword: string
 ): Promise<void> {
   const siteUrl = requireConvexSiteUrl();
-  const res = await fetch(`${siteUrl}/api/auth/email-otp/reset-password`, {
+  const res = await authFetch(`${siteUrl}/api/auth/email-otp/reset-password`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -356,7 +396,7 @@ export async function signOutConvex(): Promise<void> {
   const stored = await getStoredConvexAuth();
   const siteUrl = getConvexSiteUrl();
   if (stored?.sessionToken && siteUrl) {
-    await fetch(`${siteUrl}/api/auth/sign-out`, {
+    await authFetch(`${siteUrl}/api/auth/sign-out`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${stored.sessionToken}`,

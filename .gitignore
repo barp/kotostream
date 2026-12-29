@@ -1,4 +1,6 @@
 dist/
+dist-vn/
+src-tauri/target/
 node_modules/
 .env.local
 .env*.local

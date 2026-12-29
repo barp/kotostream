@@ -19,6 +19,7 @@ import {
 
 interface AccountSectionProps {
   onNotice: (type: 'success' | 'error', text: string) => void;
+  onAuthChange?: (auth: StoredConvexAuth | null) => void;
 }
 
 type AuthMode = 'signin' | 'signup' | 'verify-email' | 'forgot-password' | 'reset-password';
@@ -110,7 +111,7 @@ const LiveAccountCard: React.FC<{
   );
 };
 
-export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
+export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice, onAuthChange }) => {
   const configured = isConvexConfigured();
   const convexUrl = getConvexUrl();
 
@@ -156,6 +157,11 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
     };
   }, [convexClient]);
 
+  const updateAuthState = (next: StoredConvexAuth | null) => {
+    setAuth(next);
+    onAuthChange?.(next);
+  };
+
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
     setOtp('');
@@ -189,7 +195,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
           const result = await signUpWithEmail(name, trimmedEmail, password);
           setPassword('');
           if (result.status === 'signed_in') {
-            setAuth(result.auth);
+            updateAuthState(result.auth);
             onNotice('success', 'Account created and connected to Convex!');
           } else {
             setEmail(result.email);
@@ -200,7 +206,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
           }
         } else {
           const nextAuth = await signInWithEmail(trimmedEmail, password);
-          setAuth(nextAuth);
+          updateAuthState(nextAuth);
           setPassword('');
           onNotice('success', 'Signed in to Convex!');
         }
@@ -232,7 +238,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
         const nextAuth = await verifyEmailWithOtp(trimmedEmail, cleanedOtp);
         setOtp('');
         if (nextAuth) {
-          setAuth(nextAuth);
+          updateAuthState(nextAuth);
           setMode('signin');
           onNotice('success', 'Email confirmed! You are now signed in.');
         } else {
@@ -290,7 +296,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
 
         try {
           const nextAuth = await signInWithEmail(trimmedEmail, newPassword);
-          setAuth(nextAuth);
+          updateAuthState(nextAuth);
           setMode('signin');
           onNotice('success', 'Password reset! You are now signed in.');
         } catch {
@@ -332,7 +338,7 @@ export const AccountSection: React.FC<AccountSectionProps> = ({ onNotice }) => {
 
   const handleSignOut = async () => {
     await signOutConvex();
-    setAuth(null);
+    updateAuthState(null);
     onNotice('success', 'Signed out of Convex.');
   };
 
