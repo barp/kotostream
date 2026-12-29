@@ -1050,67 +1050,45 @@ impl ManagedAgentManager {
                 agent_args.push(format!("--pname={}", req.pname));
             }
 
-            let has_protontricks = std::process::Command::new("which")
-                .arg("protontricks-launch")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-
-            if has_protontricks && req.app_id.as_deref().is_some_and(|s| !s.is_empty()) {
-                let app_id = req.app_id.as_deref().unwrap();
-                let mut cmd = Command::new("protontricks-launch");
-                cmd.arg("--no-term")
-                    .arg("--cwd-app")
-                    .arg("--appid")
-                    .arg(app_id)
-                    .arg(&agent_exe)
-                    .args(&agent_args)
-                    .env("SteamAppId", app_id)
-                    .env("SteamGameId", app_id)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to launch Managed Agent via protontricks-launch: {e}"))?
-            } else {
-                let (proton_bin, steam_root) = find_proton_binary().ok_or(
-                    "Could not find an installed Steam Proton runtime (e.g. Proton Experimental).",
-                )?;
-                let compat_data = req
-                    .compat_data_path
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        req.app_id.as_ref().map(|id| {
-                            steam_root
-                                .join("steamapps/compatdata")
-                                .join(id)
-                                .to_string_lossy()
-                                .to_string()
-                        })
+            let (proton_bin, steam_root) = find_proton_binary().ok_or(
+                "Could not find an installed Steam Proton runtime (e.g. Proton Experimental).",
+            )?;
+            let compat_data = req
+                .compat_data_path
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    req.app_id.as_ref().map(|id| {
+                        steam_root
+                            .join("steamapps/compatdata")
+                            .join(id)
+                            .to_string_lossy()
+                            .to_string()
                     })
-                    .ok_or("Could not determine Steam Proton compatdata prefix for this game.")?;
+                })
+                .ok_or("Could not determine Steam Proton compatdata prefix for this game.")?;
 
-                let mut cmd = Command::new(&proton_bin);
-                cmd.arg("run")
-                    .arg(&agent_exe)
-                    .args(&agent_args)
-                    .env("STEAM_COMPAT_DATA_PATH", &compat_data)
-                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_root)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(ref app_id) = req.app_id {
-                    cmd.env("SteamAppId", app_id).env("SteamGameId", app_id);
-                }
-                if let Some(ref install_dir) = req.install_dir {
-                    if Path::new(install_dir).is_dir() {
-                        cmd.current_dir(install_dir);
-                    }
-                }
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to launch Managed Agent inside Proton prefix: {e}"))?
+            // Launch Agent directly via Proton (avoiding protontricks' broken appinfo.vdf lookup
+            // on newer Steam builds). When `--target` is passed, Agent spawns the game inside the
+            // exact same Proton wineserver & PID namespace, waits `--delay` ms, and attaches.
+            let mut cmd = Command::new(&proton_bin);
+            cmd.arg("run")
+                .arg(&agent_exe)
+                .args(&agent_args)
+                .env("STEAM_COMPAT_DATA_PATH", &compat_data)
+                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_root)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(ref app_id) = req.app_id {
+                cmd.env("SteamAppId", app_id).env("SteamGameId", app_id);
             }
+            if let Some(ref install_dir) = req.install_dir {
+                if Path::new(install_dir).is_dir() {
+                    cmd.current_dir(install_dir);
+                }
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Failed to launch Managed Agent inside Proton prefix: {e}"))?
         } else {
             let agent_bin = find_executable_recursive(&base.join("linux"), "agent", 3)
                 .ok_or("Native Linux Agent is not installed yet. Click '1-Click Install Hook Engine' first.")?;
