@@ -101,6 +101,7 @@ export interface LaunchAgentRequest {
   runtime: 'proton' | 'linux';
   scriptPath: string;
   compatDataPath?: string | null;
+  installDir?: string | null;
   launchSteamGame?: boolean;
 }
 

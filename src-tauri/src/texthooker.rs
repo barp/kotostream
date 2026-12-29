@@ -30,6 +30,7 @@ fn now_ms() -> u64 {
 }
 
 /// Extracts raw text payload from Agent / Textractor / LunaTranslator WebSocket messages.
+/// Filters out Agent's secondary `type: "translate"` echoes so only original hooked lines enter.
 pub fn extract_ws_payload(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -38,6 +39,9 @@ pub fn extract_ws_payload(raw: &str) -> Option<String> {
 
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if val.get("type").and_then(|v| v.as_str()) == Some("translate") {
+                return None;
+            }
             for key in ["sentence", "text", "line", "content", "message"] {
                 if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
                     let s = s.trim();
@@ -278,8 +282,12 @@ mod tests {
     #[test]
     fn extracts_agent_and_plain_payloads() {
         assert_eq!(
-            extract_ws_payload(r#"{"sentence":"魔法使いの夜へようこそ。"}"#),
+            extract_ws_payload(r#"{"sentence":"魔法使いの夜へようこそ。","type":"copyText"}"#),
             Some("魔法使いの夜へようこそ。".to_string())
+        );
+        assert_eq!(
+            extract_ws_payload(r#"{"sentence":"Welcome to Witch on the Holy Night.","type":"translate"}"#),
+            None
         );
         assert_eq!(
             extract_ws_payload(r#"{"text":"青子「ちょっと待ってよ」"}"#),

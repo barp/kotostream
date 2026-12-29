@@ -126,6 +126,7 @@ export const ManagedAgentPanel: React.FC<ManagedAgentPanelProps> = ({
         runtime: game.runtime,
         scriptPath,
         compatDataPath: game.compatDataPath,
+        installDir: game.installDir,
         launchSteamGame,
       });
       await refreshAll();

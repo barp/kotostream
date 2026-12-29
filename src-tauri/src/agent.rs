@@ -14,78 +14,59 @@ pub const AGENT_DEFAULT_WS_URL: &str = "ws://127.0.0.1:9001";
 const AGENT_RELEASES_API: &str = "https://api.github.com/repos/0xDC00/agent/releases/latest";
 const SCRIPTS_ZIP_URL: &str = "https://github.com/0xDC00/scripts/archive/refs/heads/main.zip";
 
-/// Built-in Frida Agent script for 魔法使いの夜 (Witch on the Holy Night, Steam `WoH.exe`).
-/// Hooks the known dialogue rendering function (`RVA 0xB4A0` on v1.1+, with `0xB490` fallback)
-/// matching community H-code `HQ-4C@B4A0:WoH.exe`, strips `<r...>...</r>` furigana tags,
-/// and forwards clean lines to KotoStream VN over Agent's WebSocket server.
+/// Fallback copy of the official v1.2 Steam script for 魔法使いの夜 (`WoH.exe`)
+/// from `0xDC00/scripts` (used only if `scripts-main/PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js`
+/// hasn't been synced yet).
 const BUILTIN_MAHOYO_STEAM_SCRIPT: &str = r#"// ==UserScript==
-// @name         魔法使いの夜 (Witch on the Holy Night) - PC Steam
-// @version      1.0
-// @author       KotoStream VN
-// @description  Built-in Frida hook for Steam Witch on the Holy Night (WoH.exe)
+// @name         WITCH ON THE HOLY NIGHT
+// @version      1.2
+// @author       [blacktide082]
+// @description  Steam
+// * TYPE MOON
+// * tested on ver1.2
+//
+// https://store.steampowered.com/app/2052410/WITCH_ON_THE_HOLY_NIGHT/
 // ==/UserScript==
 
-const mainMod = Process.findModuleByName('WoH.exe') || Process.enumerateModules()[0];
-const RVA_CANDIDATES = [0xB4A0, 0xB490];
-let lastLine = '';
-let pendingTimer = null;
-let pendingBuffer = '';
+const __e = Process.enumerateModules()[0];
+const handler = trans.send(s => s, '200+');
 
-function cleanMahoyoText(raw) {
-  if (!raw) return '';
-  return raw
-    .replace(/<r\s*[^>]+>([^<]*)<\/r>/gi, '$1')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .trim();
-}
-
-function flushText(text) {
-  const cleaned = cleanMahoyoText(text);
-  if (!cleaned || cleaned === lastLine) return;
-  if (!/[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/.test(cleaned)) return;
-  lastLine = cleaned;
-  if (typeof trans !== 'undefined' && typeof trans.send === 'function') {
-    trans.send(cleaned);
-  }
-}
-
-function tryReadUtf16(ptrVal) {
-  try {
-    if (!ptrVal || ptrVal.isNull()) return null;
-    const s = ptrVal.readUtf16String();
-    if (s && s.length >= 2 && s.length < 4096) return s;
-  } catch (_) {}
-  return null;
-}
-
-if (mainMod) {
-  for (const rva of RVA_CANDIDATES) {
-    try {
-      const addr = mainMod.base.add(rva);
-      Interceptor.attach(addr, {
-        onEnter(args) {
-          // Matches HQ-4C@B4A0:WoH.exe (UTF-16LE string at stack/register pointer)
-          let text = null;
-          try {
-            const stackPtr = this.context.rsp.sub(0x4C).readPointer();
-            text = tryReadUtf16(stackPtr);
-          } catch (_) {}
-          if (!text) text = tryReadUtf16(args[0]) || tryReadUtf16(args[1]) || tryReadUtf16(args[2]);
-          if (text) {
-            pendingBuffer = text;
-            if (pendingTimer) clearTimeout(pendingTimer);
-            pendingTimer = setTimeout(() => {
-              flushText(pendingBuffer);
-              pendingTimer = null;
-            }, 140);
-          }
-        },
-      });
-      break;
-    } catch (_) {
-      // Try next RVA candidate
+(function () {
+    // Checks for U+FF08 and U+201C inside the dialogue function (ver1.1 and ver1.2)
+    const dialogSig = 'BA 08 FF 00 00 41 B8 1C 20 00 00';
+    const results = Memory.scanSync(__e.base, __e.size, dialogSig);
+    if (results.length === 0) {
+        console.error('[DialoguePattern] Hook not found!');
+        return;
     }
-  }
+
+    const address = findFunctionStart(results[0].address);
+    console.log('[DialoguePattern] Found hook', address);
+    Interceptor.attach(address, function (args) {
+        // skip if not dialogue
+        if (args[3] != 1) return;
+        const text = args[2].readUtf16String()
+            .replace(/<r.*?>(.*?)<\/r>/g, "$1") // remove furigana
+            .split('\n')
+            .map(s => s.trim())
+            .join('');
+        handler(text);
+    });
+})();
+
+function findFunctionStart(address) {
+    const RtlLookupFunctionEntry = new NativeFunction(
+        Process.getModuleByName('ntdll.dll').getExportByName('RtlLookupFunctionEntry'),
+        'pointer', ['pointer', 'pointer', 'pointer']
+    );
+    let entry = RtlLookupFunctionEntry(address, Memory.alloc(8), NULL);
+    while (true) {
+        const unwindInfo = __e.base.add(entry.add(8).readU32());
+        const isChained = (unwindInfo.readU8() >> 3) & 4;
+        if (!isChained) return __e.base.add(entry.readU32());
+        const codeCount = unwindInfo.add(2).readU8();
+        entry = unwindInfo.add(4 + ((codeCount + 1) & ~1) * 2);
+    }
 }
 "#;
 
@@ -156,6 +137,7 @@ pub struct LaunchAgentRequest {
     pub runtime: String, // "proton" | "linux"
     pub script_path: String,
     pub compat_data_path: Option<String>,
+    pub install_dir: Option<String>,
     pub launch_steam_game: Option<bool>,
 }
 
@@ -182,7 +164,7 @@ const KNOWN_STEAM_VNS: &[KnownVnSpec] = &[
         app_id: "2052410",
         title: "魔法使いの夜",
         pname: "WoH.exe",
-        script_hint: "PC_Steam_Witch_on_the_Holy_Night.js",
+        script_hint: "PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js",
         keywords: &["mahoyo", "witch on the holy night", "魔法使いの夜", "woh"],
     },
     KnownVnSpec {
@@ -301,7 +283,7 @@ fn collect_js_scripts(dir: &Path, out: &mut Vec<AgentScriptInfo>, max_depth: usi
                     if name.starts_with("lib") {
                         continue;
                     }
-                    let builtin = name == "PC_Steam_Witch_on_the_Holy_Night.js";
+                    let builtin = name == "PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js";
                     out.push(AgentScriptInfo {
                         name,
                         path: p.to_string_lossy().to_string(),
@@ -327,10 +309,72 @@ pub fn list_agent_scripts() -> Vec<AgentScriptInfo> {
 
 fn ensure_builtin_scripts(scripts_dir: &Path) {
     let _ = fs::create_dir_all(scripts_dir);
-    let mahoyo_path = scripts_dir.join("PC_Steam_Witch_on_the_Holy_Night.js");
-    if !mahoyo_path.exists() {
-        let _ = fs::write(&mahoyo_path, BUILTIN_MAHOYO_STEAM_SCRIPT);
+    // Clean up older mixed-case custom script if the official script is present
+    let legacy_custom = scripts_dir.join("PC_Steam_Witch_on_the_Holy_Night.js");
+    let official_synced = scripts_dir
+        .join("scripts-main")
+        .join("PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js");
+    if official_synced.exists() {
+        let _ = fs::remove_file(&legacy_custom);
+    } else {
+        let fallback_path = scripts_dir.join("PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js");
+        if !fallback_path.exists() {
+            let _ = fs::write(&fallback_path, BUILTIN_MAHOYO_STEAM_SCRIPT);
+        }
+        let _ = fs::remove_file(&legacy_custom);
     }
+}
+
+/// Ensures Agent's own `data/scripts` directory contains `libWebSocket.js` and the synced
+/// community scripts—Agent ONLY starts its WebSocket server on `127.0.0.1:9001` when
+/// `<agent_dir>/data/scripts/libWebSocket.js` exists!
+fn link_agent_runtime_scripts(base: &Path) {
+    let synced_root = base.join("scripts").join("scripts-main");
+    let source_dir = if synced_root.join("libWebSocket.js").exists() {
+        synced_root
+    } else {
+        base.join("scripts")
+    };
+    if !source_dir.exists() {
+        return;
+    }
+
+    for sub in ["win32", "linux"] {
+        let runtime_dir = base.join(sub);
+        if !runtime_dir.exists() {
+            continue;
+        }
+        let data_dir = runtime_dir.join("data");
+        let _ = fs::create_dir_all(&data_dir);
+        let target_scripts = data_dir.join("scripts");
+        if target_scripts.join("libWebSocket.js").exists() {
+            continue;
+        }
+        let _ = fs::remove_file(&target_scripts);
+        let _ = fs::remove_dir_all(&target_scripts);
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(&source_dir, &target_scripts).is_ok() {
+                continue;
+            }
+        }
+        let _ = copy_dir_recursive(&source_dir, &target_scripts);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn match_script_for_game(
@@ -352,7 +396,7 @@ pub fn match_script_for_game(
     if tl.contains("魔法使いの夜") || tl.contains("witch on the holy night") || tl.contains("mahoyo") {
         if let Some(s) = scripts
             .iter()
-            .find(|s| s.name == "PC_Steam_Witch_on_the_Holy_Night.js")
+            .find(|s| s.name.eq_ignore_ascii_case("PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js"))
         {
             return Some(s.path.clone());
         }
@@ -706,7 +750,7 @@ pub fn scan_vn_games() -> Vec<DetectedVnGame> {
             install_dir: None,
             suggested_script: match_script_for_game(
                 &scripts,
-                Some("PC_Steam_Witch_on_the_Holy_Night.js"),
+                Some("PC_Steam_WITCH_ON_THE_HOLY_NIGHT.js"),
                 "魔法使いの夜",
             ),
             is_running: win.is_some(),
@@ -922,6 +966,7 @@ impl ManagedAgentManager {
             let _ = extract_archive(&scripts_zip, &scripts_dir);
         }
         ensure_builtin_scripts(&scripts_dir);
+        link_agent_runtime_scripts(&base);
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
@@ -951,77 +996,121 @@ impl ManagedAgentManager {
         self.stop();
 
         let base = agent_base_dir();
-        let script_path = PathBuf::from(&req.script_path);
+        // Self-heal runtime scripts symlink so `win32/data/scripts/libWebSocket.js` is always present
+        ensure_builtin_scripts(&base.join("scripts"));
+        link_agent_runtime_scripts(&base);
+
+        let mut script_path = PathBuf::from(&req.script_path);
+        if !script_path.exists() {
+            // Fall back to re-matching by filename in case the legacy custom script was replaced
+            let scripts = list_agent_scripts();
+            if let Some(matched) = match_script_for_game(&scripts, None, &req.game_title) {
+                script_path = PathBuf::from(matched);
+            }
+        }
         if !script_path.exists() {
             return Err(format!("Hook script not found: {}", req.script_path));
         }
 
-        // 1. Optionally launch Steam game first and wait for its process/window
-        if req.launch_steam_game.unwrap_or(false) {
-            if let Some(ref app_id) = req.app_id {
-                let already_running = read_running_proc_cmdlines()
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&req.pname.to_lowercase()));
-                if !already_running {
-                    let _ = std::process::Command::new("steam")
-                        .arg(format!("steam://rungameid/{app_id}"))
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+        // Resolve the game's executable path when available (used for `--target` so Agent spawns
+        // the game inside the EXACT same Proton/bwrap container and PID namespace!)
+        let target_exe_path: Option<PathBuf> = req
+            .install_dir
+            .as_ref()
+            .map(|d| PathBuf::from(d).join(&req.pname))
+            .filter(|p| p.is_file());
 
-                    // Wait up to 25 seconds for the game process to appear
-                    for _ in 0..50 {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        let found = read_running_proc_cmdlines()
-                            .iter()
-                            .any(|c| c.to_lowercase().contains(&req.pname.to_lowercase()));
-                        if found {
-                            // Brief extra settle so the window & main module finish loading
-                            tokio::time::sleep(Duration::from_millis(2000)).await;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let game_already_running = read_running_proc_cmdlines()
+            .iter()
+            .any(|c| c.to_lowercase().contains(&req.pname.to_lowercase()));
 
-        // 2. Spawn Managed Agent with the matching runtime
+        // Spawn Managed Agent with the matching runtime
         let child = if req.runtime == "proton" {
             let agent_exe = find_executable_recursive(&base.join("win32"), "agent.exe", 3)
                 .ok_or("Windows/Proton Agent is not installed yet. Click '1-Click Install Hook Engine' first.")?;
 
-            let (proton_bin, steam_root) = find_proton_binary().ok_or(
-                "Could not find an installed Steam Proton runtime (e.g. Proton Experimental).",
-            )?;
-
-            let compat_data = req
-                .compat_data_path
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    req.app_id.as_ref().map(|id| {
-                        steam_root
-                            .join("steamapps/compatdata")
-                            .join(id)
-                            .to_string_lossy()
-                            .to_string()
-                    })
-                })
-                .ok_or("Could not determine Steam Proton compatdata prefix for this game.")?;
-
             let wine_script = linux_path_to_wine_z(&script_path);
-            let mut cmd = Command::new(&proton_bin);
-            cmd.arg("run")
-                .arg(&agent_exe)
-                .arg(format!("--script={wine_script}"))
-                .arg(format!("--pname={}", req.pname))
-                .env("STEAM_COMPAT_DATA_PATH", &compat_data)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_root)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            let mut agent_args: Vec<String> = Vec::new();
 
-            cmd.spawn()
-                .map_err(|e| format!("Failed to launch Managed Agent inside Proton prefix: {e}"))?
+            // Best path on Linux/Proton: if the game isn't running yet and we have its `.exe`,
+            // let Agent spawn it via `--target` inside the SAME protontricks/Proton container!
+            // That completely avoids Steam Pressure Vessel PID-namespace isolation ("Process not found").
+            let launch_via_target =
+                req.launch_steam_game.unwrap_or(false) && !game_already_running && target_exe_path.is_some();
+
+            if let (true, Some(ref exe_path)) = (launch_via_target, &target_exe_path) {
+                let wine_target = linux_path_to_wine_z(exe_path);
+                agent_args.push(format!("--target={wine_target}"));
+                agent_args.push(format!("--script={wine_script}"));
+                // Give SteamStub DRM + engine 4.5s to unpack `.text` in memory before Frida scans
+                agent_args.push("--delay=4500".to_string());
+                agent_args.push(format!("--pname={}", req.pname));
+            } else {
+                agent_args.push(format!("--script={wine_script}"));
+                agent_args.push(format!("--pname={}", req.pname));
+            }
+
+            let has_protontricks = std::process::Command::new("which")
+                .arg("protontricks-launch")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if has_protontricks && req.app_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                let app_id = req.app_id.as_deref().unwrap();
+                let mut cmd = Command::new("protontricks-launch");
+                cmd.arg("--no-term")
+                    .arg("--cwd-app")
+                    .arg("--appid")
+                    .arg(app_id)
+                    .arg(&agent_exe)
+                    .args(&agent_args)
+                    .env("SteamAppId", app_id)
+                    .env("SteamGameId", app_id)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd.spawn()
+                    .map_err(|e| format!("Failed to launch Managed Agent via protontricks-launch: {e}"))?
+            } else {
+                let (proton_bin, steam_root) = find_proton_binary().ok_or(
+                    "Could not find an installed Steam Proton runtime (e.g. Proton Experimental).",
+                )?;
+                let compat_data = req
+                    .compat_data_path
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        req.app_id.as_ref().map(|id| {
+                            steam_root
+                                .join("steamapps/compatdata")
+                                .join(id)
+                                .to_string_lossy()
+                                .to_string()
+                        })
+                    })
+                    .ok_or("Could not determine Steam Proton compatdata prefix for this game.")?;
+
+                let mut cmd = Command::new(&proton_bin);
+                cmd.arg("run")
+                    .arg(&agent_exe)
+                    .args(&agent_args)
+                    .env("STEAM_COMPAT_DATA_PATH", &compat_data)
+                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_root)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Some(ref app_id) = req.app_id {
+                    cmd.env("SteamAppId", app_id).env("SteamGameId", app_id);
+                }
+                if let Some(ref install_dir) = req.install_dir {
+                    if Path::new(install_dir).is_dir() {
+                        cmd.current_dir(install_dir);
+                    }
+                }
+                cmd.spawn()
+                    .map_err(|e| format!("Failed to launch Managed Agent inside Proton prefix: {e}"))?
+            }
         } else {
             let agent_bin = find_executable_recursive(&base.join("linux"), "agent", 3)
                 .ok_or("Native Linux Agent is not installed yet. Click '1-Click Install Hook Engine' first.")?;
@@ -1048,6 +1137,11 @@ impl ManagedAgentManager {
             guard.active_game = Some(req.game_title.clone());
             guard.active_script = Some(script_name.clone());
             guard.last_error = None;
+        }
+
+        // Brief wait if launching a fresh game window so Hyprland window matching can lock onto it
+        if !game_already_running && req.launch_steam_game.unwrap_or(false) {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
         }
 
         // Resolve the game's Hyprland window ID so screenshot capture auto-locks onto it
