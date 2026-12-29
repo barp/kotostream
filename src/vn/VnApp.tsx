@@ -65,8 +65,11 @@ import {
   startAudioCapture,
   startWindowDrag,
   stopAudioCapture,
+  syncOverlayBounds,
   type AudioCaptureStatus,
   type LaunchAgentResult,
+  type OverlayAnchor,
+  type OverlayStage,
   type TexthookerStatusPayload,
   type VnLineEventPayload,
 } from './tauri-bridge';
@@ -99,6 +102,7 @@ interface ActivePopoverState {
   token: Token;
   tokens: Token[];
   anchorRect: DOMRect;
+  anchorEl: HTMLElement;
   pinned: boolean;
   matches: DictionaryEntry[];
   selectedMatchIndex: number;
@@ -120,6 +124,9 @@ export const VnApp: React.FC = () => {
   const [morphemeMap, setMorphemeMap] = useState<Record<string, KuromojiMorpheme[]>>({});
 
   const [overlayMode, setOverlayModeState] = useState(false);
+  const [overlayAnchor, setOverlayAnchor] = useState<OverlayAnchor>('bottom');
+  const [overlayMatchedTarget, setOverlayMatchedTarget] = useState<string>('');
+  const [cardCreatorOpen, setCardCreatorOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -419,13 +426,62 @@ export const VnApp: React.FC = () => {
     setOverlayModeState(next);
     if (next) {
       setSidebarOpen(false);
+      setActiveView('reader');
     }
     try {
-      await setOverlayMode(next);
+      const rect = await setOverlayMode(next, {
+        windowId: vnConfigRef.current.screenshotWindowId,
+        anchor: overlayAnchor,
+        stage: 'compact',
+      });
+      if (next && rect) {
+        setOverlayMatchedTarget(rect.matchedTarget);
+        showToast(
+          `Overlay snapped to ${rect.matchedTarget} (${rect.width}×${rect.height} · ${overlayAnchor})`
+        );
+      }
     } catch (err) {
       showToast(`Overlay toggle error: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [overlayMode, showToast]);
+  }, [overlayMode, overlayAnchor, showToast]);
+
+  // Dynamically expand/shrink the Overlay window when Dictionary Popover or Card Creator opens/closes
+  const currentOverlayStage: OverlayStage =
+    cardCreatorOpen || settingsOpen || accountModalOpen || launcherModalOpen
+      ? 'modal'
+      : popover !== null || subtextPanel.open
+        ? 'popover'
+        : 'compact';
+
+  useEffect(() => {
+    if (!overlayMode || !isTauriRuntime()) return;
+    void syncOverlayBounds({
+      windowId: vnConfig.screenshotWindowId,
+      anchor: overlayAnchor,
+      stage: currentOverlayStage,
+    })
+      .then((rect) => {
+        if (rect) setOverlayMatchedTarget(rect.matchedTarget);
+      })
+      .catch(() => {});
+  }, [overlayMode, overlayAnchor, currentOverlayStage, vnConfig.screenshotWindowId]);
+
+  const handleResnapOverlay = useCallback(async () => {
+    if (!overlayMode) return;
+    try {
+      const rect = await syncOverlayBounds({
+        windowId: vnConfigRef.current.screenshotWindowId,
+        anchor: overlayAnchor,
+        stage: currentOverlayStage,
+      });
+      if (rect) {
+        setOverlayMatchedTarget(rect.matchedTarget);
+        showToast(`Snapped to ${rect.matchedTarget} (${rect.width}×${rect.height})`);
+      }
+    } catch (err) {
+      showToast(`Snap failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [overlayMode, overlayAnchor, currentOverlayStage, showToast]);
 
   const cycleFurigana = useCallback(async () => {
     const cur = settingsRef.current.overlay.furiganaMode;
@@ -567,6 +623,7 @@ export const VnApp: React.FC = () => {
         token,
         tokens,
         anchorRect,
+        anchorEl: el,
         pinned,
         matches: [],
         selectedMatchIndex: 0,
@@ -770,6 +827,7 @@ export const VnApp: React.FC = () => {
       };
 
       setPopover(null);
+      setCardCreatorOpen(true);
       cardCreatorRef.current?.open(draft);
     } finally {
       setMiningBusy(false);
@@ -1119,7 +1177,11 @@ export const VnApp: React.FC = () => {
 
   return (
     <div
-      className={`vn-shell ${overlayMode ? 'vn-shell-overlay' : 'vn-shell-reader'}`}
+      className={`vn-shell ${
+        overlayMode
+          ? `vn-shell-overlay vn-overlay-anchor-${overlayAnchor}`
+          : 'vn-shell-reader'
+      }`}
       onClick={() => setPopover(null)}
     >
       {/* Always-on real-time Convex BE sync (same backend as Chrome extension) */}
@@ -1130,14 +1192,10 @@ export const VnApp: React.FC = () => {
         onCardsSynced={handleCloudCardsSynced}
       />
 
-      {/* Floating / Top KotoStream Toolbar */}
+      {/* Reader Mode Header Toolbar (hidden in minimal cinema Overlay Mode) */}
+      {!overlayMode && (
       <header
         className={`vn-toolbar ${toolbarCollapsed ? 'vn-toolbar-collapsed' : ''}`}
-        onMouseDown={(e) => {
-          if (overlayMode && (e.target as HTMLElement).closest('[data-drag-handle]')) {
-            void startWindowDrag();
-          }
-        }}
       >
         <div className="vn-toolbar-left">
           <div className="vn-brand" data-drag-handle title="Drag window in Overlay mode">
@@ -1260,7 +1318,59 @@ export const VnApp: React.FC = () => {
               >
                 {activeView === 'cards' ? (
                   '← Back to VN'
-                ) : (
+                ) : overlayMode ? (
+            <section
+              className="vn-active-card vn-overlay-waiting"
+              style={{ backgroundColor: `rgba(10, 13, 22, ${vnConfig.overlayOpacity})` }}
+            >
+              <div
+                className="vn-active-meta vn-overlay-microbar"
+                onMouseDown={(e) => {
+                  if ((e.target as HTMLElement).closest('[data-drag-handle]')) {
+                    void startWindowDrag();
+                  }
+                }}
+              >
+                <div className="vn-active-meta-left">
+                  <span className="vn-drag-grip" data-drag-handle>
+                    ⋮⋮
+                  </span>
+                  <span className={`vn-dot ${wsDotClass}`} />
+                  <span className="vn-line-counter">
+                    Waiting for {vnConfig.gameTitle} lines…
+                  </span>
+                </div>
+                <div className="vn-active-controls">
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() =>
+                      setOverlayAnchor((a) => (a === 'bottom' ? 'top' : 'bottom'))
+                    }
+                  >
+                    {overlayAnchor === 'bottom' ? '⬆ Top' : '⬇ Bottom'}
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() => void handleResnapOverlay()}
+                  >
+                    Snap
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn vn-mini-btn-accent"
+                    onClick={() => void toggleOverlayMode()}
+                  >
+                    Reader
+                  </button>
+                </div>
+              </div>
+              <div className="vn-overlay-waiting-hint">
+                Advance dialogue in {vnConfig.gameTitle} — hover any word to look up &amp; mine.
+              </div>
+            </section>
+          ) : (
                   <>
                     Cards &amp; Vocab ({minedCards.length})
                     {unsentCardsCount > 0 && (
@@ -1302,6 +1412,7 @@ export const VnApp: React.FC = () => {
           </button>
         </div>
       </header>
+      )}
 
       {/* Main Workspace */}
       {!overlayMode && activeView === 'cards' ? (
@@ -1358,8 +1469,24 @@ export const VnApp: React.FC = () => {
                   : undefined
               }
             >
-              <div className="vn-active-meta">
+              <div
+                className={`vn-active-meta ${overlayMode ? 'vn-overlay-microbar' : ''}`}
+                onMouseDown={(e) => {
+                  if (overlayMode && (e.target as HTMLElement).closest('[data-drag-handle]')) {
+                    void startWindowDrag();
+                  }
+                }}
+              >
                 <div className="vn-active-meta-left">
+                  {overlayMode && (
+                    <span
+                      className="vn-drag-grip"
+                      data-drag-handle
+                      title="Drag overlay position"
+                    >
+                      ⋮⋮
+                    </span>
+                  )}
                   {activeLine.speaker && (
                     <span className="vn-speaker-badge">{activeLine.speaker}</span>
                   )}
@@ -1381,7 +1508,7 @@ export const VnApp: React.FC = () => {
                     onClick={() => setActiveLineId(lines[activeLineIndex - 1].id)}
                     title="Previous line (Alt+[)"
                   >
-                    ‹ Prev
+                    ‹
                   </button>
                   <button
                     type="button"
@@ -1390,7 +1517,7 @@ export const VnApp: React.FC = () => {
                     onClick={() => setActiveLineId(lines[activeLineIndex + 1].id)}
                     title="Next line (Alt+])"
                   >
-                    Next ›
+                    ›
                   </button>
                   <button
                     type="button"
@@ -1398,8 +1525,46 @@ export const VnApp: React.FC = () => {
                     onClick={() => void replayLineAudio(activeLine.id)}
                     title="Replay captured voice line (Alt+R)"
                   >
-                    🔊 Voice
+                    🔊
                   </button>
+                  {overlayMode && (
+                    <>
+                      <button
+                        type="button"
+                        className="vn-mini-btn"
+                        onClick={() => void cycleFurigana()}
+                        title="Cycle Furigana (Alt+F)"
+                      >
+                        振:{FURIGANA_LABELS[settings.overlay.furiganaMode]}
+                      </button>
+                      <button
+                        type="button"
+                        className="vn-mini-btn"
+                        onClick={() =>
+                          setOverlayAnchor((a) => (a === 'bottom' ? 'top' : 'bottom'))
+                        }
+                        title="Toggle Top / Bottom edge of VN window"
+                      >
+                        {overlayAnchor === 'bottom' ? '⬆ Top' : '⬇ Bottom'}
+                      </button>
+                      <button
+                        type="button"
+                        className="vn-mini-btn"
+                        onClick={() => void handleResnapOverlay()}
+                        title={`Re-snap overlay to ${overlayMatchedTarget || 'VN window'}`}
+                      >
+                        Snap
+                      </button>
+                      <button
+                        type="button"
+                        className="vn-mini-btn vn-mini-btn-accent"
+                        onClick={() => void toggleOverlayMode()}
+                        title="Return to full Reader & Cards view (Alt+O)"
+                      >
+                        Reader
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1421,6 +1586,58 @@ export const VnApp: React.FC = () => {
                     openTokenPopover(activeLine, activeTokens, tok, idx, el, pinned);
                   }}
                 />
+              </div>
+            </section>
+          ) : overlayMode ? (
+            <section
+              className="vn-active-card vn-overlay-waiting"
+              style={{ backgroundColor: `rgba(10, 13, 22, ${vnConfig.overlayOpacity})` }}
+            >
+              <div
+                className="vn-active-meta vn-overlay-microbar"
+                onMouseDown={(e) => {
+                  if ((e.target as HTMLElement).closest('[data-drag-handle]')) {
+                    void startWindowDrag();
+                  }
+                }}
+              >
+                <div className="vn-active-meta-left">
+                  <span className="vn-drag-grip" data-drag-handle>
+                    ⋮⋮
+                  </span>
+                  <span className={`vn-dot ${wsDotClass}`} />
+                  <span className="vn-line-counter">
+                    Waiting for {vnConfig.gameTitle} lines…
+                  </span>
+                </div>
+                <div className="vn-active-controls">
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() =>
+                      setOverlayAnchor((a) => (a === 'bottom' ? 'top' : 'bottom'))
+                    }
+                  >
+                    {overlayAnchor === 'bottom' ? '⬆ Top' : '⬇ Bottom'}
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() => void handleResnapOverlay()}
+                  >
+                    Snap
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn vn-mini-btn-accent"
+                    onClick={() => void toggleOverlayMode()}
+                  >
+                    Reader
+                  </button>
+                </div>
+              </div>
+              <div className="vn-overlay-waiting-hint">
+                Advance dialogue in {vnConfig.gameTitle} — hover any word to look up &amp; mine.
               </div>
             </section>
           ) : (
@@ -1601,7 +1818,59 @@ export const VnApp: React.FC = () => {
                 <div className="vn-pop-empty">
                   {lines.length === 0 ? 'Waiting for lines…' : 'No matching lines.'}
                 </div>
-              ) : (
+              ) : overlayMode ? (
+            <section
+              className="vn-active-card vn-overlay-waiting"
+              style={{ backgroundColor: `rgba(10, 13, 22, ${vnConfig.overlayOpacity})` }}
+            >
+              <div
+                className="vn-active-meta vn-overlay-microbar"
+                onMouseDown={(e) => {
+                  if ((e.target as HTMLElement).closest('[data-drag-handle]')) {
+                    void startWindowDrag();
+                  }
+                }}
+              >
+                <div className="vn-active-meta-left">
+                  <span className="vn-drag-grip" data-drag-handle>
+                    ⋮⋮
+                  </span>
+                  <span className={`vn-dot ${wsDotClass}`} />
+                  <span className="vn-line-counter">
+                    Waiting for {vnConfig.gameTitle} lines…
+                  </span>
+                </div>
+                <div className="vn-active-controls">
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() =>
+                      setOverlayAnchor((a) => (a === 'bottom' ? 'top' : 'bottom'))
+                    }
+                  >
+                    {overlayAnchor === 'bottom' ? '⬆ Top' : '⬇ Bottom'}
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn"
+                    onClick={() => void handleResnapOverlay()}
+                  >
+                    Snap
+                  </button>
+                  <button
+                    type="button"
+                    className="vn-mini-btn vn-mini-btn-accent"
+                    onClick={() => void toggleOverlayMode()}
+                  >
+                    Reader
+                  </button>
+                </div>
+              </div>
+              <div className="vn-overlay-waiting-hint">
+                Advance dialogue in {vnConfig.gameTitle} — hover any word to look up &amp; mine.
+              </div>
+            </section>
+          ) : (
                 filteredBacklog.map((line) => {
                   const toks = getTokensForLine(line.text);
                   const diff = analyzeCueDifficulty(toks);
@@ -1658,6 +1927,8 @@ export const VnApp: React.FC = () => {
       {popover && (
         <DictionaryPopover
           anchorRect={popover.anchorRect}
+          anchorEl={popover.anchorEl}
+          preferBelow={overlayMode && overlayAnchor === 'top'}
           token={popover.token}
           matches={popover.matches}
           selectedMatchIndex={popover.selectedMatchIndex}
@@ -1709,6 +1980,7 @@ export const VnApp: React.FC = () => {
         captureScreenshot={captureGameShot}
         commitDraft={handleCommitCardDraft}
         showToast={showToast}
+        onClose={() => setCardCreatorOpen(false)}
       />
 
       {/* Settings Modal */}

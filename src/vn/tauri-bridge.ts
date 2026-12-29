@@ -155,9 +155,41 @@ export async function listenTauriEvent<T>(
   return tauri.event.listen<T>(eventName, (ev) => handler(ev.payload));
 }
 
-export async function setOverlayMode(overlay: boolean): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke('set_overlay_mode', { overlay });
+export type OverlayAnchor = 'bottom' | 'top';
+export type OverlayStage = 'compact' | 'popover' | 'modal';
+
+export interface OverlayRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  matchedTarget: string;
+}
+
+export async function setOverlayMode(
+  overlay: boolean,
+  opts?: { windowId?: string; anchor?: OverlayAnchor; stage?: OverlayStage }
+): Promise<OverlayRect | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<OverlayRect | null>('set_overlay_mode', {
+    overlay,
+    windowId: opts?.windowId ?? null,
+    anchor: opts?.anchor ?? 'bottom',
+    stage: opts?.stage ?? 'compact',
+  });
+}
+
+export async function syncOverlayBounds(opts: {
+  windowId?: string;
+  anchor?: OverlayAnchor;
+  stage?: OverlayStage;
+}): Promise<OverlayRect | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<OverlayRect>('sync_overlay_bounds', {
+    windowId: opts.windowId ?? null,
+    anchor: opts.anchor ?? 'bottom',
+    stage: opts.stage ?? 'compact',
+  });
 }
 
 export async function setClickThrough(ignore: boolean): Promise<void> {

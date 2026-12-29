@@ -36,9 +36,58 @@ body.vn-overlay-root #root {
 .vn-shell-overlay {
   background: transparent !important;
   background-image: none !important;
-  padding: 8px 12px 12px;
+  padding: 6px 8px;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 6px;
+}
+
+.vn-shell-overlay.vn-overlay-anchor-top {
+  justify-content: flex-start;
+}
+
+.vn-shell-overlay .vn-active-card {
+  padding: 10px 18px 14px;
+  border-radius: 14px;
+  gap: 6px;
+  backdrop-filter: none;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.vn-shell-overlay .vn-active-text {
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.95);
+  line-height: 1.85;
+  text-align: center;
+}
+
+.vn-overlay-microbar {
+  opacity: 0.32;
+  transition: opacity 0.16s ease;
+}
+
+.vn-shell-overlay .vn-active-card:hover .vn-overlay-microbar,
+.vn-overlay-waiting .vn-overlay-microbar {
+  opacity: 1;
+}
+
+.vn-drag-grip {
+  cursor: grab;
+  color: var(--ks-text-muted);
+  font-size: 13px;
+  padding: 0 4px;
+  user-select: none;
+}
+
+.vn-mini-btn-accent {
+  background: var(--ks-accent-soft);
+  border-color: var(--ks-border-accent);
+  color: var(--ks-accent-light);
+}
+
+.vn-overlay-waiting-hint {
+  font-size: 13px;
+  color: var(--ks-text-muted);
+  text-align: center;
+  padding: 4px 0 6px;
 }
 
 /* ── Toolbar ───────────────────────────────────────────────────────────────── */

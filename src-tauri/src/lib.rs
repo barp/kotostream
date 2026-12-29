@@ -1,6 +1,7 @@
 mod agent;
 mod audio;
 mod net;
+mod overlay;
 mod screenshot;
 mod texthooker;
 
@@ -10,6 +11,7 @@ use agent::{
 };
 use audio::{AudioCaptureManager, AudioCaptureStatus, AudioSourceInfo, ExtractedAudioClip};
 use net::{perform_http_fetch, HttpFetchRequest, HttpFetchResponse};
+use overlay::{OverlayAnchor, OverlayManager, OverlayRect, OverlayStage};
 use screenshot::{capture_window_screenshot, list_windows, ScreenshotResult, WindowInfo};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use texthooker::TexthookerManager;
@@ -18,20 +20,46 @@ struct AppState {
     audio: AudioCaptureManager,
     texthooker: TexthookerManager,
     agent: ManagedAgentManager,
+    overlay: OverlayManager,
 }
 
 #[tauri::command]
-fn set_overlay_mode(window: WebviewWindow, overlay: bool) -> Result<(), String> {
-    window
-        .set_decorations(!overlay)
-        .map_err(|e| format!("Failed to update decorations: {e}"))?;
-    window
-        .set_always_on_top(overlay)
-        .map_err(|e| format!("Failed to update always-on-top: {e}"))?;
-    if !overlay {
-        let _ = window.set_ignore_cursor_events(false);
+fn set_overlay_mode(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    overlay: bool,
+    window_id: Option<String>,
+    anchor: Option<OverlayAnchor>,
+    stage: Option<OverlayStage>,
+) -> Result<Option<OverlayRect>, String> {
+    if overlay {
+        let rect = state.overlay.enter_overlay(
+            &window,
+            window_id.as_deref(),
+            anchor.unwrap_or(OverlayAnchor::Bottom),
+            stage.unwrap_or(OverlayStage::Compact),
+        )?;
+        Ok(Some(rect))
+    } else {
+        state.overlay.exit_overlay(&window)?;
+        Ok(None)
     }
-    Ok(())
+}
+
+#[tauri::command]
+fn sync_overlay_bounds(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    window_id: Option<String>,
+    anchor: Option<OverlayAnchor>,
+    stage: Option<OverlayStage>,
+) -> Result<OverlayRect, String> {
+    state.overlay.sync_bounds(
+        &window,
+        window_id.as_deref(),
+        anchor.unwrap_or(OverlayAnchor::Bottom),
+        stage.unwrap_or(OverlayStage::Compact),
+    )
 }
 
 #[tauri::command]
@@ -171,9 +199,11 @@ pub fn run() {
             audio: AudioCaptureManager::new(),
             texthooker: TexthookerManager::new(),
             agent: ManagedAgentManager::new(),
+            overlay: OverlayManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             set_overlay_mode,
+            sync_overlay_bounds,
             set_click_through,
             start_window_drag,
             connect_texthooker,

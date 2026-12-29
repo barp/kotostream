@@ -18,6 +18,8 @@ const STATUS_OPTIONS: Array<{ value: WordStatus; label: string }> = [
 
 interface DictionaryPopoverProps {
   anchorRect: DOMRect;
+  anchorEl?: HTMLElement | null;
+  preferBelow?: boolean;
   token: Token;
   matches: DictionaryEntry[];
   selectedMatchIndex: number;
@@ -43,6 +45,8 @@ interface DictionaryPopoverProps {
 
 export const DictionaryPopover: React.FC<DictionaryPopoverProps> = ({
   anchorRect,
+  anchorEl,
+  preferBelow = false,
   token,
   matches,
   selectedMatchIndex,
@@ -68,31 +72,50 @@ export const DictionaryPopover: React.FC<DictionaryPopoverProps> = ({
   const popRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number }>({
     left: Math.max(12, anchorRect.left),
-    top: Math.max(12, anchorRect.top - 260),
+    top: Math.max(12, preferBelow ? anchorRect.bottom + 10 : anchorRect.top - 260),
   });
+  const [resizeTick, setResizeTick] = useState(0);
+
+  useEffect(() => {
+    const onResize = () => setResizeTick((t) => t + 1);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   useLayoutEffect(() => {
     const el = popRef.current;
     if (!el) return;
+    const liveAnchor =
+      anchorEl && anchorEl.isConnected ? anchorEl.getBoundingClientRect() : anchorRect;
     const rect = el.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const margin = 12;
+    const margin = 10;
 
-    let left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
+    let left = liveAnchor.left + liveAnchor.width / 2 - rect.width / 2;
     left = Math.max(margin, Math.min(left, vw - rect.width - margin));
 
-    // Prefer above the token (matching KotoStream overlay), flip below if tight at top
-    let top = anchorRect.top - rect.height - 10;
-    if (top < margin) {
-      top = anchorRect.bottom + 10;
+    let top: number;
+    if (preferBelow) {
+      top = liveAnchor.bottom + 10;
+      if (top + rect.height > vh - margin) {
+        top = liveAnchor.top - rect.height - 10;
+      }
+    } else {
+      top = liveAnchor.top - rect.height - 10;
+      if (top < margin) {
+        top = liveAnchor.bottom + 10;
+      }
     }
     if (top + rect.height > vh - margin) {
       top = Math.max(margin, vh - rect.height - margin);
     }
+    if (top < margin) {
+      top = margin;
+    }
 
     setCoords({ left, top });
-  }, [anchorRect, matches.length, loading, glossMode, monolingualGloss, flashback]);
+  }, [anchorRect, anchorEl, preferBelow, resizeTick, matches.length, loading, glossMode, monolingualGloss, flashback]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
