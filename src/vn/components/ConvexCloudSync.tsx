@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { ConvexProviderWithAuth, ConvexReactClient, useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
-import type { VocabEntry } from '../../types';
+import type { MinedCard, VocabEntry } from '../../types';
 import { fetchCloudVocabDelta } from '../../core/cloud-vocab';
 import {
   getConvexUrl,
@@ -10,7 +10,7 @@ import {
   type StoredConvexAuth,
 } from '../../core/convex-auth';
 import { idbBulkPutVocab } from '../../core/idb-store';
-import { getVocabMap } from '../../core/storage';
+import { getMinedCards, getVocabMap } from '../../core/storage';
 
 export interface CloudConnectionStatus {
   state: 'unconfigured' | 'signed_out' | 'connecting' | 'connected';
@@ -25,6 +25,7 @@ interface ConvexCloudSyncProps {
   auth: StoredConvexAuth | null;
   onStatusChange: (status: CloudConnectionStatus) => void;
   onVocabSynced: (vocabMap: Record<string, VocabEntry>, deltaOnly?: VocabEntry[]) => void;
+  onCardsSynced?: (cards: MinedCard[]) => void;
 }
 
 const LiveCloudWatcher: React.FC<{
@@ -32,7 +33,8 @@ const LiveCloudWatcher: React.FC<{
   convexUrl: string;
   onStatusChange: (status: CloudConnectionStatus) => void;
   onVocabSynced: (vocabMap: Record<string, VocabEntry>, deltaOnly?: VocabEntry[]) => void;
-}> = ({ auth, convexUrl, onStatusChange, onVocabSynced }) => {
+  onCardsSynced?: (cards: MinedCard[]) => void;
+}> = ({ auth, convexUrl, onStatusChange, onVocabSynced, onCardsSynced }) => {
   const me = useQuery(api.account.getMe, {});
   const vocabStats = useQuery(api.vocab.getStats, {});
   const cardsCount = useQuery(api.cards.count, {});
@@ -40,6 +42,7 @@ const LiveCloudWatcher: React.FC<{
   const initializedRef = useRef(false);
   const watermarkRef = useRef(0);
   const lastStatsSigRef = useRef('');
+  const lastCardsCountRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (me) {
@@ -103,6 +106,24 @@ const LiveCloudWatcher: React.FC<{
     };
   }, [vocabStats, onVocabSynced]);
 
+  // Real-time mined cards sync whenever Convex cards count changes (e.g. mined in Chrome or VN)
+  useEffect(() => {
+    if (typeof cardsCount !== 'number' || !onCardsSynced) return;
+    if (lastCardsCountRef.current === cardsCount) return;
+    lastCardsCountRef.current = cardsCount;
+
+    let cancelled = false;
+    void getMinedCards(true)
+      .then((cards) => {
+        if (!cancelled) onCardsSynced(cards);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cardsCount, onCardsSynced]);
+
   return null;
 };
 
@@ -114,6 +135,7 @@ export const ConvexCloudSync: React.FC<ConvexCloudSyncProps> = ({
   auth,
   onStatusChange,
   onVocabSynced,
+  onCardsSynced,
 }) => {
   const configured = isConvexConfigured();
   const convexUrl = getConvexUrl();
@@ -162,6 +184,7 @@ export const ConvexCloudSync: React.FC<ConvexCloudSyncProps> = ({
         convexUrl={convexUrl}
         onStatusChange={onStatusChange}
         onVocabSynced={onVocabSynced}
+        onCardsSynced={onCardsSynced}
       />
     </ConvexProviderWithAuth>
   );

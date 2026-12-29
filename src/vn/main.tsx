@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import '../styles/tokens.css';
+import '../dashboard/dashboard.css';
 import '../content/overlay/overlay.css';
 import './vn.css';
 import { VnApp } from './VnApp';

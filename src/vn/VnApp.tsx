@@ -5,6 +5,7 @@ import {
   type DictionaryEntry,
   type FlashbackMemory,
   type FuriganaMode,
+  type MinedCard,
   type MonolingualGloss,
   type ScreenshotFormat,
   type SubtextAnalysis,
@@ -17,6 +18,7 @@ import { ghostMineCardToAnki } from '../core/anki-sync';
 import { getStoredConvexAuth, type StoredConvexAuth } from '../core/convex-auth';
 import { idbSaveFlashback } from '../core/idb-store';
 import { AccountSection } from '../dashboard/components/AccountSection';
+import { VocabTab } from '../dashboard/components/VocabTab';
 import {
   ConvexCloudSync,
   type CloudConnectionStatus,
@@ -26,6 +28,7 @@ import { buildTokensFromMorphemes, type KuromojiMorpheme } from '../core/mecab-t
 import { analyzeCueDifficulty } from '../core/mwe';
 import {
   addMinedCard,
+  getMinedCards,
   getSettings,
   getVocabMap,
   markCardSentToAnki,
@@ -110,6 +113,8 @@ export const VnApp: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [vnConfig, setVnConfig] = useState<VnClientConfig>(DEFAULT_VN_CONFIG);
   const [vocabMap, setVocabMap] = useState<Record<string, VocabEntry>>({});
+  const [minedCards, setMinedCards] = useState<MinedCard[]>([]);
+  const [activeView, setActiveView] = useState<'reader' | 'cards'>('reader');
   const [lines, setLines] = useState<VnLineEntry[]>([]);
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [morphemeMap, setMorphemeMap] = useState<Record<string, KuromojiMorpheme[]>>({});
@@ -183,8 +188,16 @@ export const VnApp: React.FC = () => {
   }, []);
 
   const reloadVocab = useCallback(async () => {
-    const map = await getVocabMap(true);
+    const [map, cards] = await Promise.all([
+      getVocabMap(true),
+      getMinedCards(true).catch(() => [] as MinedCard[]),
+    ]);
     setVocabMap(map);
+    setMinedCards((prev) => {
+      // Preserve any offline local_* cards alongside cloud cards
+      const localOnly = prev.filter((c) => c.id.startsWith('local_'));
+      return [...localOnly, ...cards];
+    });
   }, []);
 
   const ensureMorphemes = useCallback(async (text: string) => {
@@ -328,17 +341,19 @@ export const VnApp: React.FC = () => {
     let cancelled = false;
 
     const boot = async () => {
-      const [loadedSettings, loadedVn, loadedVocab, loadedAuth] = await Promise.all([
+      const [loadedSettings, loadedVn, loadedVocab, loadedAuth, loadedCards] = await Promise.all([
         getSettings(),
         getVnConfig(),
         getVocabMap(),
         getStoredConvexAuth(),
+        getMinedCards().catch(() => [] as MinedCard[]),
       ]);
       if (cancelled) return;
       setSettings(loadedSettings);
       setVnConfig(loadedVn);
       setVocabMap(loadedVocab);
       setCloudAuth(loadedAuth);
+      setMinedCards(loadedCards);
 
       // Warm up Kuromoji MeCab dictionary asynchronously
       void ensureMorphemes('魔法使いの夜');
@@ -804,8 +819,15 @@ export const VnApp: React.FC = () => {
       if (settingsRef.current.anki.enabled) {
         const noteId = await exportCardToAnki(saved, settingsRef.current.anki);
         await markCardSentToAnki(saved.id, noteId).catch(() => {});
+        const exportedCard: MinedCard = {
+          ...saved,
+          ankiNoteId: noteId,
+          ankiSentAt: Date.now(),
+        };
+        setMinedCards((prev) => [exportedCard, ...prev.filter((c) => c.id !== exportedCard.id)]);
         showToast(`Sent「${saved.word}」to Anki (#${noteId})`);
       } else {
+        setMinedCards((prev) => [saved, ...prev.filter((c) => c.id !== saved.id)]);
         showToast(`Saved「${saved.word}」 (enable AnkiConnect in Settings to auto-export)`);
       }
     },
@@ -869,6 +891,10 @@ export const VnApp: React.FC = () => {
       if (res.noteId) {
         await markCardSentToAnki(saved.id, res.noteId).catch(() => {});
       }
+      const recordedCard: MinedCard = res.noteId
+        ? { ...saved, ankiNoteId: res.noteId, ankiSentAt: Date.now() }
+        : saved;
+      setMinedCards((prev) => [recordedCard, ...prev.filter((c) => c.id !== recordedCard.id)]);
       const updatedVocab = await setWordStatus(word, 'learning', { reading, meaning });
       setVocabMap((prev) => ({ ...prev, [word]: updatedVocab }));
       setPopover(null);
@@ -1049,6 +1075,27 @@ export const VnApp: React.FC = () => {
     []
   );
 
+  const handleCloudCardsSynced = useCallback((cloudCards: MinedCard[]) => {
+    setMinedCards((prev) => {
+      const localOnly = prev.filter((c) => c.id.startsWith('local_'));
+      return [...localOnly, ...cloudCards];
+    });
+  }, []);
+
+  const unsentCardsCount = useMemo(
+    () => minedCards.filter((c) => !c.ankiNoteId && !c.ankiSentAt).length,
+    [minedCards]
+  );
+
+  const openCardsView = useCallback(async () => {
+    if (overlayMode) {
+      setOverlayModeState(false);
+      await setOverlayMode(false).catch(() => {});
+    }
+    setActiveView('cards');
+    void reloadVocab();
+  }, [overlayMode, reloadVocab]);
+
   const cloudDotClass =
     cloudStatus.state === 'connected'
       ? 'dot-ok'
@@ -1080,6 +1127,7 @@ export const VnApp: React.FC = () => {
         auth={cloudAuth}
         onStatusChange={setCloudStatus}
         onVocabSynced={handleCloudVocabSynced}
+        onCardsSynced={handleCloudCardsSynced}
       />
 
       {/* Floating / Top KotoStream Toolbar */}
@@ -1200,6 +1248,32 @@ export const VnApp: React.FC = () => {
 
               <button
                 type="button"
+                className={`vn-tool-btn ${activeView === 'cards' ? 'active' : ''}`}
+                onClick={() => {
+                  if (activeView === 'cards') {
+                    setActiveView('reader');
+                  } else {
+                    void openCardsView();
+                  }
+                }}
+                title="View mined cards, Anki sync status & tracked vocabulary"
+              >
+                {activeView === 'cards' ? (
+                  '← Back to VN'
+                ) : (
+                  <>
+                    Cards &amp; Vocab ({minedCards.length})
+                    {unsentCardsCount > 0 && (
+                      <span className="vn-unsent-badge" title={`${unsentCardsCount} unsent to Anki`}>
+                        {unsentCardsCount} unsent
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
                 className="vn-tool-btn"
                 onClick={() => setLauncherModalOpen(true)}
                 title="1-Click Play & Auto-Hook Games"
@@ -1230,7 +1304,46 @@ export const VnApp: React.FC = () => {
       </header>
 
       {/* Main Workspace */}
-      <div className="vn-workspace">
+      {!overlayMode && activeView === 'cards' ? (
+        <div className="vn-dashboard-scroll">
+          <div className="vn-dashboard-inner">
+            <div className="vn-dashboard-bar">
+              <div>
+                <h2>Mined Cards &amp; Vocabulary</h2>
+                <p>
+                  Synced with the exact same KotoStream Cloud backend as your Chrome extension —
+                  review screenshots, replay 48 kHz voice clips, and send cards to AnkiConnect.
+                </p>
+              </div>
+              <div className="vn-dashboard-bar-actions">
+                <button
+                  type="button"
+                  className="vn-btn vn-btn-secondary"
+                  onClick={() => void reloadVocab()}
+                >
+                  Refresh from Cloud
+                </button>
+                <button
+                  type="button"
+                  className="vn-btn vn-btn-primary"
+                  onClick={() => setActiveView('reader')}
+                >
+                  ← Back to {vnConfig.gameTitle}
+                </button>
+              </div>
+            </div>
+
+            <VocabTab
+              settings={settings}
+              cards={minedCards}
+              vocabMap={vocabMap}
+              onReload={reloadVocab}
+              onNotice={(_type, text) => showToast(text)}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="vn-workspace">
         <main className="vn-stage">
           {activeLine ? (
             <section
@@ -1539,6 +1652,7 @@ export const VnApp: React.FC = () => {
           </aside>
         )}
       </div>
+      )}
 
       {/* KotoStream Dictionary Popover */}
       {popover && (
