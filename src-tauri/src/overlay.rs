@@ -104,7 +104,7 @@ impl OverlayManager {
         };
 
         if let Some(self_hypr) = find_self_hypr_client() {
-            // Re-enable normal compositor blur/shadow/border on exit
+            // Re-enable normal compositor blur/shadow/border/hyprbar on exit
             set_hypr_overlay_props(&self_hypr.address, false);
 
             let unpin = self_hypr.pinned && !was_pinned.unwrap_or(false);
@@ -115,6 +115,7 @@ impl OverlayManager {
                 self_hypr.address
             )];
             lua_lines.push("if not w then return end".to_string());
+            lua_lines.push("hl.dispatch(hl.dsp.window.tag({ tag = \"-pip\", window = w }))".to_string());
             if unpin {
                 lua_lines.push("hl.dispatch(hl.dsp.window.pin({ window = w }))".to_string());
             }
@@ -167,7 +168,7 @@ impl OverlayManager {
         let rect = compute_overlay_rect(&target, anchor, stage);
 
         if let Some(self_hypr) = find_self_hypr_client() {
-            // Disable Hyprland compositor blur, shadow, and border on the transparent overlay!
+            // Disable Hyprland compositor blur, shadow, border, animations, and hyprbars titlebar
             set_hypr_overlay_props(&self_hypr.address, true);
 
             let mut lua_lines: Vec<String> = vec![format!(
@@ -175,6 +176,7 @@ impl OverlayManager {
                 self_hypr.address
             )];
             lua_lines.push("if not w then return end".to_string());
+            lua_lines.push("hl.dispatch(hl.dsp.window.tag({ tag = \"+pip\", window = w }))".to_string());
 
             if ensure_float_pin {
                 if !self_hypr.floating {
@@ -226,24 +228,34 @@ impl OverlayManager {
     }
 }
 
-/// Disables/restores Hyprland compositor blur, drop shadow, and border on the overlay window
-/// so empty transparent pixels stay 100% crystal-clear over the VN artwork.
+/// Disables/restores Hyprland compositor blur, drop shadow, animations, border, and hyprbars
+/// on the overlay window so empty transparent pixels stay 100% crystal-clear over VN artwork.
 fn set_hypr_overlay_props(address: &str, overlay_active: bool) {
     let addr = format!("address:{address}");
-    let (no_blur, no_shadow, border_size) = if overlay_active {
-        ("1", "1", "0")
+    let (bool_val, border_size) = if overlay_active {
+        ("true", "0")
     } else {
-        ("0", "0", "2")
+        ("false", "2")
     };
-    let _ = Command::new("hyprctl")
-        .args(["setprop", &addr, "no_blur", no_blur])
-        .output();
-    let _ = Command::new("hyprctl")
-        .args(["setprop", &addr, "no_shadow", no_shadow])
-        .output();
+    for prop in ["no_blur", "no_shadow", "no_anim"] {
+        let _ = Command::new("hyprctl")
+            .args(["setprop", &addr, prop, bool_val])
+            .output();
+    }
     let _ = Command::new("hyprctl")
         .args(["setprop", &addr, "border_size", border_size])
         .output();
+    // Apply hyprbars:no_bar + no_blur via Hyprland 0.57 Lua set_prop/window_rule too
+    let lua = if overlay_active {
+        format!(
+            "local w = hl.get_window(\"{addr}\"); if w then hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_blur\", value = true, window = w }})); hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_shadow\", value = true, window = w }})); hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_anim\", value = true, window = w }})); hl.dispatch(hl.dsp.window.set_prop({{ prop = \"border_size\", value = 0, window = w }})) end"
+        )
+    } else {
+        format!(
+            "local w = hl.get_window(\"{addr}\"); if w then hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_blur\", value = false, window = w }})); hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_shadow\", value = false, window = w }})); hl.dispatch(hl.dsp.window.set_prop({{ prop = \"no_anim\", value = false, window = w }})) end"
+        )
+    };
+    let _ = run_hyprctl_eval(&lua);
 }
 
 /// Computes a sleek, non-intrusive subtitle overlay strip matched to the target VN window.
@@ -366,6 +378,8 @@ fn resolve_target_rect(target_window_id: Option<&str>) -> WindowInfo {
         y: c.at[1],
         width: c.size[0],
         height: c.size[1],
+        workspace_id: None,
+        pinned: c.pinned,
     };
 
     // 1. Exact selected screenshot/game window ID
@@ -415,6 +429,8 @@ fn resolve_target_rect(target_window_id: Option<&str>) -> WindowInfo {
                         y: mon.y,
                         width: mon.width,
                         height: mon.height,
+                        workspace_id: None,
+                        pinned: false,
                     };
                 }
             }
@@ -429,6 +445,8 @@ fn resolve_target_rect(target_window_id: Option<&str>) -> WindowInfo {
         y: 0,
         width: 1920,
         height: 1080,
+        workspace_id: None,
+        pinned: false,
     }
 }
 
@@ -471,6 +489,8 @@ mod tests {
             y: 180,
             width: 1920,
             height: 1080,
+            workspace_id: Some(2),
+            pinned: false,
         };
 
         let compact = compute_overlay_rect(&vn, OverlayAnchor::Bottom, OverlayStage::Compact);

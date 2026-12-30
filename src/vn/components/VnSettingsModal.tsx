@@ -20,13 +20,11 @@ import { deleteYomitanDict, importYomitanZip, listYomitanDicts } from '../../cor
 import {
   captureVnScreenshot,
   getAudioSources,
-  getWindowCaptureStatus,
+  getOpenWindows,
   isTauriRuntime,
-  startWindowCapture,
-  stopWindowCapture,
   type AudioCaptureStatus,
   type AudioSourceInfo,
-  type WindowCaptureStatus,
+  type WindowInfo,
 } from '../tauri-bridge';
 import { saveVnConfig, type VnClientConfig } from '../vn-services';
 
@@ -68,12 +66,7 @@ export const VnSettingsModal: React.FC<VnSettingsModalProps> = ({
   const [draftVn, setDraftVn] = useState<VnClientConfig>(vnConfig);
 
   const [audioSources, setAudioSources] = useState<AudioSourceInfo[]>([]);
-  const [captureStatus, setCaptureStatus] = useState<WindowCaptureStatus>({
-    active: false,
-    nodeId: null,
-    gameTitle: null,
-    hasRestoreToken: false,
-  });
+  const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [testShotUrl, setTestShotUrl] = useState<string>('');
   const [testShotMeta, setTestShotMeta] = useState<string>('');
 
@@ -94,7 +87,7 @@ export const VnSettingsModal: React.FC<VnSettingsModalProps> = ({
     void listYomitanDicts().then(setYomitanDicts).catch(() => {});
     if (tauri) {
       void getAudioSources().then(setAudioSources).catch(() => {});
-      void getWindowCaptureStatus(vnConfig.gameTitle).then(setCaptureStatus).catch(() => {});
+      void getOpenWindows().then(setWindows).catch(() => {});
     }
   }, [open, settings, vnConfig, tauri]);
 
@@ -152,30 +145,15 @@ export const VnSettingsModal: React.FC<VnSettingsModalProps> = ({
     }
   };
 
-  const handlePickCaptureWindow = async () => {
-    try {
-      const next = await startWindowCapture(draftVn.gameTitle, true);
-      setCaptureStatus(next);
-      onToast(`Connected PipeWire game window capture (Node #${next.nodeId})`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleStopCaptureWindow = async () => {
-    await stopWindowCapture();
-    setCaptureStatus(await getWindowCaptureStatus(draftVn.gameTitle));
-    onToast('Stopped game window capture stream');
-  };
-
   const handleTestScreenshot = async () => {
     try {
       const shot = await captureVnScreenshot(
+        draftVn.screenshotWindowId,
         draftVn.gameTitle,
+        undefined,
         draftSettings.anki.screenshotMaxHeight,
         draftSettings.anki.screenshotFormat
       );
-      setCaptureStatus(await getWindowCaptureStatus(draftVn.gameTitle));
       setTestShotUrl(shot.dataUrl);
       setTestShotMeta(shot.meta);
     } catch (err) {
@@ -375,24 +353,29 @@ export const VnSettingsModal: React.FC<VnSettingsModalProps> = ({
               </div>
 
               <div className="vn-field">
-                <label>
-                  Game Window Screenshot Capture (Generic Linux XDG Portal + PipeWire) —{' '}
-                  <strong>
-                    {captureStatus.active
-                      ? `Connected (Node #${captureStatus.nodeId})`
-                      : captureStatus.hasRestoreToken
-                        ? 'Saved token ready (auto-connects)'
-                        : 'Auto-connects on game launch or first mine'}
-                  </strong>
-                </label>
+                <label>Game Window Screenshot Target (Auto-Detects Novel · Hides Overlay)</label>
                 <div className="vn-row-inline">
+                  <select
+                    value={draftVn.screenshotWindowId}
+                    onChange={(e) =>
+                      setDraftVn({ ...draftVn, screenshotWindowId: e.target.value })
+                    }
+                  >
+                    <option value="auto">Auto-Detect Visual Novel Window (Recommended)</option>
+                    {windows.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.title} ({w.width}×{w.height})
+                      </option>
+                    ))}
+                    <option value="monitor_full">Full Screen (Entire Monitor)</option>
+                  </select>
                   <button
                     type="button"
-                    className="vn-btn vn-btn-secondary"
+                    className="vn-btn vn-btn-ghost"
                     disabled={!tauri}
-                    onClick={handlePickCaptureWindow}
+                    onClick={() => void getOpenWindows().then(setWindows)}
                   >
-                    {captureStatus.active ? 'Switch Game Window' : 'Select Game Window'}
+                    Refresh
                   </button>
                   <button
                     type="button"
@@ -402,19 +385,6 @@ export const VnSettingsModal: React.FC<VnSettingsModalProps> = ({
                   >
                     Test Shot
                   </button>
-                  {captureStatus.active && (
-                    <button
-                      type="button"
-                      className="vn-btn vn-btn-ghost"
-                      onClick={handleStopCaptureWindow}
-                    >
-                      Disconnect
-                    </button>
-                  )}
-                </div>
-                <div className="vn-info-note">
-                  Captures only the visual novel&apos;s own framebuffer directly via PipeWire—your
-                  KotoStream overlay and mouse cursor never appear in screenshots.
                 </div>
                 {testShotUrl && (
                   <div className="vn-shot-preview">

@@ -288,11 +288,13 @@ export class CardCreatorModal {
       }
       if (transStatus) {
         const label =
-          providerUsed === 'openrouter'
-            ? 'Auto-translated (OpenRouter AI)'
-            : providerUsed === 'google_free'
-              ? 'Auto-translated (Google Translate)'
-              : 'Auto-translated';
+          providerUsed === 'convex' || providerUsed === 'kotostream_cloud'
+            ? 'Auto-translated (KotoStream Cloud AI)'
+            : providerUsed === 'openrouter'
+              ? 'Auto-translated (OpenRouter AI)'
+              : providerUsed === 'google_free'
+                ? 'Auto-translated (Google Translate)'
+                : 'Auto-translated';
         transStatus.textContent = translation ? label : providerUsed === 'off' ? '' : 'Unavailable';
       }
     } else if (transStatus) {

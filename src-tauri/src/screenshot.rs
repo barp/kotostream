@@ -1,13 +1,6 @@
-use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-use ashpd::desktop::{PersistMode, Session};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +12,8 @@ pub struct WindowInfo {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub workspace_id: Option<i64>,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,329 +24,422 @@ pub struct ScreenshotResult {
     pub meta: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowCaptureStatus {
-    pub active: bool,
-    pub node_id: Option<u32>,
-    pub game_title: Option<String>,
-    pub has_restore_token: bool,
+fn is_excluded_helper_window(class_name: &str, title: &str) -> bool {
+    let cls = class_name.to_lowercase();
+    let ttl = title.to_lowercase();
+    cls == "kotostream-vn"
+        || ttl.starts_with("kotostream vn")
+        || cls == "agent.exe"
+        || cls == "agent"
+        || ttl == "agent"
 }
 
-struct ActivePortalSession {
-    // Kept alive so the compositor keeps the PipeWire video node running
-    _proxy: Screencast<'static>,
-    _session: Session<'static, Screencast<'static>>,
-    pw_fd: OwnedFd,
-    node_id: u32,
-    game_title: String,
-    size: Option<(i32, i32)>,
+fn is_non_game_desktop_app(class_name: &str) -> bool {
+    let cls = class_name.to_lowercase();
+    matches!(
+        cls.as_str(),
+        "steam"
+            | "foot"
+            | "alacritty"
+            | "kitty"
+            | "ghostty"
+            | "wezterm"
+            | "google-chrome"
+            | "chromium"
+            | "firefox"
+            | "brave-browser"
+            | "code"
+            | "cursor"
+            | "anki"
+    ) || cls.starts_with("chrome-")
+        || cls.contains("discord")
+        || cls.contains("whatsapp")
+        || cls.contains("telegram")
+        || cls.contains("slack")
 }
 
-/// Generic Linux (Wayland/PipeWire) per-window screenshot capture via
-/// `org.freedesktop.portal.ScreenCast` + GStreamer `pipewiresrc`.
-///
-/// Captures ONLY the target game window's own framebuffer directly from the compositor:
-/// - KotoStream VN's overlay NEVER appears in screenshots (even while floating on top)
-/// - Mouse cursor is hidden cleanly (`CursorMode::Hidden`)
-/// - Works across all Linux Wayland desktops (Hyprland, KDE, GNOME, Sway, Niri, COSMIC)
-/// - Persists per-game `restore_token` (`PersistMode::ExplicitlyRevoked`) so portals
-///   supporting restore tokens reconnect automatically without re-prompting.
-pub struct PortalCaptureManager {
-    active: Mutex<Option<ActivePortalSession>>,
+// ── Multi-compositor window discovery (Hyprland, Sway, Niri) ─────────────────
+
+#[derive(Debug, Deserialize)]
+struct HyprWorkspaceRef {
+    id: i64,
 }
 
-impl PortalCaptureManager {
-    pub fn new() -> Self {
-        Self {
-            active: Mutex::new(None),
-        }
-    }
-
-    pub async fn status(&self, game_title: Option<&str>) -> WindowCaptureStatus {
-        let guard = self.active.lock().await;
-        let tokens = load_restore_tokens();
-        let key = normalize_game_key(game_title);
-        let has_restore_token = tokens.contains_key(&key);
-
-        if let Some(ref sess) = *guard {
-            WindowCaptureStatus {
-                active: true,
-                node_id: Some(sess.node_id),
-                game_title: Some(sess.game_title.clone()),
-                has_restore_token,
-            }
-        } else {
-            WindowCaptureStatus {
-                active: false,
-                node_id: None,
-                game_title: game_title.map(|s| s.to_string()),
-                has_restore_token,
-            }
-        }
-    }
-
-    pub async fn stop(&self) {
-        let mut guard = self.active.lock().await;
-        if let Some(sess) = guard.take() {
-            let _ = sess._session.close().await;
-        }
-    }
-
-    /// Starts (or reuses) a PipeWire window capture stream via XDG Desktop Portal.
-    /// Automatically supplies any saved `restore_token` for `game_title` unless `force_repick` is true.
-    pub async fn ensure_session(
-        &self,
-        game_title: Option<&str>,
-        force_repick: bool,
-    ) -> Result<WindowCaptureStatus, String> {
-        let label = game_title
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Visual Novel")
-            .to_string();
-        let key = normalize_game_key(Some(&label));
-
-        {
-            let mut guard = self.active.lock().await;
-            if !force_repick {
-                if let Some(ref sess) = *guard {
-                    return Ok(WindowCaptureStatus {
-                        active: true,
-                        node_id: Some(sess.node_id),
-                        game_title: Some(sess.game_title.clone()),
-                        has_restore_token: load_restore_tokens().contains_key(&key),
-                    });
-                }
-            } else if let Some(old) = guard.take() {
-                let _ = old._session.close().await;
-            }
-        }
-
-        let saved_token = if force_repick {
-            None
-        } else {
-            load_restore_tokens().get(&key).cloned()
-        };
-
-        let proxy = Screencast::new()
-            .await
-            .map_err(|e| format!("XDG Desktop Portal ScreenCast unavailable: {e}"))?;
-        let session = proxy
-            .create_session()
-            .await
-            .map_err(|e| format!("Failed to create ScreenCast portal session: {e}"))?;
-
-        proxy
-            .select_sources(
-                &session,
-                CursorMode::Hidden,
-                SourceType::Window.into(),
-                false,
-                saved_token.as_deref(),
-                PersistMode::ExplicitlyRevoked,
-            )
-            .await
-            .map_err(|e| format!("Failed to configure ScreenCast window source: {e}"))?
-            .response()
-            .map_err(|e| format!("ScreenCast source selection rejected: {e}"))?;
-
-        let response = proxy
-            .start(&session, None)
-            .await
-            .map_err(|e| format!("Failed to start ScreenCast portal: {e}"))?
-            .response()
-            .map_err(|e| format!("Window capture was cancelled ({e})"))?;
-
-        let stream = response
-            .streams()
-            .first()
-            .ok_or_else(|| "No window stream was returned by the desktop portal".to_string())?;
-        let node_id = stream.pipe_wire_node_id();
-        let size = stream.size();
-
-        if let Some(tok) = response.restore_token() {
-            save_restore_token(&key, tok);
-        }
-
-        let pw_fd = proxy
-            .open_pipe_wire_remote(&session)
-            .await
-            .map_err(|e| format!("Failed to open PipeWire remote FD: {e}"))?;
-
-        let mut guard = self.active.lock().await;
-        *guard = Some(ActivePortalSession {
-            _proxy: proxy,
-            _session: session,
-            pw_fd,
-            node_id,
-            game_title: label.clone(),
-            size,
-        });
-
-        Ok(WindowCaptureStatus {
-            active: true,
-            node_id: Some(node_id),
-            game_title: Some(label),
-            has_restore_token: load_restore_tokens().contains_key(&key),
-        })
-    }
-
-    /// Captures a single clean frame directly from the game window's PipeWire video node.
-    /// Automatically initializes the portal session if not yet active, and self-heals once
-    /// if the previous game window closed.
-    pub async fn capture_frame(
-        &self,
-        game_title: Option<&str>,
-        max_height: Option<u32>,
-        format: Option<&str>,
-    ) -> Result<ScreenshotResult, String> {
-        let fmt = match format.unwrap_or("jpeg").to_lowercase().as_str() {
-            "png" => "png",
-            "webp" => "webp",
-            _ => "jpeg",
-        };
-
-        // Ensure a portal capture session is active (reuses saved restore_token when supported)
-        self.ensure_session(game_title, false).await?;
-
-        // First capture attempt
-        let first_attempt = self.grab_from_active_session(fmt, max_height).await;
-        match first_attempt {
-            Ok(res) => Ok(res),
-            Err(_) => {
-                // The game window may have closed/restarted; re-establish portal stream once
-                self.stop().await;
-                self.ensure_session(game_title, false).await?;
-                self.grab_from_active_session(fmt, max_height).await
-            }
-        }
-    }
-
-    async fn grab_from_active_session(
-        &self,
-        fmt: &str,
-        max_height: Option<u32>,
-    ) -> Result<ScreenshotResult, String> {
-        let (dup_fd, node_id, label, dims) = {
-            let guard = self.active.lock().await;
-            let sess = guard
-                .as_ref()
-                .ok_or_else(|| "No active game window capture session".to_string())?;
-            let dup_fd = dup_inheritable_fd(sess.pw_fd.as_raw_fd())?;
-            (dup_fd, sess.node_id, sess.game_title.clone(), sess.size)
-        };
-
-        let fmt_owned = fmt.to_string();
-        let max_h = max_height.unwrap_or(480);
-
-        let result = tokio::task::spawn_blocking(move || {
-            grab_single_frame_gstreamer(dup_fd, node_id, &fmt_owned, max_h)
-        })
-        .await
-        .map_err(|e| format!("Screenshot worker panicked: {e}"))??;
-
-        let (final_bytes, final_fmt) = result;
-        let mime = match final_fmt.as_str() {
-            "png" => "image/png",
-            "webp" => "image/webp",
-            _ => "image/jpeg",
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&final_bytes);
-        let kb = ((final_bytes.len() as f64) / 1024.0).round() as usize;
-        let dim_note = dims
-            .map(|(w, h)| format!(" {w}×{h}"))
-            .unwrap_or_default();
-
-        Ok(ScreenshotResult {
-            data_url: format!("data:{mime};base64,{b64}"),
-            format: final_fmt.clone(),
-            meta: format!(
-                "{label}{dim_note} (PipeWire) · {} · {kb} KB",
-                final_fmt.to_uppercase()
-            ),
-        })
-    }
+#[derive(Debug, Deserialize)]
+struct HyprClient {
+    address: String,
+    title: String,
+    class: String,
+    pid: Option<i64>,
+    at: [i32; 2],
+    size: [i32; 2],
+    mapped: Option<bool>,
+    pinned: Option<bool>,
+    workspace: Option<HyprWorkspaceRef>,
 }
 
-/// Duplicates `raw_fd` without `O_CLOEXEC` so a child `gst-launch-1.0` process can inherit it.
-fn dup_inheritable_fd(raw_fd: i32) -> Result<i32, String> {
-    let dup_fd = unsafe { libc::dup(raw_fd) };
-    if dup_fd < 0 {
-        return Err("Failed to duplicate PipeWire remote FD".into());
-    }
-    let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(dup_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-    }
-    Ok(dup_fd)
-}
-
-fn grab_single_frame_gstreamer(
-    dup_fd: i32,
-    node_id: u32,
-    fmt: &str,
-    max_height: u32,
-) -> Result<(Vec<u8>, String), String> {
-    let gst_fmt = if fmt == "png" { "png" } else { "jpeg" };
-    let encoder = if gst_fmt == "png" {
-        "pngenc"
-    } else {
-        "jpegenc quality=90"
+pub fn parse_hyprland_clients(json_str: &str) -> Vec<WindowInfo> {
+    let parsed: Vec<HyprClient> = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
     };
 
-    let mut args: Vec<String> = vec![
-        "-q".to_string(),
-        "pipewiresrc".to_string(),
-        format!("fd={dup_fd}"),
-        format!("path={node_id}"),
-        "num-buffers=1".to_string(),
-        "do-timestamp=true".to_string(),
-        "!".to_string(),
-        "videoconvert".to_string(),
-        "!".to_string(),
-    ];
-    for part in encoder.split_whitespace() {
-        args.push(part.to_string());
+    parsed
+        .into_iter()
+        .filter(|c| c.mapped.unwrap_or(true) && c.size[0] > 40 && c.size[1] > 40)
+        .filter(|c| !is_excluded_helper_window(&c.class, &c.title))
+        .map(|c| WindowInfo {
+            id: c.address,
+            title: if c.title.is_empty() {
+                c.class.clone()
+            } else {
+                c.title
+            },
+            class_name: c.class,
+            x: c.at[0],
+            y: c.at[1],
+            width: c.size[0],
+            height: c.size[1],
+            workspace_id: c.workspace.map(|w| w.id),
+            pinned: c.pinned.unwrap_or(false),
+        })
+        .collect()
+}
+
+pub fn find_self_window_info() -> Option<WindowInfo> {
+    let my_pid = std::process::id() as i64;
+    let out = Command::new("hyprctl").args(["clients", "-j"]).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
-    args.push("!".to_string());
-    args.push("fdsink".to_string());
-    args.push("fd=1".to_string());
+    let parsed: Vec<HyprClient> = serde_json::from_slice(&out.stdout).ok()?;
+    parsed
+        .into_iter()
+        .find(|c| {
+            c.pid == Some(my_pid)
+                || c.class.eq_ignore_ascii_case("kotostream-vn")
+                || c.title.starts_with("KotoStream VN")
+        })
+        .map(|c| WindowInfo {
+            id: c.address,
+            title: c.title,
+            class_name: c.class,
+            x: c.at[0],
+            y: c.at[1],
+            width: c.size[0],
+            height: c.size[1],
+            workspace_id: c.workspace.map(|w| w.id),
+            pinned: c.pinned.unwrap_or(false),
+        })
+}
 
-    let output_res = Command::new("gst-launch-1.0")
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+pub fn get_active_workspace_id() -> Option<i64> {
+    let out = Command::new("hyprctl")
+        .args(["activeworkspace", "-j"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ws: HyprWorkspaceRef = serde_json::from_slice(&out.stdout).ok()?;
+    Some(ws.id)
+}
 
-    // Always close our parent copy of the duplicated FD
-    unsafe {
-        libc::close(dup_fd);
+pub fn switch_hyprland_workspace(workspace_id: i64) {
+    let lua = format!(
+        "hl.dispatch(hl.dsp.focus({{ workspace = \"{}\" }}))",
+        workspace_id
+    );
+    let ok = Command::new("hyprctl")
+        .args(["eval", &lua])
+        .output()
+        .map(|o| {
+            o.status.success()
+                && !String::from_utf8_lossy(&o.stdout).contains("error:")
+                && !String::from_utf8_lossy(&o.stderr).contains("error:")
+        })
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", "workspace", &workspace_id.to_string()])
+            .output();
+    }
+}
+
+pub fn rects_overlap(a: &WindowInfo, b: &WindowInfo) -> bool {
+    a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
+fn collect_sway_nodes(node: &serde_json::Value, out: &mut Vec<WindowInfo>) {
+    if let Some(pid) = node.get("pid").and_then(|v| v.as_i64()) {
+        if pid > 0 {
+            let visible = node
+                .get("visible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let title = node
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let class_name = node
+                .get("app_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    node.get("window_properties")
+                        .and_then(|wp| wp.get("class"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            if visible && !is_excluded_helper_window(&class_name, &title) {
+                if let Some(rect) = node.get("rect") {
+                    let x = rect.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let y = rect.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let w = rect.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let h = rect.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    if w > 40 && h > 40 {
+                        let id = node
+                            .get("id")
+                            .and_then(|v| v.as_i64())
+                            .map(|i| i.to_string())
+                            .unwrap_or_default();
+                        out.push(WindowInfo {
+                            id,
+                            title: if title.is_empty() {
+                                class_name.clone()
+                            } else {
+                                title
+                            },
+                            class_name,
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            workspace_id: None,
+                            pinned: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+            for child in arr {
+                collect_sway_nodes(child, out);
+            }
+        }
+    }
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    // 1. Hyprland
+    if let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let windows = parse_hyprland_clients(&text);
+            if !windows.is_empty() {
+                return windows;
+            }
+        }
     }
 
-    let out = output_res
-        .map_err(|e| format!("Failed to launch gst-launch-1.0 for PipeWire capture: {e}"))?;
-
-    if !out.status.success() || out.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "PipeWire window frame capture failed: {}",
-            stderr.trim()
-        ));
+    // 2. Sway / i3-compatible wlroots
+    if let Ok(out) = Command::new("swaymsg").args(["-t", "get_tree"]).output() {
+        if out.status.success() {
+            if let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let mut windows = Vec::new();
+                collect_sway_nodes(&tree, &mut windows);
+                if !windows.is_empty() {
+                    return windows;
+                }
+            }
+        }
     }
 
-    let mut final_bytes = out.stdout;
-    let mut final_fmt = gst_fmt.to_string();
+    Vec::new()
+}
 
-    // Optional downscale or WebP transcode via ffmpeg (in-memory pipe, zero temp files)
-    if max_height > 0 || fmt == "webp" {
-        if let Ok(transcoded) = transcode_image_ffmpeg(&final_bytes, fmt, max_height) {
+pub fn format_grim_geometry(x: i32, y: i32, width: i32, height: i32) -> String {
+    format!(
+        "{},{} {}x{}",
+        x.max(0),
+        y.max(0),
+        width.max(1),
+        height.max(1)
+    )
+}
+
+/// Automatically resolves the running visual novel window without ever showing a picker dialog.
+pub fn resolve_vn_screenshot_window(
+    windows: &[WindowInfo],
+    window_id: Option<&str>,
+    game_title: Option<&str>,
+    pname: Option<&str>,
+) -> Option<WindowInfo> {
+    let raw_id = window_id.map(|s| s.trim()).unwrap_or("");
+    if raw_id == "monitor_full" {
+        return None;
+    }
+
+    // 1. Explicit window ID (if still open)
+    if !raw_id.is_empty() && raw_id != "auto" && raw_id != "fullscreen" {
+        if let Some(exact) = windows.iter().find(|w| w.id == raw_id) {
+            return Some(exact.clone());
+        }
+    }
+
+    // 2. Match by launched process name (e.g. `WoH.exe` -> `woh`)
+    let pname_stem = pname
+        .map(|p| p.trim().to_lowercase())
+        .map(|p| p.trim_end_matches(".exe").to_string())
+        .filter(|p| p.len() >= 2);
+    if let Some(ref stem) = pname_stem {
+        if let Some(hit) = windows.iter().find(|w| {
+            if is_non_game_desktop_app(&w.class_name) {
+                return false;
+            }
+            let wc = w.class_name.to_lowercase();
+            let wt = w.title.to_lowercase();
+            wc.contains(stem) || wt.contains(stem)
+        }) {
+            return Some(hit.clone());
+        }
+    }
+
+    // 3. Match by configured game title / Mahoyo aliases
+    let title_lower = game_title.unwrap_or("").trim().to_lowercase();
+    let is_mahoyo = title_lower.contains("魔法使いの夜")
+        || title_lower.contains("witch on the holy night")
+        || title_lower.contains("mahoyo");
+
+    if !title_lower.is_empty() {
+        if let Some(hit) = windows.iter().find(|w| {
+            if is_non_game_desktop_app(&w.class_name) {
+                return false;
+            }
+            let wt = w.title.to_lowercase();
+            let wc = w.class_name.to_lowercase();
+            wt.contains(&title_lower)
+                || wc.contains(&title_lower)
+                || (is_mahoyo
+                    && (wc == "steam_app_2052410"
+                        || wc.contains("woh")
+                        || wt.contains("魔法使いの夜")
+                        || wt.contains("witch on the holy night")
+                        || wt.contains("mahoyo")))
+        }) {
+            return Some(hit.clone());
+        }
+    }
+
+    // 4. Auto-detect any running Steam/Proton game or Switch emulator
+    windows
+        .iter()
+        .find(|w| {
+            if is_non_game_desktop_app(&w.class_name) {
+                return false;
+            }
+            let wc = w.class_name.to_lowercase();
+            let wt = w.title.to_lowercase();
+            wc.starts_with("steam_app_")
+                || wc.ends_with(".exe")
+                || wc.contains("ryujinx")
+                || wc.contains("sudachi")
+                || wc.contains("eden")
+                || wc.contains("yuzu")
+                || wc.contains("citron")
+                || wc.contains("wine")
+                || wc.contains("proton")
+                || wt.contains("魔法使いの夜")
+                || wt.contains("witch on the holy night")
+        })
+        .cloned()
+}
+
+/// Captures ONLY the visual novel window cleanly with zero picker dialogs.
+/// The frontend makes the transparent overlay invisible for ~50ms right before invoking
+/// this command, so the KotoStream overlay never appears in the captured game CG.
+pub fn capture_window_screenshot(
+    window_id: Option<&str>,
+    game_title: Option<&str>,
+    pname: Option<&str>,
+    max_height: Option<u32>,
+    format: Option<&str>,
+) -> Result<ScreenshotResult, String> {
+    let fmt = match format.unwrap_or("jpeg").to_lowercase().as_str() {
+        "png" => "png",
+        "webp" => "webp",
+        _ => "jpeg",
+    };
+
+    let explicit_full_monitor = window_id.map(|s| s.trim()) == Some("monitor_full");
+    let windows = list_windows();
+    let target_win = resolve_vn_screenshot_window(&windows, window_id, game_title, pname);
+
+    if !explicit_full_monitor && target_win.is_none() {
+        return Err(
+            "Could not find the visual novel window on screen. Open the game window (or select it in Settings)."
+                .into(),
+        );
+    }
+
+    let mut grim = Command::new("grim");
+    if let Some(ref win) = target_win {
+        grim.arg("-g")
+            .arg(format_grim_geometry(win.x, win.y, win.width, win.height));
+    }
+
+    let grim_fmt = if fmt == "png" { "png" } else { "jpeg" };
+    grim.arg("-t").arg(grim_fmt);
+    if grim_fmt == "jpeg" {
+        grim.arg("-q").arg("88");
+    }
+    grim.arg("-");
+
+    let grim_out = grim
+        .output()
+        .map_err(|e| format!("Failed to invoke grim for screenshot capture: {e}"))?;
+
+    if !grim_out.status.success() || grim_out.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&grim_out.stderr);
+        return Err(format!("Screenshot capture failed: {}", stderr.trim()));
+    }
+
+    let mut final_bytes = grim_out.stdout;
+    let mut final_fmt = grim_fmt.to_string();
+
+    if max_height.unwrap_or(0) > 0 || fmt == "webp" {
+        if let Ok(transcoded) =
+            transcode_image_ffmpeg(&final_bytes, fmt, max_height.unwrap_or(480))
+        {
             final_bytes = transcoded;
             final_fmt = fmt.to_string();
         }
     }
 
-    Ok((final_bytes, final_fmt))
+    let mime = match final_fmt.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&final_bytes);
+    let kb = ((final_bytes.len() as f64) / 1024.0).round() as usize;
+    let label = target_win
+        .as_ref()
+        .map(|w| w.title.clone())
+        .unwrap_or_else(|| "Full Screen".to_string());
+
+    Ok(ScreenshotResult {
+        data_url: format!("data:{mime};base64,{b64}"),
+        format: final_fmt.clone(),
+        meta: format!("{label} · {} · {kb} KB", final_fmt.to_uppercase()),
+    })
 }
 
 fn transcode_image_ffmpeg(
@@ -411,124 +499,9 @@ fn transcode_image_ffmpeg(
     }
 }
 
-// ── Per-game XDG Portal restore_token persistence ────────────────────────────
-
-pub fn normalize_game_key(game_title: Option<&str>) -> String {
-    let raw = game_title.unwrap_or("default").trim().to_lowercase();
-    if raw.is_empty() {
-        "default".to_string()
-    } else {
-        raw
-    }
-}
-
-fn portal_tokens_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("kotostream-vn")
-                .join("portal_tokens.json");
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("kotostream-vn")
-        .join("portal_tokens.json")
-}
-
-fn load_restore_tokens() -> HashMap<String, String> {
-    let path = portal_tokens_path();
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_restore_token(game_key: &str, token: &str) {
-    let path = portal_tokens_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut map = load_restore_tokens();
-    map.insert(game_key.to_string(), token.to_string());
-    if let Ok(json) = serde_json::to_string_pretty(&map) {
-        let _ = fs::write(path, json);
-    }
-}
-
-// ── Window discovery helper (used by Managed Agent & Overlay snapping) ───────
-
-#[derive(Debug, Deserialize)]
-struct HyprClient {
-    address: String,
-    title: String,
-    class: String,
-    at: [i32; 2],
-    size: [i32; 2],
-    mapped: Option<bool>,
-}
-
-pub fn parse_hyprland_clients(json_str: &str) -> Vec<WindowInfo> {
-    let parsed: Vec<HyprClient> = match serde_json::from_str(json_str) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    parsed
-        .into_iter()
-        .filter(|c| c.mapped.unwrap_or(true) && c.size[0] > 40 && c.size[1] > 40)
-        .filter(|c| {
-            let cls = c.class.to_lowercase();
-            let ttl = c.title.to_lowercase();
-            !(cls == "kotostream-vn"
-                || ttl.starts_with("kotostream vn")
-                || cls == "agent.exe"
-                || cls == "agent"
-                || ttl == "agent")
-        })
-        .map(|c| WindowInfo {
-            id: c.address,
-            title: if c.title.is_empty() {
-                c.class.clone()
-            } else {
-                c.title
-            },
-            class_name: c.class,
-            x: c.at[0],
-            y: c.at[1],
-            width: c.size[0],
-            height: c.size[1],
-        })
-        .collect()
-}
-
-pub fn list_windows() -> Vec<WindowInfo> {
-    if let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let windows = parse_hyprland_clients(&text);
-            if !windows.is_empty() {
-                return windows;
-            }
-        }
-    }
-    Vec::new()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalizes_game_keys_for_portal_restore_tokens() {
-        assert_eq!(normalize_game_key(Some("  魔法使いの夜  ")), "魔法使いの夜");
-        assert_eq!(normalize_game_key(Some("WITCH ON THE HOLY NIGHT")), "witch on the holy night");
-        assert_eq!(normalize_game_key(None), "default");
-        assert_eq!(normalize_game_key(Some("   ")), "default");
-    }
 
     #[test]
     fn parses_window_list_and_excludes_self_and_agent() {
@@ -540,5 +513,43 @@ mod tests {
         let wins = parse_hyprland_clients(sample);
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].title, "魔法使いの夜");
+    }
+
+    #[test]
+    fn auto_detects_vn_window_by_pname_and_title_without_picker() {
+        let windows = vec![
+            WindowInfo {
+                id: "0xaaa".into(),
+                title: "Discord".into(),
+                class_name: "chrome-discord".into(),
+                x: 0,
+                y: 0,
+                width: 3440,
+                height: 1440,
+                workspace_id: Some(3),
+                pinned: false,
+            },
+            WindowInfo {
+                id: "0xbbb".into(),
+                title: "WITCH ON THE HOLY NIGHT".into(),
+                class_name: "woh.exe".into(),
+                x: 5,
+                y: 37,
+                width: 1710,
+                height: 1398,
+                workspace_id: Some(2),
+                pinned: false,
+            },
+        ];
+
+        let by_pname =
+            resolve_vn_screenshot_window(&windows, Some("auto"), Some("魔法使いの夜"), Some("WoH.exe"));
+        assert_eq!(by_pname.as_ref().map(|w| w.id.as_str()), Some("0xbbb"));
+
+        let stale =
+            resolve_vn_screenshot_window(&windows, Some("0xdead"), Some("魔法使いの夜"), None);
+        assert_eq!(stale.as_ref().map(|w| w.id.as_str()), Some("0xbbb"));
+
+        assert!(resolve_vn_screenshot_window(&windows, Some("monitor_full"), None, None).is_none());
     }
 }

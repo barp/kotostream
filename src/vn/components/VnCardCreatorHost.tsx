@@ -8,6 +8,7 @@ import {
 
 export interface VnCardCreatorHandle {
   open: (draft: CardDraft) => void;
+  applyAsyncTranslation: (draft: CardDraft, translation: string, providerUsed: string) => void;
   close: () => void;
   isOpen: () => boolean;
 }
@@ -73,6 +74,8 @@ export const VnCardCreatorHost = React.forwardRef<VnCardCreatorHandle, VnCardCre
 
     useImperativeHandle(ref, () => ({
       open: (draft) => modalRef.current?.open(draft),
+      applyAsyncTranslation: (draft, translation, providerUsed) =>
+        modalRef.current?.applyAsyncTranslation(draft, translation, providerUsed),
       close: () => modalRef.current?.close(),
       isOpen: () => modalRef.current?.isOpen ?? false,
     }));

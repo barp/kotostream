@@ -253,31 +253,40 @@ export async function translateVnSentence(
     gameTitle?: string;
   }
 ): Promise<{ translation: string; providerUsed: string }> {
+  // Keep within Convex translateSentence's 500-char limit so NVL paragraphs never reject
+  const safeSentence = sentence.trim().slice(0, 490);
+  if (!safeSentence) return { translation: '', providerUsed: 'none' };
+
   try {
-    return await translateJapaneseSentence(sentence, settings, {
+    const res = await translateJapaneseSentence(safeSentence, settings, {
       targetWord: ctx.targetWord,
       contextBefore: ctx.contextBefore,
       contextAfter: ctx.contextAfter,
       showTitle: ctx.gameTitle,
     });
+    if (res.translation || res.providerUsed === 'off') {
+      return res;
+    }
   } catch {
-    // Fallback to CORS-free Google Translate via Rust backend
+    // Fall through to CORS-free Rust Google Translate fallback
+  }
+
+  // Fallback to CORS-free Google Translate via Rust backend
+  try {
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=${encodeURIComponent(
       settings.anki.translationTargetLang || 'en'
-    )}&dt=t&q=${encodeURIComponent(sentence)}`;
+    )}&dt=t&q=${encodeURIComponent(safeSentence)}`;
     const res = await desktopFetch(url);
     if (!res.ok) return { translation: '', providerUsed: 'error' };
-    try {
-      const data = JSON.parse(res.body) as unknown[];
-      const segments = Array.isArray(data[0]) ? (data[0] as unknown[]) : [];
-      const joined = segments
-        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-        .join('')
-        .trim();
-      return { translation: joined, providerUsed: 'google_free' };
-    } catch {
-      return { translation: '', providerUsed: 'error' };
-    }
+    const data = JSON.parse(res.body) as unknown[];
+    const segments = Array.isArray(data[0]) ? (data[0] as unknown[]) : [];
+    const joined = segments
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .trim();
+    return { translation: joined, providerUsed: joined ? 'google_free' : 'error' };
+  } catch {
+    return { translation: '', providerUsed: 'error' };
   }
 }
 

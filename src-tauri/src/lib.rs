@@ -13,7 +13,9 @@ use audio::{AudioCaptureManager, AudioCaptureStatus, AudioSourceInfo, ExtractedA
 use net::{perform_http_fetch, HttpFetchRequest, HttpFetchResponse};
 use overlay::{OverlayAnchor, OverlayManager, OverlayRect, OverlayStage};
 use screenshot::{
-    list_windows, PortalCaptureManager, ScreenshotResult, WindowCaptureStatus, WindowInfo,
+    capture_window_screenshot, find_self_window_info, get_active_workspace_id, list_windows,
+    rects_overlap, resolve_vn_screenshot_window, switch_hyprland_workspace, ScreenshotResult,
+    WindowInfo,
 };
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use texthooker::TexthookerManager;
@@ -23,7 +25,6 @@ struct AppState {
     texthooker: TexthookerManager,
     agent: ManagedAgentManager,
     overlay: OverlayManager,
-    capture: PortalCaptureManager,
 }
 
 #[tauri::command]
@@ -145,42 +146,95 @@ fn get_open_windows() -> Vec<WindowInfo> {
 }
 
 #[tauri::command]
-async fn get_window_capture_status(
-    state: State<'_, AppState>,
-    game_title: Option<String>,
-) -> Result<WindowCaptureStatus, String> {
-    Ok(state.capture.status(game_title.as_deref()).await)
-}
-
-#[tauri::command]
-async fn start_window_capture(
-    state: State<'_, AppState>,
-    game_title: Option<String>,
-    force_repick: Option<bool>,
-) -> Result<WindowCaptureStatus, String> {
-    state
-        .capture
-        .ensure_session(game_title.as_deref(), force_repick.unwrap_or(false))
-        .await
-}
-
-#[tauri::command]
-async fn stop_window_capture(state: State<'_, AppState>) -> Result<(), String> {
-    state.capture.stop().await;
-    Ok(())
-}
-
-#[tauri::command]
 async fn capture_vn_screenshot(
+    window: WebviewWindow,
     state: State<'_, AppState>,
+    window_id: Option<String>,
     game_title: Option<String>,
+    pname: Option<String>,
     max_height: Option<u32>,
     format: Option<String>,
+    hide_self: Option<bool>,
+    overlay_anchor: Option<OverlayAnchor>,
+    overlay_stage: Option<OverlayStage>,
 ) -> Result<ScreenshotResult, String> {
-    state
-        .capture
-        .capture_frame(game_title.as_deref(), max_height, format.as_deref())
-        .await
+    let is_overlay = hide_self.unwrap_or(false);
+    let windows = list_windows();
+    let target_win = resolve_vn_screenshot_window(
+        &windows,
+        window_id.as_deref(),
+        game_title.as_deref(),
+        pname.as_deref(),
+    );
+    let self_win = find_self_window_info();
+    let orig_workspace = get_active_workspace_id();
+
+    // If the novel window lives on a different workspace (very common in Reader Mode!),
+    // temporarily switch to the novel's workspace so `grim` captures the actual game instead of Reader Mode.
+    let switched_workspace = match (orig_workspace, target_win.as_ref().and_then(|w| w.workspace_id))
+    {
+        (Some(cur_ws), Some(target_ws)) if cur_ws != target_ws => {
+            Some((cur_ws, target_ws))
+        }
+        _ => None,
+    };
+
+    // Hide our window whenever in Overlay Mode, pinned, OR overlapping the target VN window on the same workspace
+    let overlaps_target = match (&self_win, &target_win) {
+        (Some(me), Some(target)) => {
+            me.pinned
+                || (me.workspace_id == target.workspace_id && rects_overlap(me, target))
+        }
+        _ => false,
+    };
+    let should_hide = is_overlay || overlaps_target;
+
+    if should_hide {
+        let _ = window.hide();
+    }
+    if let Some((_, target_ws)) = switched_workspace {
+        switch_hyprland_workspace(target_ws);
+    }
+    if should_hide || switched_workspace.is_some() {
+        // Wait for compositor to finish unmapping / rendering the target workspace
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    }
+
+    let wid_clone = window_id.clone();
+    let title_clone = game_title.clone();
+    let pname_clone = pname.clone();
+    let fmt_clone = format.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        capture_window_screenshot(
+            wid_clone.as_deref(),
+            title_clone.as_deref(),
+            pname_clone.as_deref(),
+            max_height,
+            fmt_clone.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Screenshot worker error: {e}"))?;
+
+    if let Some((orig_ws, _)) = switched_workspace {
+        switch_hyprland_workspace(orig_ws);
+    }
+    if should_hide {
+        let _ = window.show();
+        let _ = window.set_focus();
+        if is_overlay {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = state.overlay.enter_overlay(
+                &window,
+                window_id.as_deref(),
+                overlay_anchor.unwrap_or(OverlayAnchor::Bottom),
+                overlay_stage.unwrap_or(OverlayStage::Modal),
+            );
+        }
+    }
+
+    result
 }
 
 #[tauri::command]
@@ -233,7 +287,6 @@ pub fn run() {
             texthooker: TexthookerManager::new(),
             agent: ManagedAgentManager::new(),
             overlay: OverlayManager::new(),
-            capture: PortalCaptureManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             set_overlay_mode,
@@ -249,9 +302,6 @@ pub fn run() {
             get_audio_status,
             extract_audio_clip,
             get_open_windows,
-            get_window_capture_status,
-            start_window_capture,
-            stop_window_capture,
             capture_vn_screenshot,
             http_fetch,
             get_agent_status,

@@ -63,7 +63,6 @@ import {
   setClipboardWatch,
   setOverlayMode,
   startAudioCapture,
-  startWindowCapture,
   startWindowDrag,
   stopAudioCapture,
   syncOverlayBounds,
@@ -179,6 +178,15 @@ export const VnApp: React.FC = () => {
   settingsRef.current = settings;
   const vnConfigRef = useRef(vnConfig);
   vnConfigRef.current = vnConfig;
+  const overlayModeRef = useRef(overlayMode);
+  overlayModeRef.current = overlayMode;
+  const overlayAnchorRef = useRef(overlayAnchor);
+  overlayAnchorRef.current = overlayAnchor;
+  const activePnameRef = useRef<string | undefined>(undefined);
+  const lastMiningContextRef = useRef<{
+    contextBefore: string[];
+    contextAfter: string[];
+  }>({ contextBefore: [], contextAfter: [] });
   const vocabMapRef = useRef(vocabMap);
   vocabMapRef.current = vocabMap;
   const linesRef = useRef(lines);
@@ -273,12 +281,9 @@ export const VnApp: React.FC = () => {
       // Optional auto-screenshot per line (kept in small LRU so backlog mining keeps the exact CG)
       if (isTauriRuntime() && cfg.autoCaptureLineScreenshot) {
         const s = settingsRef.current;
-        void captureVnScreenshot(
-          cfg.gameTitle,
-          s.anki.screenshotMaxHeight,
-          s.anki.screenshotFormat
-        )
+        void captureGameShot()
           .then((shot) => {
+            if (!shot.dataUrl) return;
             setLines((prev) => {
               let shotCount = 0;
               return prev
@@ -758,11 +763,22 @@ export const VnApp: React.FC = () => {
     meta?: string;
   }> => {
     if (!isTauriRuntime()) return {};
+    const isOverlay = overlayModeRef.current;
     try {
+      // When in Overlay Mode, Rust temporarily unmaps our entire Tauri window (`window.hide()`)
+      // for ~120ms while capturing the novel window so NO titlebar, blur, shadow, or UI ever
+      // appears in the screenshot, then immediately restores the window & overlay bounds.
       const shot = await captureVnScreenshot(
+        vnConfigRef.current.screenshotWindowId,
         vnConfigRef.current.gameTitle,
+        activePnameRef.current,
         settingsRef.current.anki.screenshotMaxHeight,
-        settingsRef.current.anki.screenshotFormat
+        settingsRef.current.anki.screenshotFormat,
+        {
+          hideSelf: isOverlay,
+          overlayAnchor: overlayAnchorRef.current,
+          overlayStage: 'modal',
+        }
       );
       return {
         dataUrl: shot.dataUrl,
@@ -805,6 +821,14 @@ export const VnApp: React.FC = () => {
 
       const sourceTitle = vnConfigRef.current.gameTitle || 'Visual Novel';
       const sourceSlug = encodeURIComponent(sourceTitle);
+      const shouldAutoTranslate =
+        settingsRef.current.anki.autoTranslate &&
+        settingsRef.current.anki.translationProvider !== 'off';
+
+      lastMiningContextRef.current = {
+        contextBefore: ctx.contextBefore,
+        contextAfter: ctx.contextAfter,
+      };
 
       const draft: CardDraft = {
         word,
@@ -824,13 +848,29 @@ export const VnApp: React.FC = () => {
         audioBase64: audioClip?.audioBase64,
         audioMimeType: audioClip?.mimeType,
         audioDurationSec: audioClip?.durationSec,
-        translating: settingsRef.current.anki.autoTranslate,
+        translating: shouldAutoTranslate,
         capturingShot: false,
       };
 
       setPopover(null);
       setCardCreatorOpen(true);
       cardCreatorRef.current?.open(draft);
+
+      // Fire async translation against KotoStream Cloud BE (Convex) with surrounding VN context
+      if (shouldAutoTranslate && ctx.sentence.trim()) {
+        void translateVnSentence(ctx.sentence, settingsRef.current, {
+          targetWord: word,
+          contextBefore: ctx.contextBefore,
+          contextAfter: ctx.contextAfter,
+          gameTitle: sourceTitle,
+        })
+          .then((res) => {
+            cardCreatorRef.current?.applyAsyncTranslation(draft, res.translation, res.providerUsed);
+          })
+          .catch(() => {
+            cardCreatorRef.current?.applyAsyncTranslation(draft, '', 'error');
+          });
+      }
     } finally {
       setMiningBusy(false);
     }
@@ -1108,12 +1148,6 @@ export const VnApp: React.FC = () => {
         } catch {
           // Non-fatal if PipeWire sink isn't ready yet
         }
-      }
-
-      // Auto-arm generic XDG Portal + PipeWire per-window capture (reuses saved restore_token
-      // if available so screenshots capture ONLY the game window with zero overlay visible)
-      if (isTauriRuntime() && settingsRef.current.anki.includeScreenshot) {
-        void startWindowCapture(result.gameTitle, false).catch(() => {});
       }
 
       setLauncherModalOpen(false);
@@ -1982,6 +2016,8 @@ export const VnApp: React.FC = () => {
         fetchTranslation={(sentence, targetWord) =>
           translateVnSentence(sentence, settingsRef.current, {
             targetWord,
+            contextBefore: lastMiningContextRef.current.contextBefore,
+            contextAfter: lastMiningContextRef.current.contextAfter,
             gameTitle: vnConfigRef.current.gameTitle,
           })
         }
