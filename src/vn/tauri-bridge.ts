@@ -54,6 +54,13 @@ export interface ScreenshotResult {
   meta: string;
 }
 
+export interface WindowCaptureStatus {
+  active: boolean;
+  nodeId: number | null;
+  gameTitle: string | null;
+  hasRestoreToken: boolean;
+}
+
 export interface AgentInstallStatus {
   installed: boolean;
   win32Ready: boolean;
@@ -262,13 +269,39 @@ export async function getOpenWindows(): Promise<WindowInfo[]> {
   return invoke<WindowInfo[]>('get_open_windows');
 }
 
+export async function getWindowCaptureStatus(
+  gameTitle?: string
+): Promise<WindowCaptureStatus> {
+  if (!isTauriRuntime()) {
+    return { active: false, nodeId: null, gameTitle: gameTitle ?? null, hasRestoreToken: false };
+  }
+  return invoke<WindowCaptureStatus>('get_window_capture_status', {
+    gameTitle: gameTitle || null,
+  });
+}
+
+export async function startWindowCapture(
+  gameTitle?: string,
+  forceRepick = false
+): Promise<WindowCaptureStatus> {
+  return invoke<WindowCaptureStatus>('start_window_capture', {
+    gameTitle: gameTitle || null,
+    forceRepick,
+  });
+}
+
+export async function stopWindowCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('stop_window_capture');
+}
+
 export async function captureVnScreenshot(
-  windowId?: string,
+  gameTitle?: string,
   maxHeight?: number,
   format?: string
 ): Promise<ScreenshotResult> {
   return invoke<ScreenshotResult>('capture_vn_screenshot', {
-    windowId: windowId || null,
+    gameTitle: gameTitle || null,
     maxHeight: maxHeight ?? 480,
     format: format ?? 'jpeg',
   });

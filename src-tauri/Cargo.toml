@@ -24,3 +24,5 @@ tokio-tungstenite = "0.24"
 futures-util = "0.3"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+libc = "0.2"

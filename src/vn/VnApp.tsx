@@ -63,6 +63,7 @@ import {
   setClipboardWatch,
   setOverlayMode,
   startAudioCapture,
+  startWindowCapture,
   startWindowDrag,
   stopAudioCapture,
   syncOverlayBounds,
@@ -273,7 +274,7 @@ export const VnApp: React.FC = () => {
       if (isTauriRuntime() && cfg.autoCaptureLineScreenshot) {
         const s = settingsRef.current;
         void captureVnScreenshot(
-          cfg.screenshotWindowId,
+          cfg.gameTitle,
           s.anki.screenshotMaxHeight,
           s.anki.screenshotFormat
         )
@@ -759,7 +760,7 @@ export const VnApp: React.FC = () => {
     if (!isTauriRuntime()) return {};
     try {
       const shot = await captureVnScreenshot(
-        vnConfigRef.current.screenshotWindowId,
+        vnConfigRef.current.gameTitle,
         settingsRef.current.anki.screenshotMaxHeight,
         settingsRef.current.anki.screenshotFormat
       );
@@ -768,10 +769,11 @@ export const VnApp: React.FC = () => {
         format: (shot.format as ScreenshotFormat) || 'jpeg',
         meta: shot.meta,
       };
-    } catch {
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Screenshot capture failed');
       return {};
     }
-  }, []);
+  }, [showToast]);
 
   const handleOpenCardCreator = useCallback(async () => {
     if (!popover || miningBusy) return;
@@ -1106,6 +1108,12 @@ export const VnApp: React.FC = () => {
         } catch {
           // Non-fatal if PipeWire sink isn't ready yet
         }
+      }
+
+      // Auto-arm generic XDG Portal + PipeWire per-window capture (reuses saved restore_token
+      // if available so screenshots capture ONLY the game window with zero overlay visible)
+      if (isTauriRuntime() && settingsRef.current.anki.includeScreenshot) {
+        void startWindowCapture(result.gameTitle, false).catch(() => {});
       }
 
       setLauncherModalOpen(false);

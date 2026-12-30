@@ -12,7 +12,9 @@ use agent::{
 use audio::{AudioCaptureManager, AudioCaptureStatus, AudioSourceInfo, ExtractedAudioClip};
 use net::{perform_http_fetch, HttpFetchRequest, HttpFetchResponse};
 use overlay::{OverlayAnchor, OverlayManager, OverlayRect, OverlayStage};
-use screenshot::{capture_window_screenshot, list_windows, ScreenshotResult, WindowInfo};
+use screenshot::{
+    list_windows, PortalCaptureManager, ScreenshotResult, WindowCaptureStatus, WindowInfo,
+};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use texthooker::TexthookerManager;
 
@@ -21,6 +23,7 @@ struct AppState {
     texthooker: TexthookerManager,
     agent: ManagedAgentManager,
     overlay: OverlayManager,
+    capture: PortalCaptureManager,
 }
 
 #[tauri::command]
@@ -142,12 +145,42 @@ fn get_open_windows() -> Vec<WindowInfo> {
 }
 
 #[tauri::command]
-fn capture_vn_screenshot(
-    window_id: Option<String>,
+async fn get_window_capture_status(
+    state: State<'_, AppState>,
+    game_title: Option<String>,
+) -> Result<WindowCaptureStatus, String> {
+    Ok(state.capture.status(game_title.as_deref()).await)
+}
+
+#[tauri::command]
+async fn start_window_capture(
+    state: State<'_, AppState>,
+    game_title: Option<String>,
+    force_repick: Option<bool>,
+) -> Result<WindowCaptureStatus, String> {
+    state
+        .capture
+        .ensure_session(game_title.as_deref(), force_repick.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn stop_window_capture(state: State<'_, AppState>) -> Result<(), String> {
+    state.capture.stop().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn capture_vn_screenshot(
+    state: State<'_, AppState>,
+    game_title: Option<String>,
     max_height: Option<u32>,
     format: Option<String>,
 ) -> Result<ScreenshotResult, String> {
-    capture_window_screenshot(window_id.as_deref(), max_height, format.as_deref())
+    state
+        .capture
+        .capture_frame(game_title.as_deref(), max_height, format.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -200,6 +233,7 @@ pub fn run() {
             texthooker: TexthookerManager::new(),
             agent: ManagedAgentManager::new(),
             overlay: OverlayManager::new(),
+            capture: PortalCaptureManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             set_overlay_mode,
@@ -215,6 +249,9 @@ pub fn run() {
             get_audio_status,
             extract_audio_clip,
             get_open_windows,
+            get_window_capture_status,
+            start_window_capture,
+            stop_window_capture,
             capture_vn_screenshot,
             http_fetch,
             get_agent_status,

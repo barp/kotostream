@@ -58,7 +58,7 @@ export const DEFAULT_VN_CONFIG: VnClientConfig = {
   audioSource: 'auto',
   autoStartAudio: true,
   trimAudioSilence: true,
-  screenshotWindowId: 'fullscreen',
+  screenshotWindowId: 'auto',
   autoCaptureLineScreenshot: false,
 };
 
@@ -66,7 +66,12 @@ const VN_CONFIG_KEY = 'kotostream_vn_config_v1';
 
 export async function getVnConfig(): Promise<VnClientConfig> {
   const saved = await kvGet<Partial<VnClientConfig>>(VN_CONFIG_KEY, {});
-  return { ...DEFAULT_VN_CONFIG, ...saved };
+  const merged: VnClientConfig = { ...DEFAULT_VN_CONFIG, ...saved };
+  // Upgrade legacy 'fullscreen' default to smart visual novel window auto-detection
+  if (!merged.screenshotWindowId || merged.screenshotWindowId === 'fullscreen') {
+    merged.screenshotWindowId = 'auto';
+  }
+  return merged;
 }
 
 export async function saveVnConfig(config: VnClientConfig): Promise<void> {
