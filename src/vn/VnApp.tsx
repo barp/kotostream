@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
+  type AnkiSettings,
   type AppSettings,
   type DictionaryEntry,
   type FlashbackMemory,
@@ -32,8 +33,10 @@ import {
   getSettings,
   getVocabMap,
   markCardSentToAnki,
+  mergeAnkiSettings,
   saveSettings,
   setWordStatus,
+  syncCloudAnkiSettings,
 } from '../core/storage';
 import { tokenizeJapanese } from '../core/tokenizer';
 import {
@@ -1182,6 +1185,18 @@ export const VnApp: React.FC = () => {
     });
   }, []);
 
+  const handleCloudAnkiSettingsSynced = useCallback((ankiPatch: Partial<AnkiSettings>) => {
+    setSettings((prev) => {
+      const mergedAnki = mergeAnkiSettings(prev.anki, ankiPatch);
+      if (JSON.stringify(mergedAnki) === JSON.stringify(prev.anki)) {
+        return prev;
+      }
+      const next: AppSettings = { ...prev, anki: mergedAnki };
+      void saveSettings(next, { skipCloudSync: true }).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const unsentCardsCount = useMemo(
     () => minedCards.filter((c) => !c.ankiNoteId && !c.ankiSentAt).length,
     [minedCards]
@@ -1232,6 +1247,7 @@ export const VnApp: React.FC = () => {
         onStatusChange={setCloudStatus}
         onVocabSynced={handleCloudVocabSynced}
         onCardsSynced={handleCloudCardsSynced}
+        onAnkiSettingsSynced={handleCloudAnkiSettingsSynced}
       />
 
       {/* Reader Mode Header Toolbar (hidden in minimal cinema Overlay Mode) */}

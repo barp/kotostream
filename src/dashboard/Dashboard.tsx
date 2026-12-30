@@ -11,6 +11,7 @@ import {
   getSettings,
   getSubtitleLibrary,
   getVocabMap,
+  syncCloudAnkiSettings,
 } from '../core/storage';
 import { SubtitlesTab } from './components/SubtitlesTab';
 import { VocabTab } from './components/VocabTab';
@@ -151,6 +152,11 @@ export const Dashboard: React.FC = () => {
     const s = await getSettings();
     setSettings(s);
     setSettingsLoaded(true);
+    // Pull cloud-synced Anki settings if present (keeps Chrome extension & VN client in sync)
+    const synced = await syncCloudAnkiSettings();
+    if (synced) {
+      setSettings(synced);
+    }
   }, []);
 
   const loadSubtitles = useCallback(async () => {

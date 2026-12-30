@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { ConvexProviderWithAuth, ConvexReactClient, useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
-import type { MinedCard, VocabEntry } from '../../types';
+import type { AnkiSettings, MinedCard, VocabEntry } from '../../types';
 import { fetchCloudVocabDelta } from '../../core/cloud-vocab';
 import {
   getConvexUrl,
@@ -26,6 +26,7 @@ interface ConvexCloudSyncProps {
   onStatusChange: (status: CloudConnectionStatus) => void;
   onVocabSynced: (vocabMap: Record<string, VocabEntry>, deltaOnly?: VocabEntry[]) => void;
   onCardsSynced?: (cards: MinedCard[]) => void;
+  onAnkiSettingsSynced?: (ankiPatch: Partial<AnkiSettings>) => void;
 }
 
 const LiveCloudWatcher: React.FC<{
@@ -34,15 +35,18 @@ const LiveCloudWatcher: React.FC<{
   onStatusChange: (status: CloudConnectionStatus) => void;
   onVocabSynced: (vocabMap: Record<string, VocabEntry>, deltaOnly?: VocabEntry[]) => void;
   onCardsSynced?: (cards: MinedCard[]) => void;
-}> = ({ auth, convexUrl, onStatusChange, onVocabSynced, onCardsSynced }) => {
+  onAnkiSettingsSynced?: (ankiPatch: Partial<AnkiSettings>) => void;
+}> = ({ auth, convexUrl, onStatusChange, onVocabSynced, onCardsSynced, onAnkiSettingsSynced }) => {
   const me = useQuery(api.account.getMe, {});
   const vocabStats = useQuery(api.vocab.getStats, {});
   const cardsCount = useQuery(api.cards.count, {});
+  const cloudAnkiSettingsJson = useQuery(api.account.getAnkiSettings, {});
 
   const initializedRef = useRef(false);
   const watermarkRef = useRef(0);
   const lastStatsSigRef = useRef('');
   const lastCardsCountRef = useRef<number | null>(null);
+  const lastAnkiJsonRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (me) {
@@ -124,6 +128,19 @@ const LiveCloudWatcher: React.FC<{
     };
   }, [cardsCount, onCardsSynced]);
 
+  // Real-time Anki settings sync whenever Chrome extension or VN client updates AnkiConnect config
+  useEffect(() => {
+    if (!cloudAnkiSettingsJson || !onAnkiSettingsSynced) return;
+    if (cloudAnkiSettingsJson === lastAnkiJsonRef.current) return;
+    lastAnkiJsonRef.current = cloudAnkiSettingsJson;
+    try {
+      const parsed = JSON.parse(cloudAnkiSettingsJson) as Partial<AnkiSettings>;
+      onAnkiSettingsSynced(parsed);
+    } catch {
+      // Ignore malformed JSON
+    }
+  }, [cloudAnkiSettingsJson, onAnkiSettingsSynced]);
+
   return null;
 };
 
@@ -136,6 +153,7 @@ export const ConvexCloudSync: React.FC<ConvexCloudSyncProps> = ({
   onStatusChange,
   onVocabSynced,
   onCardsSynced,
+  onAnkiSettingsSynced,
 }) => {
   const configured = isConvexConfigured();
   const convexUrl = getConvexUrl();
@@ -185,6 +203,7 @@ export const ConvexCloudSync: React.FC<ConvexCloudSyncProps> = ({
         onStatusChange={onStatusChange}
         onVocabSynced={onVocabSynced}
         onCardsSynced={onCardsSynced}
+        onAnkiSettingsSynced={onAnkiSettingsSynced}
       />
     </ConvexProviderWithAuth>
   );

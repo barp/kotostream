@@ -1,5 +1,6 @@
 import {
   DEFAULT_SETTINGS,
+  type AnkiSettings,
   type AppSettings,
   type DictionaryEntry,
   type ExtensionMessage,
@@ -8,6 +9,7 @@ import {
   type VocabEntry,
   type WordStatus,
 } from '../types';
+import { api } from '../../convex/_generated/api';
 import {
   bulkSyncCloudVocab,
   fetchCloudVocabMap,
@@ -21,7 +23,7 @@ import {
   fetchCloudMinedCards,
   markCloudCardSentToAnki,
 } from './cloud-cards';
-import { getStoredConvexAuth } from './convex-auth';
+import { getAuthenticatedConvexHttpClient, getStoredConvexAuth } from './convex-auth';
 import { kvGet, kvRemove, kvSet } from './kv-store';
 import {
   idbBulkPutVocab,
@@ -85,8 +87,64 @@ export async function getSettings(): Promise<AppSettings> {
   };
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
+export function mergeAnkiSettings(
+  base: AnkiSettings,
+  patch: Partial<AnkiSettings>
+): AnkiSettings {
+  return {
+    ...DEFAULT_SETTINGS.anki,
+    ...base,
+    ...patch,
+    fieldMapping: {
+      ...DEFAULT_SETTINGS.anki.fieldMapping,
+      ...(base.fieldMapping ?? {}),
+      ...(patch.fieldMapping ?? {}),
+    },
+  };
+}
+
+export async function saveSettings(
+  settings: AppSettings,
+  opts?: { skipCloudSync?: boolean }
+): Promise<void> {
   await storageSet({ [STORAGE_KEYS.SETTINGS]: settings });
+
+  // Mirror Anki settings to Convex Cloud when signed in so Chrome extension & VN client stay synced
+  if (!opts?.skipCloudSync) {
+    try {
+      const client = await getAuthenticatedConvexHttpClient();
+      if (client) {
+        await client.mutation(api.account.saveAnkiSettings, {
+          ankiSettingsJson: JSON.stringify(settings.anki),
+        });
+      }
+    } catch {
+      // Best-effort — local settings are already persisted
+    }
+  }
+}
+
+/**
+ * Pulls cloud-synced Anki settings from Convex and merges them into local AppSettings.
+ * Returns the updated AppSettings if cloud settings were present, or null otherwise.
+ */
+export async function syncCloudAnkiSettings(): Promise<AppSettings | null> {
+  try {
+    const client = await getAuthenticatedConvexHttpClient();
+    if (!client) return null;
+    const raw = await client.query(api.account.getAnkiSettings, {});
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AnkiSettings>;
+    const current = await getSettings();
+    const merged: AppSettings = {
+      ...current,
+      anki: mergeAnkiSettings(current.anki, parsed),
+    };
+    await saveSettings(merged, { skipCloudSync: true });
+    return merged;
+  } catch {
+    return null;
+  }
 }
 
 function hasChromeRuntimeMessaging(): boolean {

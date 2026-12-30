@@ -46,6 +46,7 @@ export default defineSchema({
     billingCustomerId: v.optional(v.string()),
     billingSubscriptionId: v.optional(v.string()),
     currentPeriodEnd: v.optional(v.number()),
+    ankiSettingsJson: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })

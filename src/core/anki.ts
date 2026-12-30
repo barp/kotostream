@@ -78,6 +78,44 @@ export async function invokeAnkiConnect<T = unknown>(
     return res.result as T;
   }
 
+  // In the standalone Tauri desktop client (`tauri://localhost`), route AnkiConnect
+  // through Rust's CORS-free `http_fetch` command so WebKitGTK never blocks localhost:8765.
+  const tauriInvoke =
+    typeof window !== 'undefined'
+      ? (
+          window as unknown as {
+            __TAURI__?: {
+              core?: {
+                invoke?: <R>(cmd: string, args?: Record<string, unknown>) => Promise<R>;
+              };
+            };
+          }
+        ).__TAURI__?.core?.invoke
+      : undefined;
+
+  if (typeof tauriInvoke === 'function') {
+    const res = await tauriInvoke<{
+      status: number;
+      ok: boolean;
+      body: string;
+    }>('http_fetch', {
+      request: {
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, version: 6, params }),
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`AnkiConnect HTTP ${res.status}`);
+    }
+    const data = JSON.parse(res.body) as AnkiInvokeResponse<T>;
+    if (data.error) {
+      throw new Error(`AnkiConnect error: ${data.error}`);
+    }
+    return data.result;
+  }
+
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
